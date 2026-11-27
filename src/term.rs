@@ -1,0 +1,158 @@
+//! One core terminal as a pane shows it: attach, feed bytes into a local
+//! libghostty screen, encode keys and mouse for that screen's modes, and
+//! snapshot the grid for drawing.
+
+use serde_json::json;
+
+use crate::core::{Core, DATA, RESIZE};
+use crate::vt::{Frame, Mouse, Terminal as Screen};
+
+/// How much history a pane keeps locally (the core sends its own on attach).
+const HISTORY_LINES: usize = 5000;
+const SCROLLBACK_BYTES: usize = 8 << 20;
+/// A cell in pixels, for the program's image and mouse-pixel reports. The TUI
+/// draws no pixels, so any plausible cell does.
+const CELL_PX: (u32, u32) = (10, 20);
+
+pub struct View {
+    pub address: String,
+    /// The attach stream; None until `terminal.attach` answers.
+    pub channel: Option<u32>,
+    /// The request tag of the attach in flight.
+    pub attaching: Option<u64>,
+    pub screen: Screen,
+    /// The pane's size in cells, as last told to the core.
+    pub size: (u16, u16),
+    /// Where the viewport sits: rows of history above the screen.
+    pub offset: u32,
+    /// A redraw is due (bytes arrived or the screen moved).
+    pub dirty: bool,
+    /// The program ended (the core closed the stream).
+    pub ended: Option<String>,
+    /// The terminal's title, for the tab bar.
+    pub title: String,
+}
+
+impl View {
+    pub fn new(address: &str, cols: u16, rows: u16) -> View {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        View {
+            address: address.into(),
+            channel: None,
+            attaching: None,
+            screen: Screen::new(cols, rows, SCROLLBACK_BYTES, CELL_PX),
+            size: (cols, rows),
+            offset: 0,
+            dirty: true,
+            ended: None,
+            title: String::new(),
+        }
+    }
+
+    /// Asks the core to stream this terminal, with the pane's current size.
+    /// Returns the request tag whose reply names the channel.
+    pub fn attach(&mut self, core: &Core) -> Option<u64> {
+        if self.channel.is_some() || self.attaching.is_some() {
+            return None;
+        }
+        let tag = core.new_tag();
+        self.attaching = Some(tag);
+        core.call(
+            tag,
+            "terminal.attach",
+            json!({
+                "terminal": self.address,
+                "observe": false,
+                "resize_notifications": true,
+                "history": HISTORY_LINES,
+                "cols": self.size.0,
+                "rows": self.size.1,
+            }),
+        );
+        Some(tag)
+    }
+
+    /// The core answered the attach: start reading its stream.
+    pub fn attached(&mut self, channel: u32) {
+        self.attaching = None;
+        self.channel = Some(channel);
+        self.dirty = true;
+    }
+
+    /// Program bytes from the core.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.screen.write(bytes);
+        self.dirty = true;
+    }
+
+    /// The pane changed size: resize the local screen and tell the core.
+    pub fn resize(&mut self, core: &Core, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        if (cols, rows) == self.size {
+            return;
+        }
+        self.size = (cols, rows);
+        self.screen.resize(cols, rows);
+        if let Some(channel) = self.channel {
+            let mut payload = cols.to_le_bytes().to_vec();
+            payload.extend(rows.to_le_bytes());
+            core.frame(channel, RESIZE, &payload);
+        }
+        self.dirty = true;
+    }
+
+    /// Types into the program: bytes already encoded for its modes.
+    pub fn input(&self, core: &Core, bytes: &[u8]) {
+        if let Some(channel) = self.channel
+            && !bytes.is_empty()
+        {
+            core.frame(channel, DATA, bytes);
+        }
+    }
+
+    /// One key press, encoded for this screen's keyboard modes.
+    pub fn key(&self, key: i32, mods: u16, text: &str, unshifted: char) -> Vec<u8> {
+        self.screen.encode_key(key, mods, text, unshifted)
+    }
+
+    /// A mouse event at a cell, encoded for the program's tracking mode. Empty
+    /// when the program didn't ask for it.
+    pub fn mouse(&self, event: Mouse) -> Vec<u8> {
+        self.screen.encode_mouse(event)
+    }
+
+    /// Whether the program takes the mouse (so a click is its, not ours).
+    pub fn takes_mouse(&self) -> bool {
+        self.screen.mouse_tracking()
+    }
+
+    pub fn scroll(&mut self, delta: i64) {
+        self.screen.scroll(delta);
+        self.offset = self.screen.viewport_offset();
+        self.dirty = true;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.screen.scroll_to_bottom();
+        self.offset = self.screen.viewport_offset();
+        self.dirty = true;
+    }
+
+    /// Marks a selection in the frame; `None` clears it.
+    pub fn select(&mut self, range: Option<((u16, u16), (u16, u16))>) {
+        self.screen.set_selection(range);
+        self.dirty = true;
+    }
+
+    /// The selected text, for the clipboard.
+    pub fn selection_text(&self, range: ((u16, u16), (u16, u16))) -> String {
+        self.screen.selection_text(range.0, range.1)
+    }
+
+    /// The screen as it should look right now.
+    pub fn frame(&mut self) -> Frame {
+        self.dirty = false;
+        self.title = self.screen.title();
+        self.screen.frame()
+    }
+}
