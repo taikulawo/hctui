@@ -6,23 +6,19 @@ focused agent as a live terminal or as its chat transcript, and a composer that
 types into it.
 
 ```
- Spaces  Agents 3         ● 1 repo │● 2 api │                  /data00/codes/repo  Chat  Terminal
- ▣ This computer ●  +
-  repo
-  scratch
- ⛁ vps ●  +
-  srv
- + New space
- + Add machine
-
- Agents
-● 1 claude     needs you  now
-● 2 codex      working    4m
-● 3 sh vps/t4  running   12m
-                           ┌ Message claude ───────────────────────────┐
-                           │ +  Enter send · Alt+Enter newline         │
-                           └───────────────────────────────────────────┘
- herdr-tui ^T terminal · ^B sidebar · ^E tools · ^K search · ^N new · ^Q quit
+ ▤ Herdr        ⌘K ⌘B │ ✦1 ● ✦2 ◐ + ^N
+ Spaces Agents 3      │ ▸ codex  devbox:/data00/codes/repo    Chat  Terminal ^T
+ ─────────────────────┼──────────────────────────────────────────────────────
+ ▤ This computer ●    │  What the agent said, in a column.
+ R repo /data00/code… │
+ ✦ 1 claude       ◐ 5m │                    ┌ you, in a bubble ┐
+ A api            ○ 2h │
+ + New space          │  ▸ Ran 3 commands
+ + Add machine        │
+                      │  ┌ Message claude ───────────────┐
+                      │  │ + Enter send · Alt+Enter  gpt ─┘
+                      │  └───────────────────────────────┘
+ ◦ demo mode  ? help  │ Tab focus · ^T terminal · ^B sidebar · ^E tools · ^K search
 ```
 
 It is a client, like the desktop app: nothing here keeps a program alive, and
@@ -45,8 +41,10 @@ and the drawing are all here.
 
 ## What it shows
 
-- **Spaces** are folders: the first terminal in a folder makes its space, the
-  next one is a tab there. A new tab (^N) starts in the focused space's
+- **Spaces** are folders, listed under the computer they live on, each with
+  its agents numbered under it and marked with their status: a ring when idle,
+  a half ring while working, a dot when done, a filled ring when they need you.
+  The first terminal in a folder makes its space, the next one is a tab there. A new tab (^N) starts in the focused space's
   folder; type a command or leave it empty for a shell.
 - **Machines** are the computers the core reaches (`hc machine add`). Once
   there is more than one, the spaces are grouped under a header per machine —
@@ -58,6 +56,8 @@ and the drawing are all here.
 - **Agents** lists every terminal running a program, most urgent first
   (blocked, done, working, idle), saying how it stands and when it last
   changed. Enter opens it. A remote one names its machine (`vps/t4`).
+- **New space** and **Add machine** ask in a dialog: a folder (empty for this
+  one) or an ssh target (`user@host[:port]`).
 - **Terminal** is the live screen: colors, cursor, wide characters, the
   program's own keyboard and mouse modes. Shift+PageUp/PageDown/Home/End walk
   the history.
