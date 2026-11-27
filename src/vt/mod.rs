@@ -1,15 +1,31 @@
-//! libghostty-vt, the terminal emulator the panes draw with, behind a safe
-//! `Terminal`: feed it the program's bytes, read back a styled frame, encode
-//! keys and mouse events for the modes the program set, walk the history.
+//! The terminal emulator every pane draws with, behind a safe `Terminal`:
+//! feed it the program's bytes, read back a styled frame, encode keys and
+//! mouse events for the modes the program set, walk the history.
+//!
+//! The parsing is `alacritty_terminal`'s (`Term` + `vte`): it keeps the grid,
+//! the modes, the scrollback and the replies a program asks for. This module
+//! maps that state to what a viewer draws, and turns key and mouse events back
+//! into the bytes the program's modes expect.
 
-mod ffi;
+use std::sync::{Arc, Mutex};
 
-use std::ffi::c_void;
-use std::ptr;
-
-pub use crate::vt::ffi::{MODS_ALT, MODS_CTRL, MODS_SHIFT, key, mouse};
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color as AnsiColor, CursorShape, Handler, NamedColor, Processor, Rgb as AnsiRgb, StdSyncHandler,
+};
 
 pub type Rgb = [u8; 3];
+
+/// The colors a program sees until the viewer says its own: Ghostty's
+/// defaults, so a pane looks the same as it did when this drew with Ghostty.
+pub const DEFAULT_FG: Rgb = [0xff, 0xff, 0xff];
+pub const DEFAULT_BG: Rgb = [0x28, 0x2c, 0x34];
 
 /// One cell as a viewer draws it. `None` colors mean the terminal's default.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,411 +62,726 @@ impl Frame {
     pub fn cell(&self, x: u16, y: u16) -> Option<&Cell> {
         (x < self.cols && y < self.rows).then(|| &self.cells[y as usize * self.cols as usize + x as usize])
     }
-}
 
-/// What the terminal answers on the program's behalf.
-#[derive(Default)]
-struct Hooks {
-    responses: Vec<u8>,
-    title_changed: bool,
-    cell: (u32, u32),
-    dark: bool,
-}
-
-/// One parsed terminal. Owns its libghostty handle.
-pub struct Terminal {
-    raw: ffi::Terminal,
-    hooks: Box<Hooks>,
-    state: ffi::RenderState,
-    rows: ffi::RowIterator,
-    cells: ffi::RowCells,
-    keys: ffi::KeyEncoder,
-    key_event: ffi::KeyEvent,
-    mouse: ffi::MouseEncoder,
-    mouse_event: ffi::MouseEvent,
-}
-
-// Only touched through `&mut self`; libghostty keeps no thread state.
-unsafe impl Send for Terminal {}
-
-extern "C" fn on_write_pty(_: ffi::Terminal, ud: *mut c_void, data: *const u8, len: usize) {
-    let hooks = unsafe { &mut *ud.cast::<Hooks>() };
-    hooks.responses.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-}
-
-extern "C" fn on_title_changed(_: ffi::Terminal, ud: *mut c_void) {
-    unsafe { (*ud.cast::<Hooks>()).title_changed = true };
-}
-
-extern "C" fn on_size(t: ffi::Terminal, ud: *mut c_void, out: *mut ffi::SizeReport) -> bool {
-    let hooks = unsafe { &*ud.cast::<Hooks>() };
-    let (mut cols, mut rows) = (0u16, 0u16);
-    unsafe {
-        ffi::ghostty_terminal_get(t, ffi::DATA_COLS, (&raw mut cols).cast());
-        ffi::ghostty_terminal_get(t, ffi::DATA_ROWS, (&raw mut rows).cast());
-        *out = ffi::SizeReport { rows, columns: cols, cell_width: hooks.cell.0, cell_height: hooks.cell.1 };
+    /// The text of a row, trailing blanks trimmed: what a test reads back.
+    #[cfg(test)]
+    pub fn line(&self, y: u16) -> String {
+        (0..self.cols).filter_map(|x| self.cell(x, y)).map(|c| c.text.as_str()).collect::<String>().trim_end().into()
     }
-    true
 }
 
-extern "C" fn on_color_scheme(_: ffi::Terminal, ud: *mut c_void, out: *mut i32) -> bool {
-    let hooks = unsafe { &*ud.cast::<Hooks>() };
-    unsafe { *out = hooks.dark as i32 };
-    true
+type ColorRequest = Arc<dyn Fn(AnsiRgb) -> String + Send + Sync>;
+type SizeRequest = Arc<dyn Fn(WindowSize) -> String + Send + Sync>;
+
+/// What the program asked the terminal for that isn't drawn, kept in the
+/// order it asked so replies come back in order.
+enum Reply {
+    /// Bytes the parser produced itself (device attributes, cursor position).
+    Bytes(Vec<u8>),
+    /// A palette entry or default color the program asked about.
+    Color(usize, ColorRequest),
+    /// The text area size in pixels.
+    Size(SizeRequest),
 }
 
-/// Answers like Ghostty: `CSI ? 62 ; 22 c`.
-extern "C" fn on_device_attributes(_: ffi::Terminal, _: *mut c_void, out: *mut ffi::DeviceAttributes) -> bool {
-    let mut features = [0u16; 64];
-    features[0] = 22;
-    unsafe {
-        *out = ffi::DeviceAttributes {
-            conformance_level: 62,
-            features,
-            num_features: 1,
-            device_type: 1,
-            firmware_version: 10,
-            rom_cartridge: 0,
-            unit_id: 0,
+#[derive(Default)]
+struct HooksData {
+    replies: Vec<Reply>,
+    clipboard: Option<String>,
+    title: String,
+}
+
+/// The listener `Term` reports to: query replies, the clipboard and the title.
+#[derive(Default, Clone)]
+struct Proxy(Arc<Mutex<HooksData>>);
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: TermEvent) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            TermEvent::PtyWrite(text) => data.replies.push(Reply::Bytes(text.into_bytes())),
+            TermEvent::ColorRequest(index, format) => data.replies.push(Reply::Color(index, format)),
+            TermEvent::TextAreaSizeRequest(format) => data.replies.push(Reply::Size(format)),
+            TermEvent::ClipboardStore(_, text) => data.clipboard = Some(text),
+            TermEvent::Title(title) => data.title = title,
+            TermEvent::ResetTitle => data.title.clear(),
+            _ => {}
         }
-    };
-    true
+    }
+}
+
+/// The screen size in cells, for `Term` and for its resizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Size {
+    pub fn new(cols: u16, rows: u16) -> Size {
+        Size { cols: cols.max(1) as usize, rows: rows.max(1) as usize }
+    }
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// One parsed terminal.
+pub struct Terminal {
+    term: Term<Proxy>,
+    hooks: Proxy,
+    parser: Processor<StdSyncHandler>,
+    /// The cell size in pixels, for the program's image and mouse-pixel reports.
+    cell: (u32, u32),
+    /// The viewer's defaults, until the program sets its own.
+    default_fg: Rgb,
+    default_bg: Rgb,
 }
 
 impl Terminal {
     /// `cell`: the cell size in pixels the program sees (for image and mouse
     /// pixel reports); the TUI knows it from the outer terminal's facts.
-    pub fn new(cols: u16, rows: u16, scrollback_bytes: usize, cell: (u32, u32)) -> Terminal {
-        let mut raw = ptr::null_mut();
-        let rc = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols.max(1), rows.max(1)) };
-        assert_eq!(rc, ffi::SUCCESS, "ghostty_terminal_new failed");
-        let hooks = Box::new(Hooks { responses: Vec::new(), title_changed: false, cell, dark: true });
-        let ud: *const Hooks = &*hooks;
-        unsafe {
-            let set = |opt, value: *const c_void| ffi::ghostty_terminal_set(raw, opt, value);
-            set(ffi::OPT_SCROLLBACK_MAX_BYTES, (&raw const scrollback_bytes).cast());
-            // On from the start, as in Ghostty: VS16 makes ✍️ two cells wide.
-            let cluster = ffi::ModeConfig { mode: 2027, value: true };
-            set(ffi::OPT_MODE_DEFAULT, (&raw const cluster).cast());
-            set(ffi::OPT_USERDATA, ud.cast());
-            set(ffi::OPT_WRITE_PTY, on_write_pty as *const c_void);
-            set(ffi::OPT_SIZE, on_size as *const c_void);
-            set(ffi::OPT_COLOR_SCHEME, on_color_scheme as *const c_void);
-            set(ffi::OPT_DEVICE_ATTRIBUTES, on_device_attributes as *const c_void);
-            set(ffi::OPT_TITLE_CHANGED, on_title_changed as *const c_void);
-        }
-        let (state, rows_it, cells, keys, key_event, mouse, mouse_event) = unsafe {
-            let handle = |f: &dyn Fn(*mut *mut c_void) -> i32, what: &str| {
-                let mut out = ptr::null_mut();
-                assert_eq!(f(&mut out), ffi::SUCCESS, "{what} failed");
-                out
-            };
-            (
-                handle(&|o| ffi::ghostty_render_state_new(ptr::null(), o), "render state"),
-                handle(&|o| ffi::ghostty_render_state_row_iterator_new(ptr::null(), o), "row iterator"),
-                handle(&|o| ffi::ghostty_render_state_row_cells_new(ptr::null(), o), "row cells"),
-                handle(&|o| ffi::ghostty_key_encoder_new(ptr::null(), o), "key encoder"),
-                handle(&|o| ffi::ghostty_key_event_new(ptr::null(), o), "key event"),
-                handle(&|o| ffi::ghostty_mouse_encoder_new(ptr::null(), o), "mouse encoder"),
-                handle(&|o| ffi::ghostty_mouse_event_new(ptr::null(), o), "mouse event"),
-            )
-        };
-        let mut term = Terminal { raw, hooks, state, rows: rows_it, cells, keys, key_event, mouse, mouse_event };
-        term.set_display(None, Some(ffi::DEFAULT_BG), None, Some(cell));
+    pub fn new(cols: u16, rows: u16, scrollback_lines: usize, cell: (u32, u32)) -> Terminal {
+        let hooks = Proxy::default();
+        let config = TermConfig { scrolling_history: scrollback_lines, kitty_keyboard: true, ..TermConfig::default() };
+        let term = Term::new(config, &Size::new(cols, rows), hooks.clone());
+        let mut term =
+            Terminal { term, hooks, parser: Processor::new(), cell, default_fg: DEFAULT_FG, default_bg: DEFAULT_BG };
+        term.set_display(None, Some(DEFAULT_BG), None, Some(cell));
         term
     }
 
     /// The program's bytes.
     pub fn write(&mut self, bytes: &[u8]) {
-        unsafe { ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) }
+        self.parser.advance(&mut self.term, bytes);
+        self.end_stale_sync();
     }
 
-    /// Query replies (colors, sizes, device attributes) since the last call.
+    /// A synchronized update whose end never came must not freeze the pane:
+    /// once its timeout passes, what it buffered is drawn.
+    fn end_stale_sync(&mut self) {
+        let now = std::time::Instant::now();
+        for _ in 0..8 {
+            if !self.parser.sync_timeout().sync_timeout().is_some_and(|at| at <= now) {
+                return;
+            }
+            self.parser.stop_sync(&mut self.term);
+        }
+    }
+
+    /// Query replies (colors, sizes, device attributes) since the last call,
+    /// in the order the program asked.
     pub fn take_responses(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.hooks.responses)
+        let replies = std::mem::take(&mut self.hooks.0.lock().unwrap_or_else(|e| e.into_inner()).replies);
+        let (cols, rows) = self.size();
+        let (cw, ch) = self.cell;
+        let window = WindowSize {
+            num_lines: rows,
+            num_cols: cols,
+            cell_width: cw.min(u32::from(u16::MAX)) as u16,
+            cell_height: ch.min(u32::from(u16::MAX)) as u16,
+        };
+        let mut out = Vec::new();
+        for reply in replies {
+            match reply {
+                Reply::Bytes(bytes) => out.extend_from_slice(&bytes),
+                Reply::Color(index, format) => out.extend_from_slice(format(self.color(index)).as_bytes()),
+                Reply::Size(format) => out.extend_from_slice(format(window).as_bytes()),
+            }
+        }
+        out
+    }
+
+    /// Text the program put on the clipboard (OSC 52) since the last call.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.hooks.0.lock().unwrap_or_else(|e| e.into_inner()).clipboard.take()
     }
 
     /// The title the program set.
     pub fn title(&self) -> String {
-        let mut s = ffi::Str { ptr: ptr::null(), len: 0 };
-        let rc = unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_TITLE, (&raw mut s).cast()) };
-        if rc != ffi::SUCCESS || s.ptr.is_null() {
-            return String::new();
-        }
-        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }).into_owned()
+        self.hooks.0.lock().unwrap_or_else(|e| e.into_inner()).title.clone()
     }
 
-    /// Default colors and the cell size in pixels, as the outer terminal reports them.
+    /// One color as the program sees it: what it set, else the viewer's default.
+    fn color(&self, index: usize) -> AnsiRgb {
+        let colors = self.term.colors();
+        match index {
+            256 => colors[NamedColor::Foreground].unwrap_or(to_ansi(self.default_fg)),
+            257 => colors[NamedColor::Background].unwrap_or(to_ansi(self.default_bg)),
+            258 => colors[NamedColor::Cursor].unwrap_or(to_ansi(self.default_fg)),
+            i if i < 256 => colors[i].unwrap_or(to_ansi(default_palette(i))),
+            _ => to_ansi(self.default_fg),
+        }
+    }
+
+    /// Default colors and the cell size in pixels, as the outer terminal
+    /// reports them. These answer the program's queries about its display.
     pub fn set_display(&mut self, fg: Option<Rgb>, bg: Option<Rgb>, cursor: Option<Rgb>, cell: Option<(u32, u32)>) {
-        for (opt, rgb) in
-            [(ffi::OPT_COLOR_FOREGROUND, fg), (ffi::OPT_COLOR_BACKGROUND, bg), (ffi::OPT_COLOR_CURSOR, cursor)]
-        {
-            if let Some(c) = rgb {
-                unsafe { ffi::ghostty_terminal_set(self.raw, opt, c.as_ptr().cast()) };
+        for (index, rgb) in [
+            (NamedColor::Foreground as usize, fg),
+            (NamedColor::Background as usize, bg),
+            (NamedColor::Cursor as usize, cursor),
+        ] {
+            if let Some(rgb) = rgb {
+                self.term.set_color(index, to_ansi(rgb));
             }
         }
-        if let Some([r, g, b]) = bg {
-            self.hooks.dark = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 < 128;
+        if let Some(rgb) = fg {
+            self.default_fg = rgb;
+        }
+        if let Some(rgb) = bg {
+            self.default_bg = rgb;
         }
         if let Some(cell) = cell {
-            self.hooks.cell = cell;
+            self.cell = cell;
         }
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cw, ch) = self.hooks.cell;
-        unsafe { ffi::ghostty_terminal_resize(self.raw, cols.max(1), rows.max(1), cw, ch) };
+        self.term.resize(Size::new(cols, rows));
     }
 
     pub fn size(&self) -> (u16, u16) {
-        let (mut cols, mut rows) = (0u16, 0u16);
-        unsafe {
-            ffi::ghostty_terminal_get(self.raw, ffi::DATA_COLS, (&raw mut cols).cast());
-            ffi::ghostty_terminal_get(self.raw, ffi::DATA_ROWS, (&raw mut rows).cast());
-        }
-        (cols, rows)
+        (self.term.columns() as u16, self.term.screen_lines() as u16)
     }
 
     /// A DEC private mode (1000: mouse clicks, 1004: focus, 2004: bracketed paste).
     pub fn dec_mode(&self, mode: u16) -> bool {
-        let mut cfg = ffi::ModeConfig { mode: mode & 0x7FFF, value: false };
-        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_MODE, (&raw mut cfg).cast()) };
-        cfg.value
+        let on = self.term.mode();
+        match mode {
+            1000 => on.contains(TermMode::MOUSE_REPORT_CLICK),
+            1002 => on.contains(TermMode::MOUSE_DRAG),
+            1003 => on.contains(TermMode::MOUSE_MOTION),
+            1004 => on.contains(TermMode::FOCUS_IN_OUT),
+            1006 => on.contains(TermMode::SGR_MOUSE),
+            1007 => on.contains(TermMode::ALTERNATE_SCROLL),
+            2004 => on.contains(TermMode::BRACKETED_PASTE),
+            _ => false,
+        }
     }
 
     /// Whether the program asked for the mouse at all.
     pub fn mouse_tracking(&self) -> bool {
-        let mut on = false;
-        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_MOUSE_TRACKING, (&raw mut on).cast()) };
-        on
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
 
-    /// A key press encoded for the program's keyboard modes. `text` is what the
-    /// key types (empty for control chords); `unshifted` names the key.
-    pub fn encode_key(&self, key: i32, mods: u16, text: &str, unshifted: char) -> Vec<u8> {
-        unsafe {
-            ffi::ghostty_key_encoder_setopt_from_terminal(self.keys, self.raw);
-            // A named key, not a Mac keyboard: alt always means alt.
-            let option_as_alt: i32 = 1;
-            ffi::ghostty_key_encoder_setopt(self.keys, ffi::KEY_OPT_OPTION_AS_ALT, (&raw const option_as_alt).cast());
-            let e = self.key_event;
-            ffi::ghostty_key_event_set_action(e, ffi::KEY_ACTION_PRESS);
-            ffi::ghostty_key_event_set_key(e, key);
-            ffi::ghostty_key_event_set_mods(e, mods);
-            ffi::ghostty_key_event_set_utf8(e, text.as_ptr(), text.len());
-            ffi::ghostty_key_event_set_unshifted_codepoint(e, unshifted as u32);
-            let mut buf = [0u8; 128];
-            let mut len = 0usize;
-            let rc = ffi::ghostty_key_encoder_encode(self.keys, e, buf.as_mut_ptr(), buf.len(), &mut len);
-            if rc == ffi::SUCCESS { buf[..len].to_vec() } else { Vec::new() }
+    /// A key press encoded for the program's keyboard modes. `text` is what
+    /// the key types with these modifiers (empty for control chords).
+    ///
+    /// With Kitty's protocol on, the program is asking to be told the key, not
+    /// the text it types: a plain letter still types itself, but a modified
+    /// key, Esc and the function keys are named, so a program can tell them
+    /// apart (Esc from ctrl+[, Enter from ctrl+m). `text` is then left to the
+    /// key, because what was typed is what the program reads.
+    pub fn encode_key(&self, key: &Key, mods: Mods, text: &str) -> Vec<u8> {
+        let mode = *self.term.mode();
+        let kitty = mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        if kitty && (mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) || mods != Mods::default() || key.is_escape()) {
+            // CSI code[:shifted];mods[:event] u, as Kitty's protocol names it.
+            // `code` is the key's own codepoint and `:shifted` is what the
+            // key types shifted, which a layout can tell apart from the key.
+            let (base, typed) = match key {
+                Key::Char(c) if c.is_ascii_alphabetic() => (u32::from(c.to_ascii_lowercase()), u32::from(*c)),
+                _ => (key.codepoint(), key.codepoint()),
+            };
+            let mut seq = format!("\x1b[{base}");
+            if mods.shift && typed != base {
+                seq.push_str(&format!(":{typed}"));
+            }
+            let modifier = 1 + u32::from(mods.bits());
+            if modifier > 1 {
+                seq.push_str(&format!(";{modifier}"));
+            }
+            if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+                seq.push_str(":1");
+            }
+            seq.push('u');
+            return seq.into_bytes();
         }
+        let mut out = Vec::new();
+        if mods.alt {
+            out.push(0x1b);
+        }
+        match key {
+            Key::Char(c) => {
+                if mods.ctrl {
+                    out.push(ctrl_byte(*c).unwrap_or(c.to_ascii_lowercase() as u8));
+                } else if !text.is_empty() {
+                    out.extend_from_slice(text.as_bytes());
+                } else {
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            Key::Named(named) => out.extend_from_slice(&named.encode(mods, mode)),
+        }
+        out
     }
 
     /// A mouse event encoded for the program's tracking mode and format, at a
     /// cell. Empty when the program didn't ask for this event.
     pub fn encode_mouse(&self, event: Mouse) -> Vec<u8> {
+        let mode = *self.term.mode();
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            return Vec::new();
+        }
         let (cols, rows) = self.size();
-        let (cw, ch) = (self.hooks.cell.0.max(1), self.hooks.cell.1.max(1));
-        unsafe {
-            ffi::ghostty_mouse_encoder_setopt_from_terminal(self.mouse, self.raw);
-            let size = ffi::MouseSize {
-                size: std::mem::size_of::<ffi::MouseSize>(),
-                screen_width: cols as u32 * cw,
-                screen_height: rows as u32 * ch,
-                cell_width: cw,
-                cell_height: ch,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            };
-            ffi::ghostty_mouse_encoder_setopt(self.mouse, ffi::MOUSE_OPT_SIZE, (&raw const size).cast());
-            let e = self.mouse_event;
-            ffi::ghostty_mouse_event_set_action(e, event.action);
-            if event.button == mouse::NONE {
-                ffi::ghostty_mouse_event_clear_button(e);
-            } else {
-                ffi::ghostty_mouse_event_set_button(e, event.button);
+        let (x, y) = (event.x.min(cols.saturating_sub(1)), event.y.min(rows.saturating_sub(1)));
+        let mut mods = 0u8;
+        if event.mods.shift {
+            mods |= 4;
+        }
+        if event.mods.alt {
+            mods |= 8;
+        }
+        if event.mods.ctrl {
+            mods |= 16;
+        }
+        let (code, press) = match event.action {
+            Action::Press => (event.button.code(), true),
+            Action::Release => (event.button.code(), false),
+            Action::Motion => {
+                if !mode.contains(TermMode::MOUSE_MOTION) {
+                    return Vec::new();
+                }
+                (event.button.code() + 32, true)
             }
-            ffi::ghostty_mouse_event_set_mods(e, event.mods);
-            let at = ffi::MousePosition {
-                x: event.x as f32 * cw as f32 + cw as f32 / 2.0,
-                y: event.y as f32 * ch as f32 + ch as f32 / 2.0,
-            };
-            ffi::ghostty_mouse_event_set_position(e, at);
-            let mut buf = [0u8; 64];
-            let mut len = 0usize;
-            let rc = ffi::ghostty_mouse_encoder_encode(self.mouse, e, buf.as_mut_ptr(), buf.len(), &mut len);
-            if rc == ffi::SUCCESS { buf[..len].to_vec() } else { Vec::new() }
+        };
+        if mode.contains(TermMode::SGR_MOUSE) {
+            let last = if press { 'M' } else { 'm' };
+            format!("\x1b[<{};{};{}{last}", code + mods, u32::from(x) + 1, u32::from(y) + 1).into_bytes()
+        } else {
+            // X10 encoding: three bytes offset by 32; release names button 3.
+            let code = if press { code } else { 3 };
+            let mut out = b"\x1b[M".to_vec();
+            out.extend_from_slice(&[32 + code + mods, 33 + x as u8, 33 + y as u8]);
+            out
         }
     }
 
     /// Rows of history above the first visible row (0 at the live screen).
     pub fn viewport_offset(&self) -> u32 {
-        self.scrollbar().1 as u32
+        self.term.grid().display_offset() as u32
     }
 
-    fn scrollbar(&self) -> (u64, u64) {
-        let mut bar = ffi::Scrollbar::default();
-        unsafe {
-            ffi::ghostty_terminal_get(self.raw, ffi::DATA_SCROLLBAR, (&raw mut bar).cast());
-        }
-        (bar.total, bar.offset)
-    }
-
-    /// Moves the viewport `delta` rows (negative is up).
+    /// Moves the viewport `delta` rows (negative is up, into history).
     pub fn scroll(&mut self, delta: i64) {
-        let behavior =
-            ffi::ScrollViewport { tag: ffi::SCROLL_DELTA, value: ffi::ScrollValue { delta: delta as isize } };
-        unsafe { ffi::ghostty_terminal_scroll_viewport(self.raw, behavior) };
+        let delta = delta.clamp(-i64::from(i32::MAX), i64::from(i32::MAX)) as i32;
+        // A positive display offset shows older lines, so up is a positive delta here.
+        self.term.scroll_display(Scroll::Delta(-delta));
     }
 
     /// Scrolls back to the live screen.
     pub fn scroll_to_bottom(&mut self) {
-        self.scroll(i64::MAX / 2);
+        self.term.scroll_display(Scroll::Bottom);
     }
 
     /// Selects `start`..=`end` (inclusive, in screen cells) so the frame marks
     /// the cells; `None` clears it.
     pub fn set_selection(&mut self, range: Option<((u16, u16), (u16, u16))>) {
-        let Some((start, end)) = range else {
-            unsafe { ffi::ghostty_terminal_set(self.raw, ffi::OPT_SELECTION, ptr::null()) };
-            return;
-        };
-        let (Some(start), Some(end)) = (self.viewport_ref(start), self.viewport_ref(end)) else { return };
-        let selection = ffi::Selection { size: std::mem::size_of::<ffi::Selection>(), start, end, rectangle: false };
-        unsafe { ffi::ghostty_terminal_set(self.raw, ffi::OPT_SELECTION, (&raw const selection).cast()) };
+        self.term.selection = range.and_then(|(start, end)| self.selection(start, end));
     }
 
-    /// The text of a selection, for the clipboard.
+    /// The text of a selection, for the clipboard: a wrapped line is one line
+    /// of text, trailing blanks are trimmed, and rows are newline-separated.
     pub fn selection_text(&self, start: (u16, u16), end: (u16, u16)) -> String {
-        let (Some(start), Some(end)) = (self.viewport_ref(start), self.viewport_ref(end)) else { return String::new() };
-        let selection = ffi::Selection { size: std::mem::size_of::<ffi::Selection>(), start, end, rectangle: false };
-        let opts = ffi::FormatterOptions {
-            size: std::mem::size_of::<ffi::FormatterOptions>(),
-            emit: ffi::FORMAT_PLAIN,
-            unwrap: true,
-            trim: true,
-            extra: ffi::TerminalExtra::default(),
-            selection: &raw const selection,
-        };
-        let mut formatter = ptr::null_mut();
-        unsafe {
-            if ffi::ghostty_formatter_terminal_new(ptr::null(), &mut formatter, self.raw, opts) != ffi::SUCCESS {
-                return String::new();
+        let Some(selection) = self.selection(start, end) else { return String::new() };
+        let Some(range) = selection.to_range(&self.term) else { return String::new() };
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let mut out = String::new();
+        for line in (range.start.line.0..=range.end.line.0).map(Line) {
+            let first = if line == range.start.line { range.start.column.0 } else { 0 };
+            let last = if line == range.end.line { range.end.column.0 } else { cols - 1 };
+            let mut row = String::new();
+            for column in (first..=last.min(cols - 1)).map(Column) {
+                let cell = &grid[line][column];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                row.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    row.extend(extra);
+                }
             }
-            let (mut out, mut len): (*mut u8, usize) = (ptr::null_mut(), 0);
-            let rc = ffi::ghostty_formatter_format_alloc(formatter, ptr::null(), &mut out, &mut len);
-            ffi::ghostty_formatter_free(formatter);
-            if rc != ffi::SUCCESS || out.is_null() {
-                return String::new();
+            out.push_str(row.trim_end());
+            // A line that wrapped is one line of text, not two.
+            let wrapped = grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wrapped && line != range.end.line {
+                out.push('\n');
             }
-            let text = String::from_utf8_lossy(std::slice::from_raw_parts(out, len)).into_owned();
-            ffi::ghostty_free(ptr::null(), out, len);
-            text
         }
+        out
     }
 
-    fn viewport_ref(&self, (x, y): (u16, u16)) -> Option<ffi::GridRef> {
-        let point =
-            ffi::Point { tag: ffi::POINT_VIEWPORT, value: ffi::PointValue { coord: ffi::Coord { x, y: y as u32 } } };
-        let mut out = ffi::GridRef { size: std::mem::size_of::<ffi::GridRef>(), node: ptr::null_mut(), x: 0, y: 0 };
-        (unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut out) } == ffi::SUCCESS).then_some(out)
+    /// The selection between two screen cells, in the grid's coordinates.
+    fn selection(&self, start: (u16, u16), end: (u16, u16)) -> Option<Selection> {
+        let offset = self.term.grid().display_offset();
+        let point = |(x, y): (u16, u16)| GridPoint::new(Line(i32::from(y) - offset as i32), Column(x as usize));
+        let (mut start, mut end) = (point(start), point(end));
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        Some(selection)
     }
 
     /// The screen as cells with their styles.
     pub fn frame(&mut self) -> Frame {
+        self.end_stale_sync();
         let (cols, rows) = self.size();
-        let mut colors = ffi::Colors { size: std::mem::size_of::<ffi::Colors>(), ..Default::default() };
-        let mut cursor = ffi::Cursor { size: std::mem::size_of::<ffi::Cursor>(), ..Default::default() };
+        let colors = *self.term.colors();
+        let default_fg = colors[NamedColor::Foreground].map_or(self.default_fg, to_rgb);
+        let default_bg = colors[NamedColor::Background].map_or(self.default_bg, to_rgb);
+        let palette = palette(&colors);
         let mut cells = Vec::with_capacity(cols as usize * rows as usize);
-        unsafe {
-            ffi::ghostty_render_state_update(self.state, self.raw);
-            ffi::ghostty_render_state_get(self.state, ffi::RS_DATA_COLORS, (&raw mut colors).cast());
-            ffi::ghostty_render_state_get(self.state, ffi::RS_DATA_CURSOR, (&raw mut cursor).cast());
-            ffi::ghostty_render_state_get(self.state, ffi::RS_DATA_ROW_ITERATOR, (&raw mut self.rows).cast());
-            while cells.len() < cols as usize * rows as usize && ffi::ghostty_render_state_row_iterator_next(self.rows)
-            {
-                ffi::ghostty_render_state_row_get(self.rows, ffi::RS_ROW_CELLS, (&raw mut self.cells).cast());
-                let start = cells.len();
-                let mut x = 0;
-                while x < cols && ffi::ghostty_render_state_row_cells_next(self.cells) {
-                    cells.push(read_cell(self.cells));
-                    x += 1;
-                }
-                // A row shorter than the screen still fills its place in the grid.
-                cells.resize(start + cols as usize, Cell::default());
+        let mut cursor = None;
+        {
+            let content = self.term.renderable_content();
+            let offset = content.display_offset as i32;
+            for indexed in content.display_iter {
+                let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
+                let mut cell = read_cell(indexed.cell, &colors, &palette, default_fg, default_bg);
+                // A selected cell draws as its own inverse, as the app shows it.
+                cell.inverse ^= selected;
+                cells.push(cell);
             }
-            ffi::ghostty_render_state_clean(self.state);
+            if content.cursor.shape != CursorShape::Hidden {
+                let x = content.cursor.point.column.0 as i32;
+                let y = content.cursor.point.line.0 + offset;
+                if x >= 0 && y >= 0 && x < i32::from(cols) && y < i32::from(rows) {
+                    cursor = Some((x as u16, y as u16));
+                }
+            }
         }
+        // A row shorter than the screen still fills its place in the grid.
         cells.resize(cols as usize * rows as usize, Cell::default());
-        let cursor =
-            (cursor.viewport_has_value && cursor.visible && cursor.viewport_x < cols && cursor.viewport_y < rows)
-                .then_some((cursor.viewport_x, cursor.viewport_y));
-        Frame {
-            cols,
-            rows,
-            cells,
-            cursor,
-            default_fg: [colors.foreground.r, colors.foreground.g, colors.foreground.b],
-            default_bg: [colors.background.r, colors.background.g, colors.background.b],
-            palette: colors.palette.map(|c| [c.r, c.g, c.b]),
+        Frame { cols, rows, cells, cursor, default_fg, default_bg, palette }
+    }
+}
+
+/// A key press: a character, or a key that types nothing on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A character key, as its unshifted form (Shift is in `Mods`).
+    Char(char),
+    Named(NamedKey),
+}
+
+impl Key {
+    fn codepoint(&self) -> u32 {
+        match self {
+            Key::Char(c) => u32::from(*c),
+            Key::Named(named) => named.codepoint(),
         }
+    }
+
+    fn is_escape(&self) -> bool {
+        matches!(self, Key::Named(NamedKey::Escape))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedKey {
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    Function(u8),
+}
+
+impl NamedKey {
+    /// The codepoint Kitty's keyboard protocol names this key by.
+    fn codepoint(self) -> u32 {
+        match self {
+            NamedKey::Enter => 13,
+            NamedKey::Tab => 9,
+            NamedKey::Backspace => 127,
+            NamedKey::Escape => 27,
+            NamedKey::Delete => 0xffff,
+            NamedKey::Insert => 0xfffd,
+            NamedKey::Home => 0xff50,
+            NamedKey::End => 0xff57,
+            NamedKey::PageUp => 0xff55,
+            NamedKey::PageDown => 0xff56,
+            NamedKey::Up => 0xff52,
+            NamedKey::Down => 0xff54,
+            NamedKey::Left => 0xff51,
+            NamedKey::Right => 0xff53,
+            NamedKey::Function(n) => 0xffbe + u32::from(n) - 1,
+        }
+    }
+
+    /// The bytes for this key in a legacy terminal, honoring the cursor-key
+    /// mode the program set and the modifiers on the press.
+    fn encode(self, mods: Mods, mode: TermMode) -> Vec<u8> {
+        let modifier = 1 + u32::from(mods.bits());
+        let tilde = |code: u32| {
+            if modifier > 1 { format!("\x1b[{code};{modifier}~") } else { format!("\x1b[{code}~") }.into_bytes()
+        };
+        // Home, End and the arrows move to the SS3 form in application mode.
+        let cursor = |letter: char, plain: &str, app: &str| {
+            if modifier > 1 {
+                format!("\x1b[1;{modifier}{letter}").into_bytes()
+            } else if mode.contains(TermMode::APP_CURSOR) {
+                app.as_bytes().to_vec()
+            } else {
+                plain.as_bytes().to_vec()
+            }
+        };
+        match self {
+            NamedKey::Enter => b"\r".to_vec(),
+            NamedKey::Tab => {
+                if mods.shift {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    b"\t".to_vec()
+                }
+            }
+            NamedKey::Backspace => vec![if mods.ctrl { 0x08 } else { 0x7f }],
+            NamedKey::Escape => b"\x1b".to_vec(),
+            NamedKey::Delete => tilde(3),
+            NamedKey::Insert => tilde(2),
+            NamedKey::PageUp => tilde(5),
+            NamedKey::PageDown => tilde(6),
+            NamedKey::Home => cursor('H', "\x1b[H", "\x1bOH"),
+            NamedKey::End => cursor('F', "\x1b[F", "\x1bOF"),
+            NamedKey::Up => cursor('A', "\x1b[A", "\x1bOA"),
+            NamedKey::Down => cursor('B', "\x1b[B", "\x1bOB"),
+            NamedKey::Right => cursor('C', "\x1b[C", "\x1bOC"),
+            NamedKey::Left => cursor('D', "\x1b[D", "\x1bOD"),
+            NamedKey::Function(n) => match n {
+                1..=4 => {
+                    let letter = ['P', 'Q', 'R', 'S'][usize::from(n) - 1];
+                    if modifier > 1 {
+                        format!("\x1b[1;{modifier}{letter}").into_bytes()
+                    } else {
+                        format!("\x1bO{letter}").into_bytes()
+                    }
+                }
+                5 => tilde(15),
+                6 => tilde(17),
+                7 => tilde(18),
+                8 => tilde(19),
+                9 => tilde(20),
+                10 => tilde(21),
+                11 => tilde(23),
+                12 => tilde(24),
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// The modifiers on a key or mouse event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    /// Kitty's modifier bits: shift 1, alt 2, ctrl 4.
+    pub fn bits(self) -> u8 {
+        (self.shift as u8) | (self.alt as u8) << 1 | (self.ctrl as u8) << 2
+    }
+}
+
+/// The control byte a Ctrl+character types, when it has one.
+fn ctrl_byte(c: char) -> Option<u8> {
+    match c.to_ascii_lowercase() {
+        'a'..='z' => Some(c.to_ascii_lowercase() as u8 & 0x1f),
+        ' ' | '@' | '2' => Some(0),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' | '/' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
     }
 }
 
 /// A mouse event at a cell: 0,0 is the top left of the screen.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mouse {
-    pub action: i32,
-    pub button: i32,
+    pub action: Action,
+    pub button: Button,
     pub x: u16,
     pub y: u16,
-    /// GHOSTTY_MODS bits (shift 1, ctrl 2, alt 4).
-    pub mods: u16,
+    pub mods: Mods,
 }
 
-fn read_cell(cells: ffi::RowCells) -> Cell {
-    let mut style = ffi::Style { size: std::mem::size_of::<ffi::Style>(), ..Default::default() };
-    let (mut fg, mut bg) = (ffi::Rgb::default(), ffi::Rgb::default());
-    let mut raw = 0u64;
-    let mut len: u32 = 0;
-    unsafe {
-        ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_STYLE, (&raw mut style).cast());
-        ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_RAW, (&raw mut raw).cast());
-        ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_GRAPHEMES_LEN, (&raw mut len).cast());
-    }
-    let mut width = 0;
-    unsafe { ffi::ghostty_cell_get(raw, ffi::CELL_DATA_WIDE, (&raw mut width).cast()) };
-    let fg = (unsafe { ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_FG, (&raw mut fg).cast()) }
-        == ffi::SUCCESS)
-        .then_some([fg.r, fg.g, fg.b]);
-    let bg = (unsafe { ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_BG, (&raw mut bg).cast()) }
-        == ffi::SUCCESS)
-        .then_some([bg.r, bg.g, bg.b]);
-    let mut text = String::new();
-    if len > 0 && width != ffi::WIDE_SPACER_TAIL && width != ffi::WIDE_SPACER_HEAD && !style.invisible {
-        let mut cps = vec![0u32; len as usize];
-        unsafe {
-            ffi::ghostty_render_state_row_cells_get(cells, ffi::RS_CELL_GRAPHEMES, cps.as_mut_ptr().cast());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    None,
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+impl Button {
+    fn code(self) -> u8 {
+        match self {
+            Button::None | Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+            Button::WheelUp => 64,
+            Button::WheelDown => 65,
         }
-        text = cps.into_iter().filter_map(char::from_u32).collect();
-        // Kitty graphics placeholders are private-use codepoints; draw them blank.
-        if text.starts_with('\u{10eeee}') {
-            text.clear();
+    }
+}
+
+/// One cell of the grid, with the colors it draws in.
+fn read_cell(cell: &TermCell, colors: &Colors, palette: &[Rgb; 256], default_fg: Rgb, default_bg: Rgb) -> Cell {
+    let flags = cell.flags;
+    let mut text = String::new();
+    if !flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN) {
+        text.push(cell.c);
+        if let Some(extra) = cell.zerowidth() {
+            text.extend(extra);
         }
     }
     Cell {
         text,
-        fg,
-        bg,
-        bold: style.bold,
-        italic: style.italic,
-        faint: style.faint,
-        underline: style.underline_style != 0,
-        strikethrough: style.strikethrough,
-        inverse: style.inverse,
-        invisible: style.invisible,
-        wide: width == ffi::WIDE_WIDE,
+        fg: resolve(cell.fg, colors, palette, default_fg, default_bg, true),
+        bg: resolve(cell.bg, colors, palette, default_fg, default_bg, false),
+        bold: flags.contains(Flags::BOLD),
+        italic: flags.contains(Flags::ITALIC),
+        faint: flags.contains(Flags::DIM),
+        underline: flags.intersects(Flags::ALL_UNDERLINES),
+        strikethrough: flags.contains(Flags::STRIKEOUT),
+        inverse: flags.contains(Flags::INVERSE),
+        invisible: flags.contains(Flags::HIDDEN),
+        wide: flags.contains(Flags::WIDE_CHAR),
     }
 }
+
+/// A cell color as RGB; `None` when it is the terminal's default of its kind.
+fn resolve(
+    color: AnsiColor,
+    colors: &Colors,
+    palette: &[Rgb; 256],
+    default_fg: Rgb,
+    default_bg: Rgb,
+    foreground: bool,
+) -> Option<Rgb> {
+    match color {
+        AnsiColor::Spec(rgb) => Some(to_rgb(rgb)),
+        AnsiColor::Indexed(index) => {
+            let index = usize::from(index);
+            Some(colors[index].map_or(palette[index], to_rgb))
+        }
+        AnsiColor::Named(named) => match named {
+            NamedColor::Foreground => (!foreground).then_some(default_fg),
+            NamedColor::Background => foreground.then_some(default_bg),
+            NamedColor::Cursor => Some(colors[named].map_or(default_fg, to_rgb)),
+            NamedColor::BrightForeground => Some(palette[15]),
+            NamedColor::DimForeground => Some(dim(colors[NamedColor::Foreground].map_or(default_fg, to_rgb))),
+            NamedColor::DimBlack
+            | NamedColor::DimRed
+            | NamedColor::DimGreen
+            | NamedColor::DimYellow
+            | NamedColor::DimBlue
+            | NamedColor::DimMagenta
+            | NamedColor::DimCyan
+            | NamedColor::DimWhite => {
+                let base = named as usize - NamedColor::DimBlack as usize;
+                Some(colors[named].map_or(dim(palette[base]), to_rgb))
+            }
+            other => {
+                let index = other as usize;
+                if index < 16 { Some(palette[index]) } else { Some(default_fg) }
+            }
+        },
+    }
+}
+
+/// The 256-color palette as this terminal has it: what the program set, else
+/// the terminal's own.
+fn palette(colors: &Colors) -> [Rgb; 256] {
+    let mut out = [DEFAULT_FG; 256];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = colors[index].map_or(default_palette(index), to_rgb);
+    }
+    out
+}
+
+/// The 256-color palette every terminal starts with, as Ghostty has it.
+fn default_palette(index: usize) -> Rgb {
+    match index {
+        0 => [0x1d, 0x1f, 0x21],
+        1 => [0xcc, 0x66, 0x66],
+        2 => [0xb5, 0xbd, 0x68],
+        3 => [0xf0, 0xc6, 0x74],
+        4 => [0x81, 0xa2, 0xbe],
+        5 => [0xb2, 0x94, 0xbb],
+        6 => [0x8a, 0xbe, 0xb7],
+        7 => [0xc5, 0xc8, 0xc6],
+        8 => [0x66, 0x66, 0x66],
+        9 => [0xd5, 0x4e, 0x53],
+        10 => [0xb9, 0xca, 0x4a],
+        11 => [0xe7, 0xc5, 0x47],
+        12 => [0x7a, 0xa6, 0xda],
+        13 => [0xc3, 0x97, 0xd8],
+        14 => [0x70, 0xc0, 0xb1],
+        15 => [0xea, 0xea, 0xea],
+        16..=231 => {
+            let n = index - 16;
+            let channel = |v: usize| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
+            [channel(n / 36), channel((n / 6) % 6), channel(n % 6)]
+        }
+        232..=255 => {
+            let v = ((index - 232) * 10 + 8) as u8;
+            [v, v, v]
+        }
+        _ => DEFAULT_FG,
+    }
+}
+
+/// A color drawn faint: Ghostty halves it.
+fn dim([r, g, b]: Rgb) -> Rgb {
+    [r / 2, g / 2, b / 2]
+}
+
+fn to_rgb(c: AnsiRgb) -> Rgb {
+    [c.r, c.g, c.b]
+}
+
+fn to_ansi([r, g, b]: Rgb) -> AnsiRgb {
+    AnsiRgb { r, g, b }
+}
+
+#[cfg(test)]
+mod tests;

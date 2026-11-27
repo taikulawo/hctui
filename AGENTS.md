@@ -15,10 +15,10 @@ herdr-core, discussed there.
 - herdr-core is reached only through `hc connect` (a child process): this
   repository links none of it and changes none of it. The framed protocol is
   re-stated in `src/core.rs` from the core's `wire.rs`.
-- libghostty-vt, the terminal emulator, is built from a Ghostty checkout
-  (`GHOSTTY_SRC`, else `vendor/ghostty`, else the sibling herdr-core's) by
-  `build.rs` and bound by hand in `src/vt/ffi.rs`. Constants come from the
-  header enum order; a Ghostty bump means re-checking them.
+- `alacritty_terminal`, the terminal emulator, is a plain crate dependency
+  (no C, no Zig, no build script). `src/vt/mod.rs` maps its grid and modes to
+  the frame, keys and mouse the panes draw; a crate bump means re-checking
+  that mapping (the palette and the mode flags are the parts that move).
 - `ratatui` + `crossterm` draw the window and read keys and the mouse. No
   other UI library.
 
@@ -46,9 +46,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-`ghostty-vt` builds libghostty-vt with Zig 0.16 (`ZIG=...` if it isn't on
-`PATH`). Tests that start a core use an isolated `HC_SESSION` with scratch XDG
-paths under `/var/tmp`; never touch the machine's real core or its terminals.
+Nothing is compiled from source outside Cargo, so the build needs only a Rust
+toolchain. Tests that start a core (`tests/`) use an isolated `HC_SESSION`
+with scratch XDG paths under `/var/tmp` and hand that environment to
+`hc connect`; never touch the machine's real core or its terminals.
 
 ## Running by hand
 

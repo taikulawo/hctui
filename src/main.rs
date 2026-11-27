@@ -2,16 +2,7 @@
 //! left; the focused agent as a live Terminal or as its Chat transcript; a
 //! composer that types into it. It draws; the core runs everything.
 
-mod app;
-mod chat;
-mod core;
-mod find;
-mod keys;
-mod model;
-mod term;
-mod theme;
-mod ui;
-mod vt;
+use herdr_tui::{app, core};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -60,7 +51,7 @@ Mouse
 
 fn run() -> Result<(), String> {
     let (tx, rx) = core::channel();
-    let core = core::Core::connect(tx)?;
-    let app = app::App::new(core);
+    let mut app = app::App::new();
+    app.connect(tx)?;
     app::run(app, rx).map_err(|e| e.to_string())
 }

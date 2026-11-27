@@ -32,9 +32,9 @@ cargo run --release
 
 It talks to the core through `hc connect`, so it reaches the same core `hc`
 does (`HC_SESSION` picks one) and `hc` starts it when none is running. The
-only requirement is `hc` on `PATH`, plus a Ghostty checkout for the build
-(`GHOSTTY_SRC`, else `vendor/ghostty`, else the sibling herdr-core's) and Zig
-0.16 (`ZIG`).
+only requirement is `hc` on `PATH`: the terminal emulator is
+[`alacritty_terminal`](https://crates.io/crates/alacritty_terminal), built from
+the crate, so there is no Zig and no Ghostty checkout to fetch.
 
 Nothing of herdr-core is linked: the protocol, the terminal emulator binding
 and the drawing are all here.
@@ -90,7 +90,7 @@ The window is one file per concern:
 | file | what |
 | --- | --- |
 | `src/core.rs` | the framed connection through `hc connect`: calls, events, streams |
-| `src/vt/` | libghostty-vt: the screen, its frame, keys, mouse, history |
+| `src/vt/` | the screen (alacritty_terminal): its frame, keys, mouse, history |
 | `src/model.rs` | spaces, tabs, terminals, machines and the agents rollup (no IO) |
 | `src/find.rs` | the ^K palette: what can be opened, and what a query keeps |
 | `src/term.rs` | one terminal: attach, feed bytes, encode keys, snapshot |
@@ -99,7 +99,7 @@ The window is one file per concern:
 | `src/ui.rs` | drawing only |
 
 It uses `ratatui` and `crossterm` for the screen, keys and mouse, and
-libghostty-vt (built by Zig from a Ghostty checkout) to draw each pane, so a
+`alacritty_terminal` (the emulator Alacritty uses) to draw each pane, so a
 pane looks exactly like the program drew it.
 
 ## Status

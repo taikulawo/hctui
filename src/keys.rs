@@ -138,9 +138,9 @@ impl App {
         let space = self.model.space().map(|s| (s.folder.clone(), s.machine.clone()));
         // Not a terminal: the core dials it and keeps it under a name.
         if let PromptKind::Machine = kind {
-            let tag = self.core.new_tag();
+            let tag = self.core().new_tag();
             self.pending.insert(tag, Pending::Machine);
-            self.core.call(tag, "machine.add", json!({"target": line}));
+            self.core().call(tag, "machine.add", json!({"target": line}));
             return;
         }
         // A space: a shell in that folder, there.
@@ -150,7 +150,7 @@ impl App {
             } else {
                 line.to_string()
             };
-            let tag = self.core.new_tag();
+            let tag = self.core().new_tag();
             let mut params = json!({"no_parent": true});
             if let Some(on) = &machine {
                 params["on"] = json!(on);
@@ -159,10 +159,10 @@ impl App {
                 params["cwd"] = json!(folder);
             }
             self.pending.insert(tag, Pending::Run { folder });
-            self.core.call(tag, "terminal.run", params);
+            self.core().call(tag, "terminal.run", params);
             return;
         }
-        let tag = self.core.new_tag();
+        let tag = self.core().new_tag();
         let mut params = json!({"line": line, "no_parent": true});
         let folder = match kind {
             PromptKind::Command => space.map(|(f, _)| f).unwrap_or_default(),
@@ -172,7 +172,7 @@ impl App {
             params["cwd"] = json!(folder);
         }
         self.pending.insert(tag, Pending::Run { folder });
-        self.core.call(tag, "terminal.run", params);
+        self.core().call(tag, "terminal.run", params);
     }
 
     fn composer_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
@@ -254,10 +254,10 @@ impl App {
         let Some(address) = self.model.focused_address() else {
             return;
         };
-        let tag = self.core.new_tag();
+        let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Other);
         // The core pastes, then submits, waiting out an unfinished draft.
-        self.core.call(tag, "terminal.send", json!({"terminal": address, "text": text}));
+        self.core().call(tag, "terminal.send", json!({"terminal": address, "text": text}));
     }
 
     /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
@@ -428,14 +428,14 @@ impl App {
                 _ => {}
             }
         }
-        let Some((code, mods, text, unshifted)) = encode(key, ctrl, alt) else {
+        let Some((pressed, mods, text)) = encode(key, ctrl, alt) else {
             return false;
         };
         let Some(view) = self.views.get(&address) else {
             return false;
         };
-        let bytes = view.key(code, mods, &text, unshifted);
-        view.input(&self.core, &bytes);
+        let bytes = view.key(&pressed, mods, &text);
+        view.input(self.core(), &bytes);
         true
     }
 
@@ -459,7 +459,7 @@ impl App {
                 } else {
                     text.into_bytes()
                 };
-                view.input(&self.core, &bytes);
+                view.input(self.core(), &bytes);
                 true
             }
             _ => false,
@@ -471,7 +471,11 @@ impl App {
     /// the wheel, or the program's own mouse if it takes it.
     pub fn mouse(&mut self, ev: MouseEvent) -> bool {
         // Shift is how a person takes the mouse back from the program.
-        let mods = if ev.modifiers.contains(KeyModifiers::SHIFT) { vt::MODS_SHIFT } else { 0 };
+        let mods = vt::Mods {
+            shift: ev.modifiers.contains(KeyModifiers::SHIFT),
+            ctrl: ev.modifiers.contains(KeyModifiers::CONTROL),
+            alt: ev.modifiers.contains(KeyModifiers::ALT),
+        };
         match ev.kind {
             MouseEventKind::ScrollUp => self.wheel(ev, true, mods),
             MouseEventKind::ScrollDown => self.wheel(ev, false, mods),
@@ -495,29 +499,32 @@ impl App {
 
     /// The program's mouse first when it asked for it and shift doesn't take
     /// it back; otherwise the viewport walks history.
-    fn wheel(&mut self, ev: MouseEvent, up: bool, mods: u16) -> bool {
+    fn wheel(&mut self, ev: MouseEvent, up: bool, mods: vt::Mods) -> bool {
         let Some(area) = self.hit(Hit::Pane, ev.column, ev.row) else { return false };
         let Some(address) = self.model.focused_address() else { return false };
-        let to_program =
-            mods == 0 && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
+        let plain = mods == vt::Mods::default();
+        let to_program = plain && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
+        let core = self.core.as_ref();
         let Some(view) = self.views.get_mut(&address) else { return false };
         if to_program {
             let event = vt::Mouse {
-                action: vt::mouse::PRESS,
-                button: if up { vt::mouse::FOUR } else { vt::mouse::FIVE },
+                action: vt::Action::Press,
+                button: if up { vt::Button::WheelUp } else { vt::Button::WheelDown },
                 x: ev.column - area.x,
                 y: ev.row - area.y,
                 mods,
             };
             let bytes = view.mouse(event);
-            view.input(&self.core, &bytes);
+            if let Some(core) = core {
+                view.input(core, &bytes);
+            }
         } else {
             view.scroll(if up { -3 } else { 3 });
         }
         true
     }
 
-    fn click(&mut self, x: u16, y: u16, mods: u16) -> bool {
+    fn click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
         match self.at(x, y) {
             Some(Hit::Pane) => {
                 let area = self.hit(Hit::Pane, x, y).expect("just hit");
@@ -525,13 +532,13 @@ impl App {
                 self.focus = Focus::Pane;
                 let takes_mouse =
                     self.model.focused_address().and_then(|a| self.views.get(&a)).is_some_and(View::takes_mouse);
-                if takes_mouse && mods == 0 {
+                if takes_mouse && mods == vt::Mods::default() {
                     let Some(address) = self.model.focused_address() else { return false };
                     let Some(view) = self.views.get(&address) else { return false };
                     let event =
-                        vt::Mouse { action: vt::mouse::PRESS, button: vt::mouse::LEFT, x: cell.0, y: cell.1, mods };
+                        vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
                     let bytes = view.mouse(event);
-                    view.input(&self.core, &bytes);
+                    view.input(self.core(), &bytes);
                     return true;
                 }
                 // Ours: start a text selection.
@@ -654,7 +661,7 @@ impl App {
         } else {
             text.into_bytes()
         };
-        view.input(&self.core, &bytes);
+        view.input(self.core(), &bytes);
         true
     }
 }
@@ -670,7 +677,7 @@ impl App {
 
 /// Puts text on the clipboard: OSC 52 for the outer terminal, and the usual
 /// helpers for a local one (whichever exists).
-fn copy(text: &str) {
+pub(crate) fn copy(text: &str) {
     use std::io::Write as _;
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
@@ -712,64 +719,37 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A crossterm key as libghostty encodes it: (key code, mods, text, unshifted).
-fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(i32, u16, String, char)> {
-    use vt::key;
+/// A crossterm key as the screen encodes it: the key, its modifiers, and the
+/// text it types.
+fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(vt::Key, vt::Mods, String)> {
+    use vt::{Key, NamedKey};
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let mut mods = 0;
-    if shift {
-        mods |= vt::MODS_SHIFT;
-    }
-    if ctrl {
-        mods |= vt::MODS_CTRL;
-    }
-    if alt {
-        mods |= vt::MODS_ALT;
-    }
-    let (code, ch) = match key.code {
-        KeyCode::Char(c) => {
-            let lower = c.to_ascii_lowercase();
-            let code = match lower {
-                'a'..='z' => key::A + (lower as i32 - 'a' as i32),
-                '0'..='9' => key::DIGIT_0 + (lower as i32 - '0' as i32),
-                '`' => key::BACKQUOTE,
-                '\\' => key::BACKSLASH,
-                '[' => key::BRACKET_LEFT,
-                ']' => key::BRACKET_RIGHT,
-                ',' => key::COMMA,
-                '=' => key::EQUAL,
-                '-' => key::MINUS,
-                '.' => key::PERIOD,
-                '\'' => key::QUOTE,
-                ';' => key::SEMICOLON,
-                '/' => key::SLASH,
-                ' ' => key::SPACE,
-                _ => return None,
-            };
-            (code, c)
-        }
-        KeyCode::Enter => (key::ENTER, '\0'),
-        KeyCode::Tab => (key::TAB, '\0'),
-        KeyCode::Backspace => (key::BACKSPACE, '\0'),
-        KeyCode::Esc => (key::ESCAPE, '\0'),
-        KeyCode::Delete => (key::DELETE, '\0'),
-        KeyCode::Insert => (key::INSERT, '\0'),
-        KeyCode::Home => (key::HOME, '\0'),
-        KeyCode::End => (key::END, '\0'),
-        KeyCode::PageUp => (key::PAGE_UP, '\0'),
-        KeyCode::PageDown => (key::PAGE_DOWN, '\0'),
-        KeyCode::Up => (key::UP, '\0'),
-        KeyCode::Down => (key::DOWN, '\0'),
-        KeyCode::Left => (key::LEFT, '\0'),
-        KeyCode::Right => (key::RIGHT, '\0'),
-        KeyCode::F(n) if (1..=12).contains(&n) => (key::F1 + n as i32 - 1, '\0'),
+    let mods = vt::Mods { shift, ctrl, alt };
+    let (pressed, ch) = match key.code {
+        KeyCode::Char(c) => (Key::Char(c), Some(c)),
+        KeyCode::Enter => (Key::Named(NamedKey::Enter), None),
+        KeyCode::Tab => (Key::Named(NamedKey::Tab), None),
+        KeyCode::Backspace => (Key::Named(NamedKey::Backspace), None),
+        KeyCode::Esc => (Key::Named(NamedKey::Escape), None),
+        KeyCode::Delete => (Key::Named(NamedKey::Delete), None),
+        KeyCode::Insert => (Key::Named(NamedKey::Insert), None),
+        KeyCode::Home => (Key::Named(NamedKey::Home), None),
+        KeyCode::End => (Key::Named(NamedKey::End), None),
+        KeyCode::PageUp => (Key::Named(NamedKey::PageUp), None),
+        KeyCode::PageDown => (Key::Named(NamedKey::PageDown), None),
+        KeyCode::Up => (Key::Named(NamedKey::Up), None),
+        KeyCode::Down => (Key::Named(NamedKey::Down), None),
+        KeyCode::Left => (Key::Named(NamedKey::Left), None),
+        KeyCode::Right => (Key::Named(NamedKey::Right), None),
+        KeyCode::F(n) if (1..=12).contains(&n) => (Key::Named(NamedKey::Function(n)), None),
         _ => return None,
     };
-    // Ctrl and Alt turn a character into a modified key: no text, the unshifted
-    // codepoint still lets the encoder name it.
-    let text = if ch == '\0' || ctrl || alt { String::new() } else { ch.to_string() };
-    let unshifted = if ch == '\0' { ' ' } else { ch.to_ascii_lowercase() };
-    Some((code, mods, text, unshifted))
+    // Ctrl and Alt turn a character into a modified key: no text.
+    let text = match ch {
+        Some(c) if !ctrl && !alt => c.to_string(),
+        _ => String::new(),
+    };
+    Some((pressed, mods, text))
 }
 
 #[cfg(test)]
@@ -778,15 +758,21 @@ mod tests {
 
     #[test]
     fn typing_keys_encodes_like_a_terminal() {
+        use vt::{Key, NamedKey};
         let press = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        assert_eq!(encode(press('a'), false, false), Some((vt::key::A, 0, "a".into(), 'a')));
-        assert_eq!(encode(press('1'), false, false), Some((vt::key::DIGIT_0 + 1, 0, "1".into(), '1')));
-        assert_eq!(encode(press('c'), true, false), Some((vt::key::A + 2, vt::MODS_CTRL, String::new(), 'c')));
-        assert_eq!(encode(press('x'), false, true), Some((vt::key::A + 23, vt::MODS_ALT, String::new(), 'x')));
+        assert_eq!(encode(press('a'), false, false), Some((Key::Char('a'), vt::Mods::default(), "a".into())));
+        assert_eq!(encode(press('1'), false, false), Some((Key::Char('1'), vt::Mods::default(), "1".into())));
+        let ctrl_c = (Key::Char('c'), vt::Mods { ctrl: true, ..vt::Mods::default() }, String::new());
+        assert_eq!(encode(press('c'), true, false), Some(ctrl_c));
+        let alt_x = (Key::Char('x'), vt::Mods { alt: true, ..vt::Mods::default() }, String::new());
+        assert_eq!(encode(press('x'), false, true), Some(alt_x));
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(encode(up, false, false), Some((vt::key::UP, 0, String::new(), ' ')));
+        assert_eq!(encode(up, false, false), Some((Key::Named(NamedKey::Up), vt::Mods::default(), String::new())));
         let f5 = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
-        assert_eq!(encode(f5, false, false), Some((vt::key::F1 + 4, 0, String::new(), ' ')));
+        assert_eq!(
+            encode(f5, false, false),
+            Some((Key::Named(NamedKey::Function(5)), vt::Mods::default(), String::new()))
+        );
     }
 
     #[test]

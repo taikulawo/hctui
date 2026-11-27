@@ -85,7 +85,8 @@ pub enum PromptKind {
 }
 
 pub struct App {
-    pub core: Core,
+    /// The core; None until the window connects (tests build one without).
+    pub core: Option<Core>,
     pub model: Model,
     pub views: HashMap<String, View>,
     pub channels: HashMap<u32, String>,
@@ -126,10 +127,16 @@ pub struct App {
     pub selection: Option<((u16, u16), (u16, u16))>,
 }
 
+impl Default for App {
+    fn default() -> App {
+        App::new()
+    }
+}
+
 impl App {
-    pub fn new(core: Core) -> App {
+    pub fn new() -> App {
         App {
-            core,
+            core: None,
             model: Model::default(),
             views: HashMap::new(),
             channels: HashMap::new(),
@@ -159,10 +166,26 @@ impl App {
         }
     }
 
+    /// Connects the core: every call after this one reaches it.
+    pub fn connect(&mut self, tx: std::sync::mpsc::Sender<Msg>) -> Result<(), String> {
+        self.connect_with(tx, std::env::vars_os())
+    }
+
+    /// `connect`, with the environment `hc` runs in (a test names its own
+    /// session, so it never reaches the machine's core).
+    pub fn connect_with(
+        &mut self,
+        tx: std::sync::mpsc::Sender<Msg>,
+        env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<(), String> {
+        self.core = Some(Core::connect_with(tx, env)?);
+        Ok(())
+    }
+
     /// Loads the terminals and the saved layout.
     pub fn start(&mut self) {
         let saved = self.load_saved();
-        match self.core.call_sync("terminal.list", json!({"all": false})) {
+        match self.core().call_sync("terminal.list", json!({"all": false})) {
             Ok(list) => {
                 self.absorb_list(&list);
                 if let Some(saved) = saved {
@@ -175,18 +198,23 @@ impl App {
             Err(e) => self.notice = Some(format!("cannot list terminals: {}", e.message)),
         }
         // The full machine records, not just the names the terminal list gives.
-        if let Ok(list) = self.core.call_sync("machine.list", json!({})) {
+        if let Ok(list) = self.core().call_sync("machine.list", json!({})) {
             self.absorb_machines(&list["machines"]);
         }
         self.subscribe();
     }
 
+    /// The connected core. Every caller but `connect` runs after it.
+    pub fn core(&self) -> &Core {
+        self.core.as_ref().expect("connected")
+    }
+
     /// Hears every fact change (status, turn, title, exit) as it happens,
     /// instead of only seeing what a poll catches.
     fn subscribe(&mut self) {
-        let tag = self.core.new_tag();
+        let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Other);
-        self.core.call(tag, "events.subscribe", json!({}));
+        self.core().call(tag, "events.subscribe", json!({}));
     }
 
     /// The machines this core reaches, as `terminal.list` and `machine.list`
@@ -289,7 +317,9 @@ impl App {
             return;
         }
         let mut view = View::new(address, 120, 40);
-        if let Some(tag) = view.attach(&self.core) {
+        if self.core.is_some()
+            && let Some(tag) = view.attach(self.core())
+        {
             self.pending.insert(tag, Pending::Attach { address: address.into() });
         }
         self.views.insert(address.into(), view);
@@ -300,8 +330,11 @@ impl App {
         if !self.views.contains_key(address) {
             self.attach(address);
         }
+        let core = self.core.as_ref();
         let view = self.views.get_mut(address).expect("just attached");
-        view.resize(&self.core, cols, rows);
+        if let Some(core) = core {
+            view.resize(core, cols, rows);
+        }
         view
     }
 
@@ -437,7 +470,13 @@ impl App {
                 // The program's queries (colors, sizes) are answered by the
                 // local screen; it must hear the answers, as a terminal would.
                 let answers = view.screen.take_responses();
-                view.input(&self.core, &answers);
+                if let Some(core) = self.core.as_ref() {
+                    view.answer(core, &answers);
+                }
+                // OSC 52: what the program copied, on this machine's clipboard.
+                if let Some(text) = view.screen.take_clipboard() {
+                    crate::keys::copy(&text);
+                }
                 true
             }
             CLOSE => {
@@ -461,7 +500,7 @@ impl App {
                 match result {
                     Ok(v) => {
                         let channel = v["channel"].as_u64().unwrap_or(0) as u32;
-                        view.attached(channel);
+                        view.attached(channel, v["automatic_input"].as_bool().unwrap_or(false));
                         self.channels.insert(channel, address);
                         // The core answers with the size it now has.
                         let cols = v["terminal"]["cols"].as_u64().unwrap_or(0) as u16;
@@ -542,17 +581,20 @@ impl App {
     /// Work that happens on a clock: listing terminals, reading transcripts.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self.core.is_none() {
+            return changed;
+        }
         if self.last_list.elapsed() > Duration::from_secs(3) {
             self.last_list = Instant::now();
-            let tag = self.core.new_tag();
+            let tag = self.core().new_tag();
             self.pending.insert(tag, Pending::List);
-            self.core.call(tag, "terminal.list", json!({"all": false}));
+            self.core().call(tag, "terminal.list", json!({"all": false}));
         }
         if self.last_machines.elapsed() > Duration::from_secs(10) {
             self.last_machines = Instant::now();
-            let tag = self.core.new_tag();
+            let tag = self.core().new_tag();
             self.pending.insert(tag, Pending::Machines);
-            self.core.call(tag, "machine.list", json!({}));
+            self.core().call(tag, "machine.list", json!({}));
         }
         if self.right == RightSide::Chat && self.last_chat.elapsed() > Duration::from_millis(700) {
             self.last_chat = Instant::now();
@@ -666,7 +708,9 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
         dirty |= app.tick();
     }
     app.save();
-    app.core.shutdown();
+    if let Some(core) = app.core.as_mut() {
+        core.shutdown();
+    }
     let _ = crossterm::execute!(
         std::io::stdout(),
         event::DisableMouseCapture,

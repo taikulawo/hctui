@@ -20,6 +20,8 @@ pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
 pub const CLOSE: u8 = 2;
 pub const RESIZE: u8 = 3;
+/// Viewer → core: terminal-generated replies, not human activity.
+pub const AUTOMATIC_INPUT: u8 = 6;
 
 pub const MAX_PAYLOAD: usize = 16 << 20;
 
@@ -82,10 +84,22 @@ pub struct Core {
 }
 
 impl Core {
-    /// Starts `hc connect`, which finds or starts this session's core.
+    /// Starts `hc connect`, which finds or starts this session's core. The
+    /// environment is the process's own: `HC_SESSION` and the XDG folders
+    /// pick the core, so a test hands its session to the child explicitly.
     pub fn connect(tx: Sender<Msg>) -> Result<Core, String> {
+        Core::connect_with(tx, std::env::vars_os())
+    }
+
+    /// `connect`, with the environment `hc` runs in.
+    pub fn connect_with(
+        tx: Sender<Msg>,
+        env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<Core, String> {
         let mut child = Command::new("hc")
             .arg("connect")
+            .env_clear()
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

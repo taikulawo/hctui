@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-links = "ghostty-vt"
+
+[lib]
+name = "herdr_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "herdr-tui"
+path = "src/main.rs"
 
 [dependencies]
 ratatui = "0.29"
@@ -12,9 +19,7 @@ crossterm = { version = "0.28", features = ["event-stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-width = "0.2"
-
-[build-dependencies]
-# Nothing: libghostty-vt is built by Zig directly (see build.rs).
+alacritty_terminal = { version = "0.26", default-features = false }
 
 [profile.release]
 lto = "thin"

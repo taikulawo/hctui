@@ -1,15 +1,14 @@
 //! One core terminal as a pane shows it: attach, feed bytes into a local
-//! libghostty screen, encode keys and mouse for that screen's modes, and
-//! snapshot the grid for drawing.
+//! screen, encode keys and mouse for that screen's modes, and snapshot the
+//! grid for drawing.
 
 use serde_json::json;
 
-use crate::core::{Core, DATA, RESIZE};
-use crate::vt::{Frame, Mouse, Terminal as Screen};
+use crate::core::{AUTOMATIC_INPUT, Core, DATA, RESIZE};
+use crate::vt::{Frame, Key, Mods, Mouse, Terminal as Screen};
 
 /// How much history a pane keeps locally (the core sends its own on attach).
 const HISTORY_LINES: usize = 5000;
-const SCROLLBACK_BYTES: usize = 8 << 20;
 /// A cell in pixels, for the program's image and mouse-pixel reports. The TUI
 /// draws no pixels, so any plausible cell does.
 const CELL_PX: (u32, u32) = (10, 20);
@@ -18,6 +17,9 @@ pub struct View {
     pub address: String,
     /// The attach stream; None until `terminal.attach` answers.
     pub channel: Option<u32>,
+    /// The stream takes terminal-generated replies as AUTOMATIC_INPUT, so the
+    /// core doesn't mistake them for typing.
+    pub automatic: bool,
     /// The request tag of the attach in flight.
     pub attaching: Option<u64>,
     pub screen: Screen,
@@ -39,8 +41,9 @@ impl View {
         View {
             address: address.into(),
             channel: None,
+            automatic: false,
             attaching: None,
-            screen: Screen::new(cols, rows, SCROLLBACK_BYTES, CELL_PX),
+            screen: Screen::new(cols, rows, HISTORY_LINES, CELL_PX),
             size: (cols, rows),
             offset: 0,
             dirty: true,
@@ -73,9 +76,10 @@ impl View {
     }
 
     /// The core answered the attach: start reading its stream.
-    pub fn attached(&mut self, channel: u32) {
+    pub fn attached(&mut self, channel: u32, automatic: bool) {
         self.attaching = None;
         self.channel = Some(channel);
+        self.automatic = automatic;
         self.dirty = true;
     }
 
@@ -103,16 +107,26 @@ impl View {
 
     /// Types into the program: bytes already encoded for its modes.
     pub fn input(&self, core: &Core, bytes: &[u8]) {
+        self.send(core, DATA, bytes);
+    }
+
+    /// Answers the program's queries: not typing, so marked automatic when
+    /// the core's stream takes that.
+    pub fn answer(&self, core: &Core, bytes: &[u8]) {
+        self.send(core, if self.automatic { AUTOMATIC_INPUT } else { DATA }, bytes);
+    }
+
+    fn send(&self, core: &Core, kind: u8, bytes: &[u8]) {
         if let Some(channel) = self.channel
             && !bytes.is_empty()
         {
-            core.frame(channel, DATA, bytes);
+            core.frame(channel, kind, bytes);
         }
     }
 
     /// One key press, encoded for this screen's keyboard modes.
-    pub fn key(&self, key: i32, mods: u16, text: &str, unshifted: char) -> Vec<u8> {
-        self.screen.encode_key(key, mods, text, unshifted)
+    pub fn key(&self, key: &Key, mods: Mods, text: &str) -> Vec<u8> {
+        self.screen.encode_key(key, mods, text)
     }
 
     /// A mouse event at a cell, encoded for the program's tracking mode. Empty
