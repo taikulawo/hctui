@@ -52,7 +52,11 @@ impl App {
                 }
                 KeyCode::Char('b') => {
                     self.focus = Focus::Agents;
-                    self.agents_cursor = Some(self.agents_cursor.unwrap_or(0));
+                    self.sidebar_cursor = self
+                        .model
+                        .focused_address()
+                        .map(Hit::AgentRow)
+                        .or_else(|| self.model.space().map(|_| Hit::Space(self.model.active)));
                     return true;
                 }
                 KeyCode::Char('n') => {
@@ -191,7 +195,11 @@ impl App {
                 }
                 KeyCode::Char('b') => {
                     self.focus = Focus::Agents;
-                    self.agents_cursor = Some(self.agents_cursor.unwrap_or(0));
+                    self.sidebar_cursor = self
+                        .model
+                        .focused_address()
+                        .map(Hit::AgentRow)
+                        .or_else(|| self.model.space().map(|_| Hit::Space(self.model.active)));
                     return true;
                 }
                 KeyCode::Char('n') => {
@@ -252,30 +260,37 @@ impl App {
         self.core.call(tag, "terminal.send", json!({"terminal": address, "text": text}));
     }
 
+    /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
+    /// the keyboard.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
-        let count = self.model.agents().len();
+        let rows = self.sidebar_rows.clone();
+        if rows.is_empty() {
+            return true;
+        }
+        let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
         match key.code {
             KeyCode::Esc => self.focus = Focus::Pane,
-            KeyCode::Up | KeyCode::Char('k') => {
-                let at = self.agents_cursor.unwrap_or(0).saturating_sub(1);
-                self.agents_cursor = Some(at.min(count.saturating_sub(1)));
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
             KeyCode::Down | KeyCode::Char('j') => {
-                let at = (self.agents_cursor.unwrap_or(0) + 1).min(count.saturating_sub(1));
-                self.agents_cursor = Some(at);
+                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
             }
             KeyCode::Right | KeyCode::Tab => {
                 self.focus = Focus::Tabs;
                 self.tab_cursor = Some(self.model.space().map_or(0, |s| s.active));
             }
-            KeyCode::Enter => {
-                let address = self.model.agents().get(self.agents_cursor.unwrap_or(0)).map(|t| t.address.clone());
-                if let Some(address) = address {
+            KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
+                Hit::AgentRow(address) => {
                     self.model.focus(&address);
                     self.attach(&address);
                     self.focus = Focus::Pane;
                 }
-            }
+                Hit::Space(i) => {
+                    self.model.active = i.min(self.model.spaces.len().saturating_sub(1));
+                    self.open_focused();
+                    self.focus = Focus::Pane;
+                }
+                _ => {}
+            },
             _ => {}
         }
         true
@@ -347,7 +362,7 @@ impl App {
             KeyCode::Esc => self.focus = Focus::Pane,
             KeyCode::Left if self.tab_cursor == Some(0) => {
                 self.focus = Focus::Agents;
-                self.agents_cursor = Some(self.agents_cursor.unwrap_or(0));
+                self.sidebar_cursor = self.model.focused_address().map(Hit::AgentRow);
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 let at = self.tab_cursor.unwrap_or(0).saturating_sub(1);
@@ -377,7 +392,7 @@ impl App {
             match key.code {
                 KeyCode::Char('b') => {
                     self.focus = Focus::Agents;
-                    self.agents_cursor = Some(0);
+                    self.sidebar_cursor = Some(Hit::Space(self.model.active));
                     return true;
                 }
                 KeyCode::Char('l') => {
@@ -575,17 +590,15 @@ impl App {
                 self.ask_space(machine);
                 true
             }
-            Some(Hit::Agent(i)) => {
-                let address = self.model.agents().get(i).map(|t| t.address.clone());
-                match address {
-                    Some(address) => {
-                        self.model.focus(&address);
-                        self.attach(&address);
-                        self.focus = Focus::Pane;
-                        true
-                    }
-                    None => false,
-                }
+            Some(Hit::AgentRow(address)) => {
+                self.model.focus(&address);
+                self.attach(&address);
+                self.focus = Focus::Pane;
+                true
+            }
+            Some(Hit::NewTab) => {
+                self.ask_command();
+                true
             }
             None => false,
         }
@@ -780,7 +793,7 @@ mod tests {
     fn a_click_finds_the_thing_drawn_there() {
         let hits = [
             (Hit::Space(0), Rect { x: 0, y: 1, width: 28, height: 1 }),
-            (Hit::Agent(1), Rect { x: 0, y: 7, width: 28, height: 1 }),
+            (Hit::AgentRow("t1".into()), Rect { x: 0, y: 7, width: 28, height: 1 }),
             (Hit::Tab(0), Rect { x: 28, y: 0, width: 8, height: 1 }),
             (Hit::Pane, Rect { x: 28, y: 1, width: 100, height: 30 }),
         ];
@@ -789,8 +802,8 @@ mod tests {
             hits.iter().find(|(h, r)| *h == hit && r.contains((x, y).into())).map(|(_, r)| *r)
         };
         assert_eq!(at(Hit::Space(0), 5, 1), Some(Rect { x: 0, y: 1, width: 28, height: 1 }));
-        assert_eq!(at(Hit::Agent(1), 5, 7), Some(Rect { x: 0, y: 7, width: 28, height: 1 }));
-        assert_eq!(at(Hit::Agent(1), 5, 8), None, "past it");
+        assert_eq!(at(Hit::AgentRow("t1".into()), 5, 7), Some(Rect { x: 0, y: 7, width: 28, height: 1 }));
+        assert_eq!(at(Hit::AgentRow("t1".into()), 5, 8), None, "past it");
         assert_eq!(at(Hit::Pane, 40, 20), Some(Rect { x: 28, y: 1, width: 100, height: 30 }));
         assert_eq!(at(Hit::Pane, 10, 20), None, "over the sidebar");
         assert_eq!(at(Hit::Tab(0), 30, 0), Some(Rect { x: 28, y: 0, width: 8, height: 1 }));

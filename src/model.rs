@@ -75,27 +75,9 @@ impl Terminal {
         }
     }
 
-    /// What the agents list says in words, as the app's sidebar does: "needs
-    /// you" for a block, the agent's own word otherwise.
-    pub fn saying(&self) -> &'static str {
-        match self.word() {
-            "blocked" | "error" => "needs you",
-            "running" => "running",
-            "working" => "working",
-            "done" => "done",
-            "idle" => "idle",
-            _ => "ended",
-        }
-    }
-
     /// The machine it runs on: `vps` in `vps/t7`, None here.
     pub fn machine(&self) -> Option<&str> {
         machine_of(&self.address)
-    }
-
-    /// Its own address here: `t7` for `vps/t7`.
-    pub fn local(&self) -> &str {
-        self.address.rsplit('/').next().unwrap_or(&self.address)
     }
 
     /// How long since it last changed: `5m`, `2h`, `1d`.

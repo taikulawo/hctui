@@ -23,7 +23,8 @@ pub enum Focus {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Hit {
     Space(usize),
-    Agent(usize),
+    /// An agent row in the sidebar: the terminal it opens.
+    AgentRow(String),
     Tab(usize),
     Pane,
     Composer,
@@ -36,6 +37,8 @@ pub enum Hit {
     NewSpaceOn(Option<String>),
     /// `+ Add machine` under the spaces.
     AddMachine,
+    /// `+ ^N` at the tab bar's right end.
+    NewTab,
     /// The sidebar's Spaces / Agents tabs.
     AgentsTab,
 }
@@ -88,7 +91,8 @@ pub struct App {
     pub channels: HashMap<u32, String>,
     pub focus: Focus,
     pub right: RightSide,
-    pub agents_cursor: Option<usize>,
+    /// The sidebar row the keyboard is on.
+    pub sidebar_cursor: Option<Hit>,
     pub tab_cursor: Option<usize>,
     pub composer: String,
     pub composer_at: usize,
@@ -96,6 +100,8 @@ pub struct App {
     /// The `^K` palette: its query, and the row picked.
     pub search: Option<String>,
     pub search_pick: Option<usize>,
+    /// The sidebar's rows as last drawn, top to bottom: what ↑↓ walk.
+    pub sidebar_rows: Vec<Hit>,
     /// `?`: the keys and the mouse, over everything.
     pub help: bool,
     /// `^E` in the chat: each tool call on its own row instead of a count.
@@ -129,13 +135,14 @@ impl App {
             channels: HashMap::new(),
             focus: Focus::Pane,
             right: RightSide::Terminal,
-            agents_cursor: None,
+            sidebar_cursor: None,
             tab_cursor: None,
             composer: String::new(),
             composer_at: 0,
             prompt: None,
             search: None,
             search_pick: None,
+            sidebar_rows: Vec::new(),
             help: false,
             show_tools: false,
             notice: None,

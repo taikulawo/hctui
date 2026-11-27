@@ -9,6 +9,7 @@ mod find;
 mod keys;
 mod model;
 mod term;
+mod theme;
 mod ui;
 mod vt;
 
