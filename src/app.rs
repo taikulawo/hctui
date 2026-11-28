@@ -554,6 +554,8 @@ pub struct App {
     /// Spaces closed this session, newest first, with the folder to reopen
     /// them in: the app's "recent spaces".
     pub recent_spaces: Vec<(String, String, Option<String>)>,
+    /// The panel each space had open, so switching back restores it.
+    pub space_panels: std::collections::BTreeMap<String, String>,
     /// Where each pane was last drawn, from the last frame: the dividers'
     /// hit areas and the peek's.
     pub pane_rects: Vec<(String, Rect)>,
@@ -645,6 +647,7 @@ impl App {
             sidebar_scroll: 0,
             ssh_config: None,
             recent_spaces: Vec::new(),
+            space_panels: std::collections::BTreeMap::new(),
             pane_rects: Vec::new(),
         }
     }
@@ -725,6 +728,7 @@ impl App {
                 self.agents_sort = sort;
             }
             self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
+            self.space_panels = saved.panels;
         }
         // Spaces in the document whose terminals are gone are not shown.
         self.prune_views();
@@ -1807,6 +1811,7 @@ impl App {
     /// reading the shared document, writing labels.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        self.remember_panel();
         if self.core.is_none() {
             return changed;
         }
@@ -1889,6 +1894,7 @@ impl App {
         saved.agents = Some(self.agents_open);
         saved.agents_sort = Some(self.agents_sort.id().into());
         saved.sidebar_width = Some(self.sidebar_width);
+        saved.panels = self.space_panels.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, bytes);
         }

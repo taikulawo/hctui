@@ -91,8 +91,7 @@ impl App {
                     None => action.str("id").map(str::to_owned).or_else(|| self.ws.active.clone()),
                 };
                 let Some(id) = id else { return Err("no such space".into()) };
-                self.ws.active = Some(id);
-                self.open_focused();
+                self.switch_space(id);
                 Ok(true)
             }
             "space.next" => self.step_space(1),
@@ -966,8 +965,7 @@ impl App {
     fn step_space(&mut self, step: isize) -> Result<bool, String> {
         let id = self.ws.next_space(step).map(|s| s.id.clone());
         let Some(id) = id else { return Ok(false) };
-        self.ws.active = Some(id);
-        self.open_focused();
+        self.switch_space(id);
         Ok(true)
     }
 
@@ -1371,6 +1369,51 @@ impl App {
         let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Listing { path: folder.into() });
         self.core().call(tag, method, params);
+    }
+
+    /// Shows another space, and with it the panel it had open.
+    pub fn switch_space(&mut self, id: String) {
+        self.remember_panel();
+        self.ws.active = Some(id);
+        self.open_focused();
+        self.restore_panel();
+    }
+
+    /// Brings back the panel the shown space had open, if any.
+    pub fn restore_panel(&mut self) {
+        let want = self.ws.active.as_ref().and_then(|id| self.space_panels.get(id)).cloned().unwrap_or_default();
+        let now = match self.panel {
+            crate::app::Panel::Files(_) => "files",
+            crate::app::Panel::Changes(_) => "changes",
+            crate::app::Panel::None => "",
+        };
+        if want == now {
+            return;
+        }
+        match want.as_str() {
+            "files" => self.open_files(),
+            "changes" => self.open_changes(),
+            _ => self.panel = crate::app::Panel::None,
+        }
+    }
+
+    /// Notes the panel the shown space has open, so switching back to it
+    /// brings the panel back (the app remembers it per space).
+    pub fn remember_panel(&mut self) {
+        let Some(space) = self.ws.active.clone() else { return };
+        let now = match self.panel {
+            crate::app::Panel::Files(_) => "files",
+            crate::app::Panel::Changes(_) => "changes",
+            crate::app::Panel::None => "",
+        };
+        let before = self.space_panels.get(&space).map(String::as_str).unwrap_or("");
+        if before != now {
+            if now.is_empty() {
+                self.space_panels.remove(&space);
+            } else {
+                self.space_panels.insert(space, now.to_string());
+            }
+        }
     }
 
     /// The Files panel's `←`: a preview closes first, then the deepest folder

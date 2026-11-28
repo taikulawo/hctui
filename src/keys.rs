@@ -312,8 +312,7 @@ impl App {
                     }
                     crate::find::PickerRow::Space { space, .. } => {
                         self.palette = None;
-                        self.ws.active = Some(space);
-                        self.open_focused();
+                        self.switch_space(space);
                         self.focus = Focus::Pane;
                     }
                     crate::find::PickerRow::Tab { tab, .. } => {
@@ -605,8 +604,7 @@ impl App {
                         self.focus = Focus::Pane;
                     }
                     Hit::Space(id) => {
-                        self.ws.active = Some(id);
-                        self.open_focused();
+                        self.switch_space(id);
                         self.focus = Focus::Pane;
                     }
                     Hit::MachineHeader(machine) => {
@@ -871,8 +869,7 @@ impl App {
             Some(Hit::Space(id)) => {
                 // The press picks the space up, in case it is dragged to reorder.
                 self.space_drag = Some(id.clone());
-                self.ws.active = Some(id);
-                self.open_focused();
+                self.switch_space(id);
                 true
             }
             Some(Hit::Chat) => {

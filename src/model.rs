@@ -479,6 +479,9 @@ pub struct Saved {
     pub agents_sort: Option<String>,
     #[serde(default)]
     pub sidebar_width: Option<u16>,
+    /// The panel each space had open (`files` or `changes`), by space id.
+    #[serde(default)]
+    pub panels: BTreeMap<String, String>,
 }
 
 impl Saved {

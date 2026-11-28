@@ -241,3 +241,29 @@ fn a_binary_file_says_it_is_not_text() {
     assert!(text.contains("blob.bin"), "the preview names the file: {text}");
     assert!(!text.contains("plain"), "and isn't another file's text");
 }
+
+#[test]
+fn a_spaces_panel_comes_back_when_its_space_does() {
+    let session = Session::new();
+    let one = session.root.join("home").join("one");
+    let two = session.root.join("home").join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    std::fs::write(one.join("a.txt"), "a\n").unwrap();
+    session.run_showing(&["--cwd", one.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
+    session.run_showing(&["--cwd", two.to_str().unwrap(), "sh", "-c", &marker("second")], "second");
+    let mut window = Window::open(&session);
+    window.until("both spaces", |w| w.app.ws.spaces.len() == 2);
+    // Open Files in the first space, then switch to the second.
+    let first = window.app.ws.spaces[0].id.clone();
+    let second = window.app.ws.spaces[1].id.clone();
+    window.app.switch_space(first.clone());
+    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.tick();
+    assert!(matches!(window.app.panel, herdr_tui::app::Panel::Files(_)));
+    window.app.switch_space(second.clone());
+    assert!(matches!(window.app.panel, herdr_tui::app::Panel::None), "the other space has no panel");
+    // Back to the first: its Files panel returns.
+    window.app.switch_space(first);
+    assert!(matches!(window.app.panel, herdr_tui::app::Panel::Files(_)), "its panel came back");
+}

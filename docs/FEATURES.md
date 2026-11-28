@@ -242,8 +242,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 - Drag to reorder, double-click to rename, wheel switches tabs — **done**.
 - Right-click: Rename, New tab, Close — **done**.
 - `+` opens the new menu (see 4.5) — **done**.
-- Files / Changes buttons, remembered per space — **done** buttons; **todo**
-  per-space memory.
+- Files / Changes buttons, remembered per space — **done** (each space's
+  panel comes back with it, and the choice is saved).
 
 ### 4.5 New menu (`new-menu` mod, the tab bar's `+`)
 - Terminal (its key), then "Start an agent": the installed agents the app's
