@@ -575,3 +575,22 @@ fn a_closed_space_can_be_reopened() {
     assert_eq!(space.folder, folder.to_str().unwrap(), "in the same folder");
     let _ = address;
 }
+
+#[test]
+fn a_context_menu_shows_each_rows_key() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    window.app.palette = None;
+    window.app.menu = Some(herdr_tui::app::Menu {
+        title: "Herdr".into(),
+        items: vec![("Command palette".into(), herdr_tui::command::Action::new("app.palette"))],
+        pick: 0,
+        at: ratatui::layout::Rect { x: 2, y: 2, width: 24, height: 3 },
+    });
+    window.draw();
+    let row = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).expect("the row");
+    let text = window.row(row.y);
+    assert!(text.contains("ctrl-shift-p") || text.contains("ctrl-p"), "the key is shown: {text}");
+}

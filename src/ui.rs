@@ -1733,7 +1733,7 @@ fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits:
         .title(Span::styled(format!(" {} ", menu.title), Style::default().fg(t.dim)));
     let inner = block.inner(pop);
     f.render_widget(block, pop);
-    for (i, (label, _)) in menu.items.iter().enumerate() {
+    for (i, (label, action)) in menu.items.iter().enumerate() {
         if i as u16 >= inner.height {
             break;
         }
@@ -1741,7 +1741,13 @@ fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits:
         let style = if on { Style::default().fg(t.foreground).bg(t.selected) } else { Style::default().fg(t.foreground).bg(t.surface) };
         let row = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
         f.buffer_mut().set_style(row, style);
-        f.buffer_mut().set_string(inner.x + 1, row.y, truncate(label, inner.width as usize - 1), style);
+        // The command's key at the row's right end, as the app's menus hint.
+        let key = crate::command::key_for(&action.name).unwrap_or("");
+        let room = (inner.width as usize).saturating_sub(key.len() + 2);
+        f.buffer_mut().set_string(inner.x + 1, row.y, truncate(label, room), style);
+        if !key.is_empty() {
+            f.buffer_mut().set_string(inner.right().saturating_sub(key.len() as u16 + 1), row.y, key, style.fg(t.dim));
+        }
         hits.push((Hit::Menu(i), row));
     }
 }

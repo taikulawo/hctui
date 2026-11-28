@@ -272,7 +272,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 
 ### 4.9 Context menu (`menu` mod)
 - Pane: Rename, Split right, Split down, Zoom, right-click target switch,
-  Send back to <parent>, Close pane — **done**; add shortcut hints (**todo**).
+  Send back to <parent>, Close pane — **done**, each row's key shown at its
+  right.
 - Tab: Rename, New tab, Close — **done**.
 - Space: Rename, New worktree, Open worktree, Remove worktree, Close —
   **done**.
