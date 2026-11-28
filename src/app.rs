@@ -59,8 +59,12 @@ pub enum Hit {
     NewSpaceOn(Option<String>),
     /// `+ Add machine` under the spaces.
     AddMachine,
-    /// The tab bar's `+`: a new tab (a menu of choices).
+    /// The tab bar's `+`: the new-tab menu.
     NewTab,
+    /// A row of the new-tab menu, by its index.
+    NewMenuRow(usize),
+    /// The attention toast over the status line.
+    Toast,
     /// The pane header's split buttons.
     SplitRight,
     SplitDown,
@@ -70,8 +74,14 @@ pub enum Hit {
     ClosePane,
     /// A tab's `×`.
     CloseTab(String),
-    /// The sidebar's Spaces / Agents tabs.
+    /// The sidebar's Spaces / Agents tabs: the Spaces tab, and the Agents one.
+    SpacesTab,
     AgentsTab,
+    /// The agents list's sort button, and the chevron folding a group.
+    AgentsSort,
+    FoldGroup(String),
+    /// An agent's pin button, drawn while the pointer is over its row.
+    PinAgent(String),
     /// A machine's header: show or hide its spaces.
     MachineHeader(Option<String>),
     /// The `quit` button at the status line's right end.
@@ -144,6 +154,11 @@ pub(crate) enum Pending {
     Diff {
         path: String,
     },
+    /// Which startable agents the new-tab menu's machine has: the answers,
+    /// one line per program.
+    Programs,
+    /// The `events.subscribe` answer: the channel its notifications come on.
+    Events,
     Other,
 }
 
@@ -207,6 +222,58 @@ pub struct Palette {
     pub query: String,
     pub pick: usize,
     pub commands: bool,
+    /// The go-to picker's "earlier" fold: whether the quiet spaces are shown.
+    pub show_earlier: bool,
+}
+
+/// The new-tab menu the tab bar's `+` opens, as the app's `new-menu` mod: a
+/// plain terminal, then the agents the app's table knows (the installed ones
+/// first), then a new space. Each row names the action it runs.
+pub struct NewMenu {
+    /// The agents offered, each with whether the machine has it.
+    pub agents: Vec<(crate::programs::Agent, bool)>,
+    /// Which row has the keyboard: 0 is the terminal, then the agents, then
+    /// the new-space row last.
+    pub pick: usize,
+}
+
+impl NewMenu {
+    /// A menu with `installed` saying whether the machine has an agent.
+    pub fn new(installed: impl Fn(&str) -> bool) -> NewMenu {
+        NewMenu { agents: crate::programs::with_installed(installed), pick: 0 }
+    }
+
+    /// The rows in order: the terminal, the agents (installed first), a new
+    /// space.
+    pub fn rows(&self) -> Vec<NewRow> {
+        let mut rows = vec![NewRow::Terminal];
+        let mut agents: Vec<&(crate::programs::Agent, bool)> = self.agents.iter().collect();
+        agents.sort_by_key(|(_, has)| !has);
+        for (agent, has) in agents {
+            rows.push(NewRow::Agent(*agent, *has));
+        }
+        rows.push(NewRow::NewSpace);
+        rows
+    }
+
+    /// The action a row runs.
+    pub fn action(&self, pick: usize) -> Option<Action> {
+        match self.rows().into_iter().nth(pick)? {
+            NewRow::Terminal => Some(Action::new("tab.new").with("argv", serde_json::json!([]))),
+            NewRow::Agent(agent, _) => {
+                Some(Action::new("tab.new").with("argv", serde_json::json!(agent.run)))
+            }
+            NewRow::NewSpace => Some(Action::new("space.new")),
+        }
+    }
+}
+
+/// One row of the new-tab menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NewRow {
+    Terminal,
+    Agent(crate::programs::Agent, bool),
+    NewSpace,
 }
 
 /// A menu under a click: the choices, the picked one, and where it sits.
@@ -221,6 +288,19 @@ pub struct Menu {
 /// tab. Keep gives it a tab; close leaves it running without a view.
 pub struct Peek {
     pub address: String,
+}
+
+/// A toast: an agent needs you or finished, drawn for a few seconds, click to
+/// go to it. The app's `toast` mod, in one line of the status bar.
+pub struct Toast {
+    pub title: String,
+    pub detail: String,
+    /// Where clicking it goes.
+    pub address: String,
+    /// Whether it is a "needs you" (red) or a "finished" (calm) one.
+    pub blocked: bool,
+    /// When it goes away, ms since the epoch.
+    pub until: u64,
 }
 
 /// A question before something that ends terminals, with the action Enter
@@ -290,6 +370,10 @@ pub struct App {
     pub unread: Vec<Option<String>>,
     pub views: HashMap<String, View>,
     pub channels: HashMap<u32, String>,
+    /// The channel `events.subscribe` sends status, turn and label news on.
+    pub events_channel: Option<u32>,
+    /// The tail of an events line split across DATA frames.
+    events_partial: Vec<u8>,
     pub focus: Focus,
     pub right: RightSide,
     /// The sidebar row the keyboard is on.
@@ -300,6 +384,12 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub palette: Option<Palette>,
     pub menu: Option<Menu>,
+    /// The new-tab menu the tab bar's `+` opens.
+    pub new_menu: Option<NewMenu>,
+    /// An agent needs you or finished: a toast over the status line.
+    pub toast: Option<Toast>,
+    /// Whether sounds play when an agent needs you or finishes (settings).
+    pub sounds: bool,
     pub peek: Option<Peek>,
     /// A question before something destructive, with the action that says yes.
     pub confirm: Option<Confirm>,
@@ -368,6 +458,18 @@ pub struct App {
     pub sidebar_width: u16,
     /// The machines whose sidebar group is folded.
     pub folded: std::collections::BTreeSet<String>,
+    /// The sidebar's `Agents` tab: every agent with a pane, across every
+    /// space, as the app's agents mod lists them.
+    pub agents_view: bool,
+    /// How the agents list groups: priority sections, or by space.
+    pub agents_sort: crate::agents::Sort,
+    /// Groups and agents folded in the agents list, by `agents::Line` key.
+    pub folded_agents_list: std::collections::BTreeSet<String>,
+    /// The row with the pointer, for the pin button that shows on hover.
+    pub agents_hover: Option<String>,
+    /// The sidebar's rows in the agents view as last drawn, top to bottom:
+    /// what ↑↓ walk.
+    pub agents_rows: Vec<Hit>,
     /// Where each pane was last drawn, from the last frame: the dividers'
     /// hit areas and the peek's.
     pub pane_rects: Vec<(String, Rect)>,
@@ -390,6 +492,8 @@ impl App {
             unread: Vec::new(),
             views: HashMap::new(),
             channels: HashMap::new(),
+            events_channel: None,
+            events_partial: Vec::new(),
             focus: Focus::Pane,
             right: RightSide::Terminal,
             sidebar_cursor: None,
@@ -399,6 +503,9 @@ impl App {
             prompt: None,
             palette: None,
             menu: None,
+            new_menu: None,
+            toast: None,
+            sounds: true,
             peek: None,
             confirm: None,
             panel: Panel::None,
@@ -435,6 +542,11 @@ impl App {
             agents_open: true,
             sidebar_width: 30,
             folded: std::collections::BTreeSet::new(),
+            agents_view: false,
+            agents_sort: crate::agents::Sort::Priority,
+            folded_agents_list: std::collections::BTreeSet::new(),
+            agents_hover: None,
+            agents_rows: Vec::new(),
             pane_rects: Vec::new(),
         }
     }
@@ -476,6 +588,7 @@ impl App {
         self.sidebar_open = config.settings.sidebar.unwrap_or(true);
         self.agents_open = config.settings.agents.unwrap_or(true);
         self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
+        self.sounds = config.settings.sounds.unwrap_or(true);
         if let Some(error) = config.errors.first() {
             self.notice = Some(format!("{error} (the defaults are in use)"));
         }
@@ -509,6 +622,9 @@ impl App {
             self.theme = saved.theme.unwrap_or_else(|| self.theme.clone());
             self.sidebar_open = saved.sidebar.unwrap_or(true);
             self.agents_open = saved.agents.unwrap_or(true);
+            if let Some(sort) = saved.agents_sort.as_deref().and_then(crate::agents::Sort::from_id) {
+                self.agents_sort = sort;
+            }
             self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
         }
         // Spaces in the document whose terminals are gone are not shown.
@@ -526,7 +642,7 @@ impl App {
     /// happens, instead of only seeing what a poll catches.
     fn subscribe(&mut self) {
         let tag = self.core().new_tag();
-        self.pending.insert(tag, Pending::Other);
+        self.pending.insert(tag, Pending::Events);
         self.core().call(tag, "events.subscribe", json!({}));
     }
 
@@ -719,6 +835,11 @@ impl App {
         self.focused_address()
     }
 
+    /// The agents list as it is drawn: the sort, the folded groups, the trees.
+    pub fn agents_list(&self) -> crate::agents::List {
+        crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list)
+    }
+
     /// The side (terminal or chat) the shown terminal is on.
     pub fn right_side(&self) -> RightSide {
         self.shown_address().and_then(|a| self.sides.get(&a).copied()).unwrap_or(self.right)
@@ -760,13 +881,18 @@ impl App {
                             t.message = data["status"]["msg"].as_str().unwrap_or_default().into();
                             t.status_ms = now_ms();
                         }
+                        // Becoming blocked alerts at once, before any turn ends.
+                        self.alert_for(&address, false);
                         true
                     }
                     "turn" => {
                         if let Some(t) = self.model.terminals.get_mut(&address) {
                             t.turn = data["turn"].as_u64().unwrap_or(t.turn);
+                            t.state = data["state"].as_str().unwrap_or(&t.state).into();
                             t.status_ms = now_ms();
                         }
+                        // Leaving working is the one edge that means "finished".
+                        self.alert_for(&address, true);
                         true
                     }
                     "title" => {
@@ -831,6 +957,22 @@ impl App {
     }
 
     fn stream(&mut self, channel: u32, kind: u8, payload: Vec<u8>) -> bool {
+        // The events subscription comes as JSON notifications on its own
+        // channel, not as a terminal's bytes.
+        if self.events_channel == Some(channel) && kind == DATA {
+            // Events are JSON lines, but a line can be split across DATA
+            // frames (the core chunks a stream at CHUNK and at size changes):
+            // hold the tail until its newline arrives.
+            self.events_partial.extend_from_slice(&payload);
+            let mut changed = false;
+            while let Some(at) = self.events_partial.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.events_partial.drain(..=at).collect();
+                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                    changed |= self.notification(&v);
+                }
+            }
+            return changed;
+        }
         let Some(address) = self.channels.get(&channel).cloned() else {
             return false;
         };
@@ -1023,6 +1165,25 @@ impl App {
                     if let Panel::Changes(panel) = &mut self.panel {
                         panel.preview = Some((path, text));
                     }
+                }
+                true
+            }
+            Some(Pending::Events) => {
+                if let Ok(v) = result {
+                    // The snapshot's terminals are the whole set as the core
+                    // sees it now.
+                    self.absorb_list(&json!({"terminals": v["terminals"]}));
+                    self.events_channel = v["channel"].as_u64().map(|c| c as u32);
+                }
+                false
+            }
+            Some(Pending::Programs) => {
+                if let Ok(result) = result
+                    && let Some(menu) = self.new_menu.as_mut()
+                {
+                    let text = crate::files::exec_text(&result);
+                    let have: std::collections::BTreeSet<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                    menu.agents = crate::programs::with_installed(|program| have.contains(program));
                 }
                 true
             }
@@ -1246,6 +1407,65 @@ impl App {
 
     // ---- attention: seen and pinned --------------------------------------
 
+    /// Tells the person an agent needs them or finished, as the app does: a
+    /// toast unless they are looking at it, a bell if sounds are on, and a
+    /// settled tab comes back when one of its agents needs you. A sub-agent or
+    /// a terminal with no pane never alerts: it isn't the person's work.
+    pub(crate) fn alert_for(&mut self, address: &str, finished: bool) {
+        let state = self.model.terminals.get(address).map(|t| t.state.clone()).unwrap_or_default();
+        let looking = self.focused_address().as_deref() == Some(address) && self.focus != Focus::Agents;
+        // Blocked (or errored) always alerts; leaving working alerts as done.
+        let blocked = matches!(state.as_str(), "blocked" | "error");
+        let done = finished && !blocked;
+        if !blocked && !done {
+            return;
+        }
+        // Only the person's own work rings: a sub-agent reports to its parent,
+        // and a terminal with no pane belongs to someone else.
+        let Some(terminal) = self.model.terminals.get(address) else { return };
+        if terminal.parent.is_some() || self.ws.pane_of(address).is_none() {
+            return;
+        }
+        // A finished turn the person was watching isn't news.
+        if done && looking {
+            return;
+        }
+        // Becoming blocked is news once, not on every later status event.
+        if blocked && self.toast.as_ref().is_some_and(|t| t.address == address && t.blocked) {
+            return;
+        }
+        if self.sounds {
+            crate::keys::bell();
+        }
+        if blocked {
+            // Needing you brings a settled tab back, as the app's alert does.
+            if let Some(tab) = self.ws.pane_of(address).map(|p| p.id.clone())
+                && let Some(space) = self.ws.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&tab).is_some()))
+                && let Some(tab) = space.tabs.iter().find(|t| t.root.get_pane(&tab).is_some())
+                && tab.settled.is_some()
+            {
+                let id = tab.id.clone();
+                self.ws.unsettle(&id);
+            }
+        }
+        let name = terminal.display().to_string();
+        let place = self
+            .ws
+            .pane_of(address)
+            .and_then(|pane| {
+                let space = self.ws.space_of_pane(&pane.id)?;
+                let tab = space.tab_of(&pane.id)?;
+                Some(format!("{} / {}", space.label(), tab.label(space)))
+            })
+            .unwrap_or_default();
+        let (title, detail) = if blocked {
+            (format!("{name} needs you"), place)
+        } else {
+            (format!("{name} finished"), place)
+        };
+        self.toast = Some(Toast { title, detail, address: address.into(), blocked, until: now_ms() + 8_000 });
+    }
+
     /// Writes `herdr.seen=<turn>` for an agent a person is looking at, raising
     /// it only (and setting it when missing), once per turn. This is what
     /// turns "done" into "idle" on every client.
@@ -1307,6 +1527,11 @@ impl App {
         let mut changed = false;
         if self.core.is_none() {
             return changed;
+        }
+        // A toast goes away when its time is up.
+        if self.toast.as_ref().is_some_and(|t| now_ms() >= t.until) {
+            self.toast = None;
+            changed = true;
         }
         if self.last_list.elapsed() > Duration::from_secs(3) {
             self.last_list = Instant::now();
@@ -1374,6 +1599,7 @@ impl App {
         saved.theme = Some(self.theme.clone());
         saved.sidebar = Some(self.sidebar_open);
         saved.agents = Some(self.agents_open);
+        saved.agents_sort = Some(self.agents_sort.id().into());
         saved.sidebar_width = Some(self.sidebar_width);
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, bytes);

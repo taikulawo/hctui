@@ -7,6 +7,7 @@
 //! pieces test without a terminal, and the integration tests drive them.
 
 pub mod actions;
+pub mod agents;
 pub mod app;
 pub mod chat;
 pub mod command;
@@ -17,6 +18,7 @@ pub mod find;
 pub mod keys;
 pub mod layout;
 pub mod model;
+pub mod programs;
 pub mod term;
 pub mod theme;
 pub mod ui;

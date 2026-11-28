@@ -51,6 +51,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_confirm(f, app, &t, area, &mut hits);
     } else if app.palette.is_some() {
         draw_palette(f, app, &t, area, &mut hits);
+    } else if let Some(menu) = &app.new_menu {
+        draw_new_menu(f, &t, menu, area, &mut hits);
     } else if let Some(menu) = &app.menu {
         draw_menu(f, app, &t, menu, area, &mut hits);
     }
@@ -85,24 +87,37 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     let at = area.right().saturating_sub(keys.chars().count() as u16 + 1);
     f.buffer_mut().set_string(at, y, keys, Style::default().fg(t.dim).bg(t.surface));
     y += 1;
-    // The two tabs of the sidebar, the one open underlined.
+    // The two tabs of the sidebar, the one open picked out.
     if y < area.bottom() {
-        let (spaces, agents) = match app.focus {
-            Focus::Agents => (Style::default().fg(t.dim), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD)),
-            _ => (Style::default().fg(t.foreground).add_modifier(Modifier::BOLD), Style::default().fg(t.dim)),
+        let spaces_on = !app.agents_view;
+        let agents_on = app.agents_view;
+        let (spaces, agents) = if spaces_on {
+            (Style::default().fg(t.foreground).add_modifier(Modifier::BOLD), Style::default().fg(t.dim))
+        } else {
+            (Style::default().fg(t.dim), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))
         };
         let row = Rect { x: area.x, y, width: area.width, height: 1 };
         f.buffer_mut().set_style(row, Style::default().bg(t.surface));
         f.buffer_mut().set_string(area.x + 1, y, "Spaces", spaces.bg(t.surface));
-        let count = format!("Agents {}", app.model.agents(&app.ws).len());
+        let count = format!("Agents {}", app.agents_list().order.len());
         f.buffer_mut().set_string(area.x + 9, y, &count, agents.bg(t.surface));
-        hits.push((Hit::AgentsTab, row));
+        let left = Rect { x: area.x, y, width: 9, height: 1 };
+        let right = Rect { x: area.x + 9, y, width: area.width.saturating_sub(9), height: 1 };
+        hits.push((Hit::SpacesTab, left));
+        hits.push((Hit::AgentsTab, right));
+        let _ = (spaces_on, agents_on);
         y += 1;
     }
     // A hairline under the band.
     if y < area.bottom() {
         f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.border));
         y += 1;
+    }
+    if app.agents_view {
+        let first = hits.len();
+        draw_agents_list(f, app, t, Rect { y, height: area.bottom().saturating_sub(y), ..area }, hits);
+        app.agents_rows = hits[first..].iter().map(|(h, _)| h.clone()).collect();
+        return;
     }
     let first = hits.len();
     // One block per machine, this computer first, then each machine by name.
@@ -149,6 +164,94 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     }
     // What ↑↓ walk: the rows in the order they are drawn.
     app.sidebar_rows = hits[first..].iter().map(|(h, _)| h.clone()).collect();
+}
+
+/// The Agents tab: every agent with a pane, across every space, grouped the
+/// way the app's agents mod groups them (sections by what they need, or by
+/// space), each parent with its sub-agents under it.
+fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+    if area.height == 0 || area.width < 8 {
+        return;
+    }
+    let list = app.agents_list();
+    // The header: the word "Agents" and a sort button saying how it is sorted.
+    let mut y = area.y;
+    let sort = app.agents_sort.name();
+    let header = Rect { x: area.x, y, width: area.width, height: 1 };
+    f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
+    f.buffer_mut().set_string(area.x + 1, y, "Agents", Style::default().fg(t.dim).bg(t.chrome));
+    let label = format!("⇅ {sort} ");
+    let at = area.right().saturating_sub(label.width() as u16 + 1);
+    if at > area.x + 8 {
+        f.buffer_mut().set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
+        hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
+    }
+    y += 1;
+    if list.order.is_empty() && y < area.bottom() {
+        f.buffer_mut().set_string(area.x + 1, y, "no agent status yet", Style::default().fg(t.dim).bg(t.chrome));
+        return;
+    }
+    let now = crate::app::now_ms();
+    for line in &list.lines {
+        if y >= area.bottom() {
+            break;
+        }
+        match line {
+            crate::agents::Line::Header { key, label, count, status, folded } => {
+                let row = Rect { x: area.x, y, width: area.width, height: 1 };
+                f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
+                let color = match status {
+                    Some("blocked") => t.blocked,
+                    Some("done") => t.done,
+                    Some("working") => t.working,
+                    _ => t.dim,
+                };
+                let chevron = if *folded { "▸" } else { "▾" };
+                f.buffer_mut().set_string(area.x + 1, y, chevron, Style::default().fg(t.dim).bg(t.chrome));
+                f.buffer_mut().set_string(area.x + 3, y, label, Style::default().fg(color).bg(t.chrome).add_modifier(Modifier::BOLD));
+                let count = count.to_string();
+                let at = area.right().saturating_sub(count.width() as u16 + 2);
+                f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(t.chrome));
+                // The chevron folds; the rest of the row does nothing.
+                let chev = Rect { x: area.x + 1, y, width: 2, height: 1 };
+                hits.push((Hit::FoldGroup(key.clone()), chev));
+                y += 1;
+            }
+            crate::agents::Line::Agent { address, depth, last, .. } => {
+                let Some(agent) = app.model.terminals.get(address) else { continue };
+                let row = Rect { x: area.x, y, width: area.width, height: 1 };
+                let shown = app.focused_address().as_deref() == Some(address.as_str());
+                let picked = app.focus == Focus::Agents
+                    && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::AgentRow(address.clone()));
+                let bg = if shown || picked { t.selected } else { t.chrome };
+                f.buffer_mut().set_style(row, Style::default().bg(bg));
+                // The tree line for a sub-agent, indented by its depth.
+                let indent = area.x + 1 + (depth * 2) as u16;
+                if *depth > 0 {
+                    f.buffer_mut().set_string(indent, y, if *last { "└" } else { "├" }, Style::default().fg(t.dim).bg(bg));
+                }
+                let glyph_at = indent + if *depth > 0 { 2 } else { 0 };
+                f.buffer_mut().set_string(glyph_at, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
+                let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 14));
+                let name_at = glyph_at + 2;
+                f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
+                // The age, then the status mark, at the right.
+                let age = agent.since(now);
+                let age_w = age.width() as u16;
+                f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
+                f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
+                hits.push((Hit::AgentRow(address.clone()), row));
+                // The pin button, drawn while the pointer is over this row.
+                if app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12 {
+                    let pin = if agent.pinned() { "⊝" } else { "⊕" };
+                    let at = area.right().saturating_sub(age_w + 5);
+                    f.buffer_mut().set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
+                    hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
+                }
+                y += 1;
+            }
+        }
+    }
 }
 
 /// This computer first, then each machine by name.
@@ -980,6 +1083,17 @@ fn draw_composer(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
 /// The status line: what just happened, or the keys for where you are.
 fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     f.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
+    // An agent needs you or finished: a toast over the status line, click to go.
+    if let Some(toast) = &app.toast {
+        let color = if toast.blocked { t.blocked } else { t.done };
+        let text = format!(" {}   {}   ", toast.title, toast.detail);
+        let width = (text.width() as u16).min(area.width);
+        let pop = Rect { x: area.x, y: area.y, width, height: 1 };
+        f.buffer_mut().set_style(pop, Style::default().bg(color));
+        f.buffer_mut().set_string(pop.x + 1, pop.y, truncate(&text, width as usize - 1), Style::default().fg(t.solid_foreground).bg(color));
+        hits.push((Hit::Toast, pop));
+        return;
+    }
     if let Some(notice) = &app.notice {
         let text = truncate(notice, area.width.saturating_sub(2) as usize);
         f.buffer_mut().set_string(area.x + 1, area.y, &text, Style::default().fg(t.blocked).bg(t.surface));
@@ -1273,9 +1387,33 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
             .map(|cmd| (cmd.name.to_string(), cmd.about.to_string()))
             .collect()
     } else {
-        crate::find::rank(&crate::find::choices(&app.model, &app.ws), &palette.query)
-            .iter()
-            .map(|c| (format!("{} {}", c.kind, c.label), c.hint.clone()))
+        crate::find::picker(&app.model, &app.ws, &palette.query, palette.show_earlier)
+            .into_iter()
+            .map(|row| match row {
+                crate::find::PickerRow::Space { label, needs, .. } => {
+                    let mark = if needs { "◉ " } else { "" };
+                    (format!("{mark}{label}"), "space".into())
+                }
+                crate::find::PickerRow::Tab { label, status, .. } => {
+                    let mark = match status {
+                        Some("blocked") => "◉ ",
+                        Some("working") => "◐ ",
+                        Some("done") => "● ",
+                        _ => "  ",
+                    };
+                    (format!("  {mark}{label}"), "tab".into())
+                }
+                crate::find::PickerRow::Earlier { count, shown } => {
+                    (format!("earlier: {count} quiet space{}", if count == 1 { "" } else { "s" }), if shown { "▴" } else { "▾" }.into())
+                }
+                crate::find::PickerRow::NewTab => ("+ new tab".into(), String::new()),
+                crate::find::PickerRow::NewSpace { machine } => {
+                    (match machine {
+                        Some(m) => format!("+ new space on {m}"),
+                        None => "+ new space".into(),
+                    }, String::new())
+                }
+            })
             .collect()
     };
     let pick = palette.pick;
@@ -1314,6 +1452,51 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
         lines.push(Line::from(Span::styled(" nothing matches", Style::default().fg(t.dim))));
     }
     f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), parts[1]);
+}
+
+/// The new-tab menu the tab bar's `+` opens: a terminal, the startable
+/// agents (the installed ones first, the rest dimmed), and a new space.
+fn draw_new_menu(f: &mut Frame, t: &Theme, menu: &crate::app::NewMenu, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+    let rows = menu.rows();
+    let width = 42.min(area.width.saturating_sub(4)).max(20);
+    let height = (rows.len() as u16 + 3).min(area.height.saturating_sub(2));
+    let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height.saturating_sub(height)) / 3, width, height };
+    f.render_widget(Clear, pop);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.popover))
+        .title(Span::styled(" New tab ", Style::default().fg(t.dim)));
+    let inner = block.inner(pop);
+    f.render_widget(block, pop);
+    // The first installed agent's number, for the 1..9 hints.
+    let mut number = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        if i as u16 >= inner.height {
+            break;
+        }
+        let on = i == menu.pick;
+        let (label, hint, enabled) = match row {
+            crate::app::NewRow::Terminal => ("Terminal".to_string(), "shell".to_string(), true),
+            crate::app::NewRow::Agent(agent, has) => {
+                if *has {
+                    number += 1;
+                    (agent.name.to_string(), if number <= 9 { number.to_string() } else { String::new() }, true)
+                } else {
+                    (agent.name.to_string(), "not installed".to_string(), false)
+                }
+            }
+            crate::app::NewRow::NewSpace => ("New space".to_string(), String::new(), true),
+        };
+        let fg = if !enabled { t.dim } else if on { t.foreground } else { t.muted };
+        let style = Style::default().fg(fg).bg(if on { t.selected } else { t.popover });
+        let line = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
+        f.buffer_mut().set_style(line, style);
+        f.buffer_mut().set_string(inner.x + 1, line.y, truncate(&label, inner.width as usize - 12), style);
+        let at = inner.right().saturating_sub(hint.width() as u16 + 1);
+        f.buffer_mut().set_string(at, line.y, &hint, Style::default().fg(t.dim).bg(if on { t.selected } else { t.popover }));
+        hits.push((Hit::NewMenuRow(i), line));
+    }
 }
 
 /// A menu under a click: the pane's items.

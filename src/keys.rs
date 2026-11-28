@@ -37,6 +37,9 @@ impl App {
         if self.palette.is_some() {
             return self.palette_key(key);
         }
+        if self.new_menu.is_some() {
+            return self.new_menu_key(key);
+        }
         if self.menu.is_some() {
             return self.menu_key(key);
         }
@@ -204,16 +207,18 @@ impl App {
     }
 
     /// The palette: type to narrow, ↑↓ pick, Enter runs (or opens), Esc
-    /// closes. In command mode it lists every command; otherwise spaces, tabs
-    /// and agents.
+    /// closes. In command mode it lists every command; otherwise the go-to
+    /// picker (spaces that need you first, their tabs, quiet spaces folded
+    /// under "earlier", then new work).
     fn palette_key(&mut self, key: KeyEvent) -> bool {
         let Some(palette) = self.palette.as_ref() else { return false };
         let commands = palette.commands;
         let query = palette.query.clone();
+        let show_earlier = palette.show_earlier;
         let count = if commands {
             crate::find::commands(&query).len()
         } else {
-            crate::find::rank(&crate::find::choices(&self.model, &self.ws), &query).len()
+            crate::find::picker(&self.model, &self.ws, &query, show_earlier).len()
         };
         match key.code {
             KeyCode::Esc => self.palette = None,
@@ -241,8 +246,8 @@ impl App {
             }
             KeyCode::Enter => {
                 let pick = palette.pick.min(count.saturating_sub(1));
-                self.palette = None;
                 if commands {
+                    self.palette = None;
                     let found = crate::find::commands(&query);
                     let Some(cmd) = found.get(pick) else { return true };
                     let action = Action::new(cmd.name);
@@ -254,32 +259,66 @@ impl App {
                     }
                     return self.run_action(action);
                 }
-                let found = crate::find::rank(&crate::find::choices(&self.model, &self.ws), &query);
-                if let Some(choice) = found.get(pick) {
-                    match &choice.target {
-                        crate::find::Target::Space(id) => {
-                            self.ws.active = Some(id.clone());
-                            self.open_focused();
+                let rows = crate::find::picker(&self.model, &self.ws, &query, show_earlier);
+                let Some(row) = rows.get(pick).cloned() else { return true };
+                match row {
+                    crate::find::PickerRow::Earlier { shown, .. } => {
+                        // The fold opens and closes in place, as the app's does.
+                        if let Some(p) = self.palette.as_mut() {
+                            p.show_earlier = !shown;
+                            p.pick = pick;
                         }
-                        crate::find::Target::Tab(id) => {
-                            self.ws.select_tab(id);
-                            self.open_focused();
-                        }
-                        crate::find::Target::Agent(address) => self.show_agent(address),
+                        return true;
                     }
-                    self.focus = Focus::Pane;
+                    crate::find::PickerRow::Space { space, .. } => {
+                        self.palette = None;
+                        self.ws.active = Some(space);
+                        self.open_focused();
+                        self.focus = Focus::Pane;
+                    }
+                    crate::find::PickerRow::Tab { tab, .. } => {
+                        self.palette = None;
+                        self.ws.select_tab(&tab);
+                        self.open_focused();
+                        self.focus = Focus::Pane;
+                    }
+                    crate::find::PickerRow::NewTab => {
+                        self.palette = None;
+                        return self.run_action(Action::new("tab.new"));
+                    }
+                    crate::find::PickerRow::NewSpace { machine } => {
+                        self.palette = None;
+                        return self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
+                    }
+                }
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Ctrl+d closes the picked tab, as the app's picker does.
+                if !commands
+                    && let Some(crate::find::PickerRow::Tab { tab, .. }) =
+                        crate::find::picker(&self.model, &self.ws, &query, show_earlier).get(palette.pick).cloned()
+                {
+                    self.palette = None;
+                    return self.run_action(Action::new("tab.close").with("id", tab));
                 }
             }
             KeyCode::Backspace => {
+                let mut query = query.clone();
+                query.pop();
+                let at = crate::find::default_pick(&crate::find::picker(&self.model, &self.ws, &query, show_earlier), &self.ws);
                 if let Some(p) = self.palette.as_mut() {
-                    p.query.pop();
-                    p.pick = 0;
+                    p.query = query;
+                    p.pick = at;
                 }
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut query = query.clone();
+                query.push(c);
+                // With a query the picker opens on the first matching tab.
+                let at = crate::find::default_pick(&crate::find::picker(&self.model, &self.ws, &query, show_earlier), &self.ws);
                 if let Some(p) = self.palette.as_mut() {
-                    p.query.push(c);
-                    p.pick = 0;
+                    p.query = query;
+                    p.pick = at;
                 }
             }
             _ => {}
@@ -298,6 +337,53 @@ impl App {
             }
             KeyCode::Esc => {
                 self.confirm = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The new-tab menu: ↑↓ pick, a digit starts that installed agent, Enter
+    /// runs the picked row, Esc closes.
+    fn new_menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.new_menu.as_ref() else { return false };
+        let rows = menu.rows().len();
+        match key.code {
+            KeyCode::Esc => self.new_menu = None,
+            KeyCode::Up => {
+                if let Some(m) = self.new_menu.as_mut() {
+                    m.pick = m.pick.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(m) = self.new_menu.as_mut() {
+                    m.pick = (m.pick + 1).min(rows.saturating_sub(1));
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // A digit starts the N-th installed agent, as the app's menu does.
+                let n = (c as u8 - b'1') as usize;
+                let installed: Vec<usize> = menu
+                    .rows()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| matches!(r, crate::app::NewRow::Agent(_, true)))
+                    .map(|(i, _)| i)
+                    .collect();
+                if let Some(&row) = installed.get(n)
+                    && let Some(action) = menu.action(row)
+                {
+                    self.new_menu = None;
+                    return self.run_action(action);
+                }
+            }
+            KeyCode::Enter => {
+                let pick = menu.pick;
+                let action = menu.action(pick);
+                self.new_menu = None;
+                if let Some(action) = action {
+                    return self.run_action(action);
+                }
             }
             _ => {}
         }
@@ -436,19 +522,42 @@ impl App {
     /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
     /// the keyboard, ←/→ switch between spaces and agents.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
-        let rows = self.sidebar_rows.clone();
+        // The Agents tab has its own rows; the Spaces tab its own. ↑↓ walk
+        // whichever is drawn, ←/→ switch between them.
+        let rows = if self.agents_view { self.agents_rows.clone() } else { self.sidebar_rows.clone() };
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = Focus::Pane;
+                return true;
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.agents_view {
+                    self.agents_view = false;
+                    self.focus = Focus::Sidebar;
+                    self.sidebar_cursor = self.ws.active.clone().map(Hit::Space);
+                }
+                return true;
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                if !self.agents_view {
+                    self.agents_view = true;
+                    self.focus = Focus::Agents;
+                    self.sidebar_cursor = self.focused_address().map(Hit::AgentRow);
+                } else {
+                    self.focus = Focus::Tabs;
+                    self.tab_cursor = self.tab().map(|t| t.id.clone());
+                }
+                return true;
+            }
+            _ => {}
+        }
         if rows.is_empty() {
             return true;
         }
         let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
         match key.code {
-            KeyCode::Esc => self.focus = Focus::Pane,
             KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
             KeyCode::Down | KeyCode::Char('j') => self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
-            KeyCode::Right | KeyCode::Tab => {
-                self.focus = Focus::Tabs;
-                self.tab_cursor = self.tab().map(|t| t.id.clone());
-            }
             KeyCode::Enter => {
                 match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                     Hit::AgentRow(address) | Hit::SubRow(address) => {
@@ -462,6 +571,9 @@ impl App {
                     }
                     Hit::MachineHeader(machine) => {
                         self.toggle_machine(machine);
+                    }
+                    Hit::FoldGroup(key) => {
+                        self.toggle_group(&key);
                     }
                     _ => {}
                 }
@@ -570,6 +682,12 @@ impl App {
             MouseEventKind::ScrollDown => self.wheel(ev, false, mods),
             MouseEventKind::Moved => {
                 self.hover = Some((ev.column, ev.row));
+                // A pin button shows on the agents row under the pointer.
+                let over = self.at(ev.column, ev.row).and_then(|h| match h {
+                    Hit::AgentRow(address) => Some(address),
+                    _ => None,
+                });
+                self.agents_hover = over;
                 false
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
@@ -706,8 +824,18 @@ impl App {
                 self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
                 true
             }
-            Some(Hit::NewTab) => {
-                self.run_action(Action::new("tab.new"));
+            Some(Hit::NewTab) => self.open_new_menu(),
+            Some(Hit::NewMenuRow(i)) => {
+                let action = self.new_menu.as_ref().and_then(|m| m.action(i));
+                self.new_menu = None;
+                action.map(|a| self.run_action(a)).unwrap_or(false)
+            }
+            Some(Hit::Toast) => {
+                // Clicking the toast goes to the agent it names.
+                let address = self.toast.take().map(|t| t.address);
+                if let Some(address) = address {
+                    self.show_agent(&address);
+                }
                 true
             }
             Some(Hit::PaneHeader(pane)) => {
@@ -732,10 +860,24 @@ impl App {
                 true
             }
             Some(Hit::FoldAgent(address)) => self.toggle_folded_agent(&address),
-            Some(Hit::AgentsTab) => {
-                let left = self.hit(Hit::AgentsTab, x, y).is_some_and(|r| x < r.x + 8);
-                self.focus = if left { Focus::Sidebar } else { Focus::Agents };
+            Some(Hit::SpacesTab) => {
+                self.agents_view = false;
+                self.focus = Focus::Sidebar;
                 true
+            }
+            Some(Hit::AgentsTab) => {
+                self.agents_view = true;
+                self.focus = Focus::Agents;
+                true
+            }
+            Some(Hit::AgentsSort) => {
+                self.agents_sort = self.agents_sort.next();
+                true
+            }
+            Some(Hit::FoldGroup(key)) => self.toggle_group(&key),
+            Some(Hit::PinAgent(address)) => {
+                let pinned = self.model.terminals.get(&address).is_none_or(|t| !t.pinned());
+                self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", pinned))
             }
             Some(Hit::MachineHeader(machine)) => self.toggle_machine(machine),
             Some(Hit::Quit) => {
@@ -788,6 +930,14 @@ impl App {
             Some(Hit::Divider(..)) => true,
             None => false,
         }
+    }
+
+    /// Folds a group in the agents list away, or back.
+    pub(crate) fn toggle_group(&mut self, key: &str) -> bool {
+        if !self.folded_agents_list.remove(key) {
+            self.folded_agents_list.insert(key.into());
+        }
+        true
     }
 
     /// Folds an agent's sub-agents away, or back.
@@ -1061,6 +1211,17 @@ fn key_name(code: KeyCode, _shift: bool) -> Option<String> {
 
 /// Puts text on the clipboard: OSC 52 for the outer terminal, and the usual
 /// helpers for a local one (whichever exists).
+/// Rings the terminal bell: the one sound a terminal can make itself, used
+/// when an agent needs the person or finishes. Off with `HERDR_TUI_NO_SOUND`.
+pub(crate) fn bell() {
+    if std::env::var_os("HERDR_TUI_NO_SOUND").is_some() {
+        return;
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(b"\x07");
+    let _ = std::io::stdout().flush();
+}
+
 pub(crate) fn copy(text: &str) {
     use std::io::Write as _;
     let mut out = std::io::stdout();

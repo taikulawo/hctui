@@ -356,3 +356,212 @@ fn a_terminal_that_ends_is_shown_as_ended() {
     let word = window.app.views[&address].ended.clone().unwrap_or_default();
     assert!(!word.is_empty(), "the core's reason is kept, not guessed");
 }
+
+#[test]
+fn the_agents_tab_lists_every_agent_across_spaces_by_priority() {
+    let session = Session::new();
+    // Two agents that report a status, in two folders: two spaces.
+    let one = session.root.join("home").join("one");
+    let two = session.root.join("home").join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let working = session.run(&["--cwd", one.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
+    let blocked = session.run(&[
+        "--cwd",
+        two.to_str().unwrap(),
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=blocked:app=codex\\033\\\\'; cat",
+    ]);
+    common::wait_until("both agents to report", || {
+        session.json(&["get", &working])["status"]["state"] == "working"
+            && session.json(&["get", &blocked])["status"]["state"] == "blocked"
+    });
+    let mut window = Window::open(&session);
+    window.until("both agents", |w| w.app.agents_list().order.len() == 2);
+    // ^B opens the Agents tab, and the blocked agent is in "Needs you" first.
+    window.chord(KeyCode::Char('b'), CTRL);
+    window.draw();
+    assert!(window.app.agents_view, "the Agents tab is open");
+    let screen = window.screen();
+    assert!(screen.contains("Needs you"), "the sections are drawn: {screen}");
+    let order = window.app.agents_list().order;
+    assert_eq!(order.first().map(String::as_str), Some(blocked.as_str()), "blocked first");
+}
+
+#[test]
+fn the_agents_sort_button_switches_between_priority_and_spaces() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
+    let mut window = Window::open(&session);
+    window.until("the agent", |w| !w.app.agents_list().order.is_empty());
+    window.chord(KeyCode::Char('b'), CTRL);
+    window.draw();
+    let sort = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::AgentsSort)
+        .map(|(_, r)| *r)
+        .expect("the sort button is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), sort.x, sort.y);
+    assert_eq!(window.app.agents_sort, herdr_tui::agents::Sort::Grouped);
+    window.draw();
+    assert!(window.screen().contains("Grouped by space"), "the button says how it sorts");
+    // Clicking again goes back.
+    let sort = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::AgentsSort).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), sort.x, sort.y);
+    assert_eq!(window.app.agents_sort, herdr_tui::agents::Sort::Priority);
+}
+
+#[test]
+fn the_agents_tab_folds_a_group_and_its_rows_go() {
+    let session = Session::new();
+    let folder = session.root.join("home");
+    session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
+    let mut window = Window::open(&session);
+    window.until("the agent", |w| !w.app.agents_list().order.is_empty());
+    window.chord(KeyCode::Char('b'), CTRL);
+    window.draw();
+    let fold = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::FoldGroup(_)))
+        .map(|(_, r)| *r)
+        .expect("a group chevron is drawn");
+    let before = window.app.agents_list().addresses().len();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
+    assert!(window.app.agents_list().addresses().len() < before, "the folded group draws no rows");
+    // The navigation order still holds the folded agents.
+    assert_eq!(window.app.agents_list().order.len(), before);
+}
+
+#[test]
+fn the_tab_bars_plus_opens_the_new_tab_menu() {
+    let session = Session::new();
+    let folder = session.root.join("home");
+    session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("here")], "here");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
+    let menu = window.app.new_menu.as_ref().expect("the new-tab menu opened");
+    let rows = menu.rows();
+    assert!(matches!(rows.first(), Some(herdr_tui::app::NewRow::Terminal)), "the terminal comes first");
+    assert!(matches!(rows.last(), Some(herdr_tui::app::NewRow::NewSpace)), "a new space last");
+    assert!(
+        rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::Agent(a, _) if a.key == "claude")),
+        "the agents the app's table knows are offered"
+    );
+    window.draw();
+    assert!(window.screen().contains("New tab"), "the menu is drawn");
+    assert!(window.screen().contains("Claude Code"), "an agent is named");
+}
+
+#[test]
+fn the_new_tab_menus_terminal_row_starts_a_shell_without_asking() {
+    let session = Session::new();
+    let folder = session.root.join("home");
+    session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
+    // Enter on the first row (the terminal) starts a shell; it never asks.
+    window.press(KeyCode::Enter, NONE);
+    assert!(window.app.new_menu.is_none(), "the menu closed");
+    assert!(window.app.prompt.is_none(), "a shell row asks nothing");
+    window.until("the second tab", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+}
+
+#[test]
+fn the_new_tab_menus_digit_starts_an_installed_agent() {
+    let session = Session::new();
+    let folder = session.root.join("home");
+    session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
+    // Pretend `claude` is installed, and press 1: it starts it in a new tab.
+    let menu = window.app.new_menu.as_mut().expect("the menu");
+    menu.agents = herdr_tui::programs::with_installed(|program| program == "claude");
+    window.press(KeyCode::Char('1'), NONE);
+    assert!(window.app.new_menu.is_none(), "the menu closed");
+    // The core ran the agent's argv; the shell's own command line fails
+    // because `claude` is not installed here, but a tab was made for it.
+    window.until("the agent's tab", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+}
+
+#[test]
+fn the_go_to_picker_folds_quiet_spaces_and_opens_one() {
+    let session = Session::new();
+    let busy = session.root.join("home").join("busy");
+    let quiet = session.root.join("home").join("quiet");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::create_dir_all(&quiet).unwrap();
+    // A working agent makes one space busy; the other has a quiet shell.
+    session.run(&["--cwd", busy.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
+    let quiet_address = session.run_showing(&["--cwd", quiet.to_str().unwrap(), "sh", "-c", &marker("quiet screen")], "quiet screen");
+    let mut window = Window::open(&session);
+    window.until("both spaces", |w| w.app.ws.spaces.len() == 2);
+    window.chord(KeyCode::Char('k'), CTRL);
+    window.draw();
+    let screen = window.screen();
+    assert!(screen.contains("earlier:"), "the quiet space is folded: {screen}");
+    // Typing the quiet space's name opens it and its first tab.
+    window.type_text("quiet");
+    window.press(KeyCode::Enter, NONE);
+    assert!(window.app.palette.is_none(), "picking closes the picker");
+    window.until("the quiet screen", |w| w.screen().contains("quiet screen"));
+    let _ = quiet_address;
+}
+
+#[test]
+fn an_agent_that_starts_needing_you_raises_a_toast() {
+    let session = Session::new();
+    // The window is watching while the agent works, then it blocks: the live
+    // change is what raises the toast.
+    let line = "printf 'ready\\n'; printf '\\033]7501;state=working:app=claude\\033\\\\'; sleep 3; printf '\\033]7501;state=blocked:app=claude\\033\\\\'; cat";
+    let address = session.run(&["sh", "-c", line]);
+    common::wait_until("working", || session.json(&["get", &address])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.contains_key(&address));
+    window.until("the toast", |w| w.app.toast.is_some());
+    let toast = window.app.toast.as_ref().expect("the toast");
+    assert!(toast.blocked, "it needs you");
+    assert_eq!(toast.address, address);
+    assert!(toast.title.contains("needs you"), "{}", toast.title);
+    window.draw();
+    assert!(window.screen().contains("needs you"), "the toast is drawn");
+    // Clicking it goes to the agent and closes the toast.
+    let area = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Toast).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), area.x + 2, area.y);
+    assert!(window.app.toast.is_none(), "the toast closed");
+}
+
+#[test]
+fn a_sub_agents_change_never_alerts() {
+    let session = Session::new();
+    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    // A child started from that terminal blocks: the person hears nothing.
+    let child = session.run(&[
+        "--parent",
+        &parent,
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=blocked:app=codex\\033\\\\'; cat",
+    ]);
+    common::wait_until("the child to block", || session.json(&["get", &child])["status"]["state"] == "blocked");
+    let mut window = Window::open(&session);
+    window.settle(std::time::Duration::from_millis(500));
+    assert!(
+        window.app.toast.as_ref().is_none_or(|t| t.address != child),
+        "the sub-agent's block raised no toast"
+    );
+}
+

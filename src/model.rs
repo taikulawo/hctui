@@ -237,6 +237,29 @@ impl Machine {
     }
 }
 
+/// What a status change asks of the person, as the app's `model::Alert` does:
+/// needing you always alerts; finishing alerts only if the person wasn't
+/// looking at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    Blocked,
+    Done,
+}
+
+/// The alert a change from `prev` to `new` raises, if any, given whether the
+/// person is looking at the terminal.
+pub fn alert(prev: Option<&str>, new: Option<&str>, looking: bool) -> Option<Alert> {
+    let blocked = |w: Option<&str>| matches!(w, Some("blocked" | "error"));
+    let busy = |w: Option<&str>| matches!(w, Some("working" | "blocked" | "error"));
+    if blocked(new) && !blocked(prev) {
+        Some(Alert::Blocked)
+    } else if busy(prev) && new.is_some() && !busy(new) && !looking {
+        Some(Alert::Done)
+    } else {
+        None
+    }
+}
+
 /// The machine part of a terminal address: `vps` in `vps/t7`, none here.
 pub fn machine_of(address: &str) -> Option<&str> {
     address.split_once('/').map(|(m, _)| m)
@@ -397,6 +420,9 @@ pub struct Saved {
     pub sidebar: Option<bool>,
     #[serde(default)]
     pub agents: Option<bool>,
+    /// The agents list's sort (`priority` or `grouped`).
+    #[serde(default)]
+    pub agents_sort: Option<String>,
     #[serde(default)]
     pub sidebar_width: Option<u16>,
 }
@@ -494,6 +520,20 @@ mod tests {
         ws.add_space(space);
         ws.active = Some("sp1".into());
         ws
+    }
+
+    #[test]
+    fn needing_you_alerts_and_finishing_alerts_only_when_unseen() {
+        // Becoming blocked always alerts, seen or not.
+        assert_eq!(alert(Some("working"), Some("blocked"), true), Some(Alert::Blocked));
+        assert_eq!(alert(Some("working"), Some("blocked"), false), Some(Alert::Blocked));
+        // Finishing alerts only when the person wasn't looking.
+        assert_eq!(alert(Some("working"), Some("done"), false), Some(Alert::Done));
+        assert_eq!(alert(Some("working"), Some("idle"), false), Some(Alert::Done));
+        assert_eq!(alert(Some("working"), Some("done"), true), None);
+        // A blocked that stays blocked, or a shell that never worked, is quiet.
+        assert_eq!(alert(Some("blocked"), Some("blocked"), false), None);
+        assert_eq!(alert(None, Some("idle"), false), None);
     }
 
     #[test]

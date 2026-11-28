@@ -104,8 +104,11 @@ impl App {
                 let name = action.str("name").unwrap_or_default().to_string();
                 // With a program (or a folder, or a first message) it starts
                 // it; otherwise it asks what to run, as the app's dialogs do.
+                // An explicit empty `argv` (the new-tab menu's Terminal row)
+                // starts the machine's shell without asking.
                 let folder = action.str("folder").map(str::to_owned).unwrap_or_default();
-                if action.argv().is_empty() && folder.is_empty() && action.str("task").is_none() {
+                let shell = action.args.contains_key("argv");
+                if !shell && action.argv().is_empty() && folder.is_empty() && action.str("task").is_none() {
                     self.ask(Ask::NewTab, Action::new("__tab.new").with("space", space).with("name", name));
                     return Ok(true);
                 }
@@ -548,7 +551,7 @@ impl App {
             "agent.prev" => self.step_agent(-1),
             "agent.select" => {
                 let index = action.num("index").ok_or("agent.select needs index")?;
-                let agents: Vec<String> = self.model.agents(&self.ws).iter().map(|t| t.address.clone()).collect();
+                let agents: Vec<String> = self.agents_list().order;
                 let Some(address) = agents.get((index.max(1) as usize) - 1).cloned() else {
                     return Err("no agent at that position".into());
                 };
@@ -623,14 +626,18 @@ impl App {
             "app.picker" => {
                 self.palette = match self.palette {
                     Some(_) => None,
-                    None => Some(crate::app::Palette { query: String::new(), pick: 0, commands: false }),
+                    None => {
+                        let rows = crate::find::picker(&self.model, &self.ws, "", false);
+                        let pick = crate::find::default_pick(&rows, &self.ws);
+                        Some(crate::app::Palette { query: String::new(), pick, commands: false, show_earlier: false })
+                    }
                 };
                 Ok(true)
             }
             "app.palette" => {
                 self.palette = match self.palette {
                     Some(_) => None,
-                    None => Some(crate::app::Palette { query: String::new(), pick: 0, commands: true }),
+                    None => Some(crate::app::Palette { query: String::new(), pick: 0, commands: true, show_earlier: false }),
                 };
                 Ok(true)
             }
@@ -737,6 +744,7 @@ impl App {
                 Ok(true)
             }
             "layout.focus_sidebar" => {
+                self.agents_view = true;
                 self.focus = Focus::Agents;
                 self.sidebar_cursor = self
                     .focused_address()
@@ -837,7 +845,7 @@ impl App {
     }
 
     fn step_agent(&mut self, step: isize) -> Result<bool, String> {
-        let agents: Vec<String> = self.model.agents(&self.ws).iter().map(|t| t.address.clone()).collect();
+        let agents: Vec<String> = self.agents_list().order;
         if agents.is_empty() {
             return Ok(false);
         }
@@ -1068,6 +1076,27 @@ impl App {
             ..Default::default()
         });
         self.refresh_changes();
+    }
+
+    /// Opens the new-tab menu (the tab bar's `+`), asking the machine which
+    /// startable agents it has. A machine that can't answer offers them all,
+    /// and the ones it lacks fail when started.
+    pub(crate) fn open_new_menu(&mut self) -> bool {
+        let machine = self.space().and_then(|s| s.machine.clone());
+        self.new_menu = Some(crate::app::NewMenu::new(|_| true));
+        let programs: Vec<String> = crate::programs::AGENTS.iter().map(|a| a.program().to_string()).collect();
+        let script = programs
+            .iter()
+            .map(|p| format!("command -v {p} >/dev/null 2>&1 && printf '%s\\n' {p};"))
+            .collect::<String>();
+        let mut params = json!({"argv": ["sh", "-c", script]});
+        if let Some(machine) = &machine {
+            params["on"] = json!(machine);
+        }
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::Programs);
+        self.core().call(tag, "machine.exec", params);
+        true
     }
 
     /// The focused terminal's live folder and the machine it is on.

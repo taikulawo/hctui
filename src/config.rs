@@ -65,6 +65,8 @@ pub struct Settings {
     pub sidebar_width: Option<u16>,
     /// Where new terminals start when no folder is given.
     pub default_folder: Option<String>,
+    /// Ring the terminal bell when an agent needs you or finishes (default true).
+    pub sounds: Option<bool>,
 }
 
 /// What the window read, and why a file didn't load.
