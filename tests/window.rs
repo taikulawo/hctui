@@ -610,3 +610,33 @@ fn a_machine_whose_programs_stop_at_logout_warns() {
         "the warning is drawn"
     );
 }
+
+#[test]
+fn a_send_binding_types_into_the_program() {
+    let session = Session::new();
+    // `cat` echoes what it gets: a `send:` action types its text into it.
+    let address = session.run(&["sh", "-c", "printf 'ready\\n'; cat"]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane attached", |w| w.app.views.get(&address).is_some_and(|v| v.channel.is_some()));
+    window.chord(KeyCode::Char('t'), CTRL);
+    // `send:<text>` types text the key names, not a command.
+    window.app.run_action(herdr_tui::command::Action::new("__send").with("text", "typed by send"));
+    window.pump();
+    session.wait_text(&address, "typed by send");
+}
+
+#[test]
+fn the_escape_hatch_always_resets_the_screen() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    // Hide the sidebar and change the theme, then reset.
+    window.app.sidebar_open = false;
+    window.app.theme = "ink".into();
+    let esc = KeyCode::Esc;
+    window.press(esc, CTRL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+    assert!(window.app.sidebar_open, "the sidebar is back");
+    assert_eq!(window.app.theme, "graphite", "the theme is back");
+}

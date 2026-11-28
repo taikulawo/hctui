@@ -814,6 +814,21 @@ impl App {
                 Ok(true)
             }
             // The dialogs' own commands, not part of the public list.
+            "__send" => {
+                // `send:<text>`: type it into the focused terminal. A single
+                // key name (`ctrl-w`, `alt-b`) is encoded for the program's
+                // modes; any other text is typed as it is.
+                let text = action.str("text").unwrap_or_default();
+                let address = self.focused_address().ok_or("no terminal to type into")?;
+                if let Some(bytes) = crate::keys::encode_named(text) {
+                    if let Some(view) = self.views.get(&address) {
+                        view.input(self.core(), &bytes);
+                    }
+                } else {
+                    self.paste_text(text.to_string());
+                }
+                Ok(true)
+            }
             "__tab.new" => self.start_tab(action),
             "__side.terminal" => {
                 self.set_side(crate::app::RightSide::Terminal);

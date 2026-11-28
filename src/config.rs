@@ -35,8 +35,19 @@ impl Keys {
     /// The action a key runs, looking in the section that wins: the terminal's
     /// when it has the keys, then the global one.
     pub fn action(&self, key: &str, in_terminal: bool) -> Option<Action> {
+        let text = self.raw(key, in_terminal)?;
+        // `send:<text>` types into the program, as the app's key file does;
+        // it is not a command, so it never parses as one.
+        if let Some(sent) = text.strip_prefix("send:") {
+            return Some(Action::new("__send").with("text", sent));
+        }
+        Some(Action::parse(text))
+    }
+
+    /// The action text a key is bound to in the section that wins, if any.
+    fn raw(&self, key: &str, in_terminal: bool) -> Option<&str> {
         let text = if in_terminal { self.terminal.get(key).or_else(|| self.global.get(key)) } else { self.global.get(key) };
-        text.map(|t| Action::parse(t))
+        text.map(String::as_str)
     }
 
     /// A key the person bound, as `ctrl-shift-p`, for the help sheet.
@@ -164,6 +175,22 @@ pub const DEFAULT_KEYS: &str = r#"{
     "alt-l": "pane.go:right",
     "alt-k": "pane.go:up",
     "alt-j": "pane.go:down",
+    "alt-shift-h": "pane.swap:left",
+    "alt-shift-l": "pane.swap:right",
+    "alt-shift-k": "pane.swap:up",
+    "alt-shift-j": "pane.swap:down",
+    "alt-]": "tab.next",
+    "alt-[": "tab.prev",
+    "ctrl-1": "tab.select:1",
+    "ctrl-2": "tab.select:2",
+    "ctrl-3": "tab.select:3",
+    "ctrl-4": "tab.select:4",
+    "ctrl-5": "tab.select:5",
+    "ctrl-6": "tab.select:6",
+    "ctrl-7": "tab.select:7",
+    "ctrl-8": "tab.select:8",
+    "ctrl-9": "tab.select:9",
+    "ctrl-alt-shift-escape": "app.reset",
     "f2": "tab.rename",
     "shift-f2": "space.rename"
   },
@@ -171,7 +198,10 @@ pub const DEFAULT_KEYS: &str = r#"{
     "ctrl-shift-c": "terminal.copy",
     "ctrl-shift-v": "terminal.paste",
     "shift-insert": "terminal.paste",
-    "ctrl-insert": "terminal.copy"
+    "ctrl-insert": "terminal.copy",
+    "ctrl-backspace": "send:ctrl-w",
+    "ctrl-left": "send:alt-b",
+    "ctrl-right": "send:alt-f"
   }
 }
 "#;
@@ -241,6 +271,11 @@ mod tests {
     fn every_default_binding_names_a_command_the_window_has() {
         let keys: Keys = serde_json::from_str(DEFAULT_KEYS).unwrap();
         for (key, action) in keys.global.iter().chain(keys.terminal.iter()) {
+            // `send:<text>` types into the program, not a command.
+            if let Some(sent) = action.strip_prefix("send:") {
+                assert!(crate::keys::encode_named(sent).is_some(), "{key} sends a key it can encode");
+                continue;
+            }
             let action = Action::parse(action);
             assert!(
                 crate::command::Command::find(&action.name).is_some(),

@@ -73,6 +73,11 @@ impl App {
             self.quit = true;
             return true;
         }
+        // The escape hatch always works, whatever the keys file says: back to
+        // the default screen. The app reserves it; so does this window.
+        if ctrl && alt && shift && key.code == KeyCode::Esc {
+            return self.run_action(Action::new("app.reset"));
+        }
         // The app's own chords, the same in every place: the desktop app's
         // `global` key file.
         if let Some(action) = self.chord(key) {
