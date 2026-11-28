@@ -785,10 +785,13 @@ fn draw_prompt(f: &mut Frame, prompt: &crate::app::Prompt, area: Rect) {
             .style(Style::default().bg(HOVER)),
         field,
     );
-    // What the field wants, then what the keys do.
-    let hint = truncate(&prompt.hint, inner.width.saturating_sub(2) as usize);
+    // What the field wants, or why it didn't run; then what the keys do.
+    let (hint, color) = match &prompt.error {
+        Some(why) => (truncate(why, inner.width.saturating_sub(2) as usize), NEEDS),
+        None => (truncate(&prompt.hint, inner.width.saturating_sub(2) as usize), DIM),
+    };
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" {hint}"), Style::default().fg(DIM).bg(PANEL))))
+        Paragraph::new(Line::from(Span::styled(format!(" {hint}"), Style::default().fg(color).bg(PANEL))))
             .style(Style::default().bg(PANEL)),
         rows[2],
     );

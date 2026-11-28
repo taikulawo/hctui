@@ -147,6 +147,43 @@ fn ctrl_n_runs_a_command_as_a_new_tab() {
 }
 
 #[test]
+fn the_new_space_dialog_refuses_a_folder_that_isnt_there() {
+    let session = Session::new();
+    session.run_showing(&["--name", "first", "sh", "-c", &marker("first screen")], "first screen");
+    let mut window = Window::open(&session);
+    window.until("the space to appear", |w| w.screen().contains("first screen"));
+    // The sidebar's `+ New space`, as a person clicks it.
+    let plus = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::NewSpace)
+        .map(|(_, r)| *r)
+        .expect("+ New space is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x + 1, plus.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), plus.x + 1, plus.y);
+    assert!(window.app.prompt.is_some(), "the folder dialog is open");
+    // A folder that isn't there: said in the dialog, and nothing started.
+    // The field starts with the folder on screen picked out, so typing
+    // replaces it rather than landing after it.
+    window.type_text("/no/such/folder/at/all");
+    assert_eq!(window.app.prompt.as_ref().map(|p| p.text.as_str()), Some("/no/such/folder/at/all"));
+    window.chord(KeyCode::Enter, NONE);
+    window.until("the dialog to say why", |w| w.screen().contains("no folder /no/such/folder/at/all"));
+    assert!(window.app.prompt.is_some(), "the dialog stays open to be corrected");
+    assert_eq!(session.json(&["ls"])["terminals"].as_array().map(Vec::len), Some(1), "nothing was started");
+    // Corrected, Enter starts a space in that folder.
+    let folder = session.root.join("home").join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    window.type_text(&folder.display().to_string());
+    assert!(window.app.prompt.as_ref().and_then(|p| p.error.clone()).is_none(), "typing clears the error");
+    window.chord(KeyCode::Enter, NONE);
+    window.until("the new space", |w| w.app.model.spaces.len() == 2);
+    assert_eq!(window.app.model.spaces[1].folder, folder.display().to_string());
+    assert!(window.app.prompt.is_none(), "the dialog closed once it ran");
+}
+
+#[test]
 fn a_click_opens_a_tab() {
     let session = Session::new();
     let (one, two) = two_tabs(&session);

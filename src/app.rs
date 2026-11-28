@@ -72,10 +72,14 @@ pub struct Prompt {
     pub cursor: usize,
     /// What it says under the field: what is being asked for.
     pub hint: String,
+    /// Why the last Enter didn't run: the dialog stays open to be fixed.
+    pub error: Option<String>,
+    /// A prefilled answer, picked out: typing replaces it, as a dialog does.
+    pub select_all: bool,
     pub kind: PromptKind,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Debug)]
 pub enum PromptKind {
     /// A command line for a new tab here (`terminal.run` with `line`).
     #[default]
@@ -643,6 +647,16 @@ impl App {
 }
 
 impl Prompt {
+    /// The picked-out prefilled answer goes, the way a dialog clears one
+    /// before the next key lands.
+    pub(crate) fn replace_selection(&mut self) {
+        if self.select_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+    }
+
     pub(crate) fn insert(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();

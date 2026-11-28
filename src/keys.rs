@@ -87,26 +87,42 @@ impl App {
     }
 
     fn prompt_key(&mut self, key: KeyEvent) -> bool {
-        let Some(prompt) = &mut self.prompt else {
+        if self.prompt.is_none() {
             return false;
-        };
-        match key.code {
-            KeyCode::Esc => {
-                self.prompt = None;
-            }
-            KeyCode::Enter => {
-                let line = std::mem::take(&mut prompt.text);
-                let kind = std::mem::take(&mut prompt.kind);
-                let line = line.trim().to_string();
-                self.prompt = None;
-                if let Err(why) = self.run_line(&line, kind) {
-                    self.notice = Some(why);
+        }
+        if key.code == KeyCode::Enter {
+            let prompt = self.prompt.as_ref().expect("just checked");
+            let line = prompt.text.trim().to_string();
+            // Nothing ran on an error: the dialog says why and stays open, so
+            // a mistyped folder is a correction, not a lost dialog.
+            return match self.run_line(&line, prompt.kind.clone(), &folder_here) {
+                Ok(()) => {
+                    self.prompt = None;
+                    true
                 }
-            }
+                Err(why) => {
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.error = Some(why);
+                        // The whole answer is wrong: the next key replaces it.
+                        prompt.select_all = true;
+                    }
+                    true
+                }
+            };
+        }
+        let prompt = self.prompt.as_mut().expect("just checked");
+        match key.code {
+            KeyCode::Esc => self.prompt = None,
             KeyCode::Backspace => {
+                prompt.replace_selection();
                 prompt.backspace();
+                prompt.error = None;
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => prompt.insert(c),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.replace_selection();
+                prompt.insert(c);
+                prompt.error = None;
+            }
             _ => {}
         }
         true
@@ -146,53 +162,30 @@ impl App {
             }
         };
         let cursor = text.len();
-        self.prompt = Some(Prompt { title, text, cursor, hint, kind });
+        // A prefilled answer is picked out, so typing replaces it rather than
+        // landing after it.
+        let select_all = !text.is_empty();
+        self.prompt = Some(Prompt { title, text, cursor, hint, error: None, select_all, kind });
     }
 
     /// Does what the prompt asked. An error is the dialog's: nothing was run.
-    fn run_line(&mut self, line: &str, kind: PromptKind) -> Result<(), String> {
+    /// `folder` resolves a typed path, so what is decided here tests without
+    /// a filesystem or a core.
+    pub(crate) fn run_line(
+        &mut self,
+        line: &str,
+        kind: PromptKind,
+        folder: &dyn Fn(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
         let space = self.model.space().map(|s| (s.folder.clone(), s.machine.clone()));
-        // Not a terminal: the core dials it and keeps it under a name.
-        if let PromptKind::Machine = kind {
-            if line.is_empty() {
-                return Err("a machine needs how ssh reaches it".into());
-            }
-            let tag = self.core().new_tag();
-            self.pending.insert(tag, Pending::Machine);
-            self.core().call(tag, "machine.add", json!({"target": line}));
-            return Ok(());
-        }
-        // A space: a shell in that folder, there.
-        if let PromptKind::Space(machine) = kind {
-            let folder = if line.is_empty() {
-                space.filter(|(_, m)| *m == machine).map(|(f, _)| f).unwrap_or_default()
-            } else {
-                // A path as a person writes one: `~`, and no relative guesswork.
-                folder_here(line)?
-            };
-            let tag = self.core().new_tag();
-            let mut params = json!({"no_parent": true});
-            if let Some(on) = &machine {
-                params["on"] = json!(on);
-            }
-            if !folder.is_empty() {
-                params["cwd"] = json!(folder);
-            }
-            self.pending.insert(tag, Pending::Run { folder });
-            self.core().call(tag, "terminal.run", params);
-            return Ok(());
-        }
+        let (method, params, run_folder) = request(line, &kind, space, folder)?;
         let tag = self.core().new_tag();
-        let mut params = json!({"line": line, "no_parent": true});
-        let folder = match kind {
-            PromptKind::Command => space.map(|(f, _)| f).unwrap_or_default(),
-            PromptKind::Machine | PromptKind::Space(_) => unreachable!("handled above"),
+        let pending = match method {
+            "machine.add" => Pending::Machine,
+            _ => Pending::Run { folder: run_folder.unwrap_or_default() },
         };
-        if !folder.is_empty() {
-            params["cwd"] = json!(folder);
-        }
-        self.pending.insert(tag, Pending::Run { folder });
-        self.core().call(tag, "terminal.run", params);
+        self.pending.insert(tag, pending);
+        self.core().call(tag, method, params);
         Ok(())
     }
 
@@ -688,6 +681,47 @@ impl App {
 }
 
 /// Opens whatever the selected space/tab shows.
+/// What a prompt asks for, as the call that answers it: the method and its
+/// params, or why it can't be made. No core, no filesystem, no window.
+pub(crate) fn request(
+    line: &str,
+    kind: &PromptKind,
+    space: Option<(String, Option<String>)>,
+    folder: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<(&'static str, serde_json::Value, Option<String>), String> {
+    match kind {
+        PromptKind::Machine => {
+            if line.is_empty() {
+                return Err("a machine needs how ssh reaches it".into());
+            }
+            Ok(("machine.add", json!({"target": line}), None))
+        }
+        PromptKind::Space(machine) => {
+            let folder = if line.is_empty() {
+                space.filter(|(_, m)| m == machine).map(|(f, _)| f).unwrap_or_default()
+            } else {
+                folder(line)?
+            };
+            let mut params = json!({"no_parent": true});
+            if let Some(on) = machine {
+                params["on"] = json!(on);
+            }
+            if !folder.is_empty() {
+                params["cwd"] = json!(folder);
+            }
+            Ok(("terminal.run", params, Some(folder)))
+        }
+        PromptKind::Command => {
+            let folder = space.map(|(f, _)| f).unwrap_or_default();
+            let mut params = json!({"line": line, "no_parent": true});
+            if !folder.is_empty() {
+                params["cwd"] = json!(folder);
+            }
+            Ok(("terminal.run", params, Some(folder)))
+        }
+    }
+}
+
 /// The folder a typed path names, as a person wrote it: `~` is home, and a
 /// relative path is from home too (the core would join it to its own cwd).
 /// A folder that isn't there is the dialog's error, not a spawn failure.
@@ -816,6 +850,52 @@ mod tests {
         assert_eq!(folder_here("/tmp/"), Ok("/tmp".into()));
         assert_eq!(folder_here("/"), Ok("/".into()));
         assert!(folder_here("no-such-name").unwrap_err().contains("no folder"));
+    }
+
+    /// A folder check that says what the test wants, so the decision is what
+    /// is under test, not the filesystem.
+    fn folders(known: &'static [&'static str]) -> impl Fn(&str) -> Result<String, String> {
+        move |path: &str| {
+            if known.contains(&path) { Ok(path.to_string()) } else { Err(format!("no folder {path}")) }
+        }
+    }
+
+    #[test]
+    fn a_space_asks_for_its_folder_and_never_sends_one_that_isnt_there() {
+        let known = folders(&["/repo", "/srv"]);
+        let here = Some(("/repo".to_string(), None));
+        // The folder on screen is the default: Enter alone makes a space there.
+        let (method, params, folder) = request("", &PromptKind::Space(None), here.clone(), &known).unwrap();
+        assert_eq!(method, "terminal.run");
+        assert_eq!(params["cwd"], "/repo");
+        assert_eq!(folder.as_deref(), Some("/repo"));
+        // A typed folder is checked, and a bad one is the dialog's error with
+        // no call made at all: this is the bug that reached the core as
+        // "cannot start <shell>".
+        assert_eq!(request("/nope", &PromptKind::Space(None), here.clone(), &known), Err("no folder /nope".into()));
+        // A folder on a machine goes with `on`, and no cwd means its home.
+        let (_, params, _) = request("", &PromptKind::Space(Some("vps".into())), here, &known).unwrap();
+        assert_eq!(params["on"], "vps");
+        assert!(params.get("cwd").is_none(), "the machine's home, not this computer's folder");
+        let (_, params, _) = request("/srv", &PromptKind::Space(Some("vps".into())), None, &known).unwrap();
+        assert_eq!((params["on"].as_str(), params["cwd"].as_str()), (Some("vps"), Some("/srv")));
+    }
+
+    #[test]
+    fn a_command_tab_runs_in_the_space_it_was_asked_from() {
+        let known = folders(&[]);
+        let here = Some(("/repo".to_string(), None));
+        let (method, params, _) = request("make test", &PromptKind::Command, here, &known).unwrap();
+        assert_eq!(method, "terminal.run");
+        assert_eq!((params["line"].as_str(), params["cwd"].as_str()), (Some("make test"), Some("/repo")));
+    }
+
+    #[test]
+    fn a_machine_needs_a_target_and_says_so_in_the_dialog() {
+        let known = folders(&[]);
+        assert_eq!(request("", &PromptKind::Machine, None, &known), Err("a machine needs how ssh reaches it".into()));
+        let (method, params, _) = request("me@vps:2222", &PromptKind::Machine, None, &known).unwrap();
+        assert_eq!((method, params["target"].as_str()), ("machine.add", Some("me@vps:2222")));
     }
 
     #[test]
