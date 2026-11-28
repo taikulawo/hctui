@@ -20,6 +20,7 @@ pub mod links;
 pub mod layout;
 pub mod model;
 pub mod programs;
+pub mod ssh;
 pub mod term;
 pub mod theme;
 pub mod ui;

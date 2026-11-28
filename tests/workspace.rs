@@ -537,3 +537,22 @@ fn the_open_space_stays_in_view_on_a_short_sidebar() {
     assert!(window.app.sidebar_scroll > 0, "the list scrolled to it: {}", window.screen());
     let _ = addresses;
 }
+
+#[test]
+fn adding_a_machine_offers_the_ssh_configs_hosts() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    // A config with two hosts, one of them a pattern.
+    std::fs::create_dir_all(session.root.join("home/.ssh")).unwrap();
+    std::fs::write(session.root.join("home/.ssh/config"), "Host vps\n  HostName 10.0.0.2\nHost box\nHost *\n  ForwardAgent yes\n").unwrap();
+    let mut window = Window::open(&session);
+    window.app.ssh_config = Some(session.root.join("home/.ssh/config"));
+    window.until("the space", |w| w.screen().contains("x"));
+    window.draw();
+    let add = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::AddMachine).map(|(_, r)| *r).expect("the add-machine row");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
+    let menu = window.app.menu.as_ref().expect("the hosts menu");
+    assert!(menu.items.iter().any(|(label, _)| label.contains("vps")), "the config's host is offered");
+    assert!(menu.items.iter().any(|(label, _)| label.contains("box")));
+    assert!(!menu.items.iter().any(|(label, _)| label.contains('*')), "a pattern is not");
+}

@@ -549,6 +549,8 @@ pub struct App {
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
+    /// The ssh config the machine-add menu reads; None: `~/.ssh/config`.
+    pub ssh_config: Option<std::path::PathBuf>,
     /// Where each pane was last drawn, from the last frame: the dividers'
     /// hit areas and the peek's.
     pub pane_rects: Vec<(String, Rect)>,
@@ -638,6 +640,7 @@ impl App {
             agents_hover: None,
             agents_rows: Vec::new(),
             sidebar_scroll: 0,
+            ssh_config: None,
             pane_rects: Vec::new(),
         }
     }

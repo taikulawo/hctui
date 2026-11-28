@@ -306,7 +306,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   machine needs a password, a host key or herdr-core installed; polls until
   it appears; warns when its programs stop at logout (with the
   `loginctl enable-linger` command and Copy); notes a Mac's permission prompt.
-  **done** as a target prompt; the ssh-config picker is **todo**.
+  **done** (the config's hosts are offered, and a target can be typed).
 
 ### 4.14 Worktree (`worktree` mod)
 - New worktree: a branch name → `git worktree add` under

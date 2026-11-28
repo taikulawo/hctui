@@ -890,7 +890,22 @@ impl App {
                 true
             }
             Some(Hit::AddMachine) => {
-                self.ask(Ask::Machine, Action::new("machine.add"));
+                // The ssh config's hosts are offered first, then a typed one.
+                let hosts = self.ssh_hosts();
+                if hosts.is_empty() {
+                    self.ask(Ask::Machine, Action::new("machine.add"));
+                    return true;
+                }
+                let mut items: Vec<(String, Action)> = hosts
+                    .into_iter()
+                    .map(|host| {
+                        let action = Action::new("machine.add").with("target", host.clone()).with("name", host.clone());
+                        (format!("Add {host}"), action)
+                    })
+                    .collect();
+                items.push(("Type a target…".into(), Action::new("__machine.ask")));
+                let at = ratatui::layout::Rect { x: 1, y: 1, width: 30, height: items.len() as u16 + 2 };
+                self.menu = Some(crate::app::Menu { title: "Add a machine".into(), items, pick: 0, at });
                 true
             }
             Some(Hit::NewSpaceOn(machine)) => {

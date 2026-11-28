@@ -678,6 +678,11 @@ impl App {
                 self.core().call(tag, "machine.add", params);
                 Ok(true)
             }
+            "__machine.ask" => {
+                // The machine-add menu's "type a target" row.
+                self.ask(Ask::Machine, Action::new("machine.add"));
+                Ok(true)
+            }
             "machine.connect" => {
                 let machine = action.str("machine").ok_or("machine.connect needs a machine")?.to_string();
                 let tag = self.core().new_tag();
@@ -1208,6 +1213,30 @@ impl App {
         let tag = self.core().new_tag();
         self.pending.insert(tag, pending);
         self.core().call(tag, "machine.exec", params);
+    }
+
+    /// The hosts `~/.ssh/config` names, for the machine-add menu: this
+    /// computer's config, and any `Include` beside it.
+    pub fn ssh_hosts(&self) -> Vec<String> {
+        let Some(path) = self.ssh_config.clone().or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".ssh/config"))
+        }) else {
+            return Vec::new();
+        };
+        let home = path.parent().and_then(|p| p.parent()).map(std::path::Path::to_path_buf).unwrap_or_default();
+        let config = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut hosts = crate::ssh::hosts(&config);
+        for include in crate::ssh::includes(&config) {
+            let path = if let Some(rest) = include.strip_prefix("~/") { home.join(rest) } else { home.join(".ssh").join(&include) };
+            if let Ok(text) = std::fs::read_to_string(path) {
+                for host in crate::ssh::hosts(&text) {
+                    if !hosts.contains(&host) {
+                        hosts.push(host);
+                    }
+                }
+            }
+        }
+        hosts
     }
 
     /// The worktree directory from settings (`~/.herdr/worktrees` by default),
