@@ -168,12 +168,12 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 | wheel | program, else history | **done** |
 | shift+wheel | history | **done** |
 | middle click | paste primary | **done** |
-| drag a tab | reorder | **todo** |
-| drag a space | reorder within its machine | **todo** |
-| double-click a tab | rename | **todo** |
-| wheel over the tab bar | previous / next tab | **todo** |
-| ctrl-click a terminal address | peek at it | **todo** |
-| ctrl-click a URL / file path | open with the system | **todo** |
+| drag a tab | reorder | **done** |
+| drag a space | reorder within its machine | **done** |
+| double-click a tab | rename | **done** |
+| wheel over the tab bar | previous / next tab | **done** |
+| ctrl-click a terminal address | peek at it | **done** |
+| ctrl-click a URL / file path | open with the system | **done** (URLs; file paths **todo**) |
 | hover an agent row | pin / unpin button | **todo** |
 | agents header sort button | pick priority / grouped | **done** |
 | picker rows, ctrl+d | go / close a tab | **todo** |

@@ -476,6 +476,12 @@ pub struct App {
     closing: std::collections::BTreeSet<String>,
     /// The last mouse position, for hover on the header's buttons.
     pub hover: Option<(u16, u16)>,
+    /// The last left press: where and when, for a double-click.
+    pub last_press: Option<((u16, u16), std::time::Instant)>,
+    /// A tab picked up by a press, to reorder if released over another tab.
+    pub tab_drag: Option<String>,
+    /// A space picked up by a press, to reorder within its machine.
+    pub space_drag: Option<String>,
     /// A document write is in flight, per machine: an edit made meanwhile
     /// waits for its answer rather than racing it.
     writing: BTreeMap<Option<String>, bool>,
@@ -571,6 +577,9 @@ impl App {
             where_written: HashMap::new(),
             closing: std::collections::BTreeSet::new(),
             hover: None,
+            last_press: None,
+            tab_drag: None,
+            space_drag: None,
             writing: BTreeMap::new(),
             write_again: BTreeMap::new(),
             theme: "graphite".into(),

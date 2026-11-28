@@ -671,3 +671,84 @@ fn the_settings_sheet_shows_look_alerts_and_machines() {
     window.press(KeyCode::Esc, NONE);
     assert!(!window.app.settings_open);
 }
+
+#[test]
+fn the_wheel_over_the_tab_bar_switches_tabs() {
+    let session = Session::new();
+    let (_one, _two) = two_tabs(&session);
+    let mut window = Window::open(&session);
+    window.until("the first tab", |w| w.screen().contains("first screen"));
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    let before = window.app.ws.space().and_then(|s| s.active.clone());
+    window.mouse(MouseEventKind::ScrollDown, tab.x + 1, tab.y);
+    let after = window.app.ws.space().and_then(|s| s.active.clone());
+    assert_ne!(before, after, "the wheel switched tabs");
+}
+
+#[test]
+fn a_double_click_on_a_tab_asks_for_a_new_name() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))));
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    // Two presses in the same spot, close in time.
+    window.mouse(MouseEventKind::Down(MouseButton::Left), tab.x + 1, tab.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), tab.x + 1, tab.y);
+    window.mouse(MouseEventKind::Down(MouseButton::Left), tab.x + 1, tab.y);
+    assert!(window.app.prompt.is_some(), "the rename dialog is open");
+}
+
+#[test]
+fn dragging_a_tab_onto_another_reorders_them() {
+    let session = Session::new();
+    let (_one, _two) = two_tabs(&session);
+    let mut window = Window::open(&session);
+    window.until("both tabs", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+    let tabs: Vec<(herdr_tui::app::Hit, ratatui::layout::Rect)> =
+        window.app.hits.iter().filter(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).cloned().collect();
+    let (first, second) = (tabs[0].1, tabs[1].1);
+    let first_id = window.app.ws.space().unwrap().tabs[0].id.clone();
+    // Press the first tab, drag to the second, release.
+    window.mouse(MouseEventKind::Down(MouseButton::Left), first.x + 1, first.y);
+    window.mouse(MouseEventKind::Drag(MouseButton::Left), second.x + 1, second.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), second.x + 1, second.y);
+    window.until("the move", |w| w.app.ws.space().map(|s| s.tabs[1].id.clone()) == Some(first_id.clone()));
+}
+
+#[test]
+fn a_ctrl_click_on_a_terminal_address_peeks_it() {
+    let session = Session::new();
+    // A child terminal, then the parent's screen prints its address.
+    let child = session.run(&["sh", "-c", "printf 'child ready\\n'; cat"]);
+    session.wait_text(&child, "child ready");
+    let line = format!("printf 'go to {child}\\n'; cat");
+    let parent = session.run(&["sh", "-c", &line]);
+    session.wait_text(&parent, "go to");
+    let mut window = Window::open(&session);
+    window.until("the parent's screen", |w| {
+        w.app.views.get_mut(&parent).is_some_and(|v| v.frame().lines().iter().any(|l| l.contains(&child)))
+    });
+    // Focus the parent's pane, so its screen is the one shown.
+    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", parent.clone()));
+    window.pump();
+    window.draw();
+    // Find the address's cell on the parent's screen, then ctrl-click it.
+    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+    let (row_at, col) = {
+        let view = window.app.views.get_mut(&parent).unwrap();
+        let frame = view.frame();
+        let mut found = None;
+        for y in 0..frame.rows {
+            if let Some(x) = frame.line(y).find(&child) {
+                found = Some((y, x));
+                break;
+            }
+        }
+        found.expect("the address is on screen")
+    };
+    let col = col as u16;
+    window.mouse_with(MouseEventKind::Down(MouseButton::Left), pane.x + col + 1, pane.y + row_at, KeyModifiers::CONTROL);
+    assert!(window.app.peek.is_some(), "the address's terminal is peeked");
+    assert_eq!(window.app.peek.as_ref().map(|p| p.address.clone()), Some(child));
+}

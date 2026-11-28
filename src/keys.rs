@@ -744,6 +744,14 @@ impl App {
     /// The program's mouse first when it asked for it and shift doesn't take
     /// it back; otherwise the viewport walks history.
     fn wheel(&mut self, ev: MouseEvent, up: bool, mods: vt::Mods) -> bool {
+        // Over the tab bar, the wheel switches tabs, as the app's tab bar does.
+        if self
+            .hits
+            .iter()
+            .any(|(h, r)| matches!(h, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab) && r.contains((ev.column, ev.row).into()))
+        {
+            return self.run_action(Action::new(if up { "tab.prev" } else { "tab.next" }));
+        }
         let pane = self.pane_at(ev.column, ev.row);
         let Some(pane) = pane else { return false };
         let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
@@ -786,6 +794,18 @@ impl App {
     }
 
     fn click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        // A second press on the same spot within 400ms is a double-click: on a
+        // tab it renames it, as the app's tab bar does.
+        let now = std::time::Instant::now();
+        let double = self
+            .last_press
+            .is_some_and(|(at, when)| at == (x, y) && now.duration_since(when) < std::time::Duration::from_millis(400));
+        self.last_press = Some(((x, y), now));
+        if double
+            && let Some(Hit::Tab(id)) = self.at(x, y)
+        {
+            return self.run_action(Action::new("tab.rename").with("id", id));
+        }
         // A click on a divider starts dragging it.
         if let Some(Hit::Divider(tab, index)) = self.at(x, y) {
             self.divider_drag = Some((tab, index, x));
@@ -799,6 +819,15 @@ impl App {
                 let _ = self.focus_pane(&pane);
                 self.focus = Focus::Pane;
                 let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+                // Ctrl+click: an address under the pointer peeks that terminal,
+                // a URL opens with the system, as the app's links do.
+                if mods.ctrl
+                    && !mods.shift
+                    && let Some(address) = address.clone()
+                    && self.follow_link(&address, cell)
+                {
+                    return true;
+                }
                 let takes_mouse = address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
                 if takes_mouse && mods == vt::Mods::default() {
                     let Some(address) = address else { return false };
@@ -823,6 +852,8 @@ impl App {
                 true
             }
             Some(Hit::Tab(id)) => {
+                // The press picks the tab up, in case it is dragged to reorder.
+                self.tab_drag = Some(id.clone());
                 self.ws.select_tab(&id);
                 self.focus = Focus::Pane;
                 self.open_focused();
@@ -830,6 +861,8 @@ impl App {
             }
             Some(Hit::CloseTab(id)) => self.run_action(Action::new("tab.close").with("id", id)),
             Some(Hit::Space(id)) => {
+                // The press picks the space up, in case it is dragged to reorder.
+                self.space_drag = Some(id.clone());
                 self.ws.active = Some(id);
                 self.open_focused();
                 true
@@ -989,6 +1022,31 @@ impl App {
         std::path::Path::new(&space.folder).join(".git").is_file()
     }
 
+    /// A ctrl-click at `cell` in the terminal `source`: an address-shaped word
+    /// that names a live terminal is peeked; a URL opens with the system.
+    /// True when the click was a link, so it doesn't also select text.
+    fn follow_link(&mut self, source: &str, cell: (u16, u16)) -> bool {
+        let Some(view) = self.views.get_mut(source) else { return false };
+        let frame = view.frame();
+        if cell.1 >= frame.rows {
+            return false;
+        }
+        let row = frame.line(cell.1);
+        // The column is a cell; map it to a byte in the row's text.
+        let at: usize = row.char_indices().map(|(i, _)| i).nth(cell.0 as usize).unwrap_or(row.len());
+        let live: Vec<String> = self.model.terminals.values().filter(|t| t.live).map(|t| t.address.clone()).collect();
+        if let Some(range) = crate::links::word(&row, at.min(row.len()))
+            && let Some(address) = crate::links::resolve_address(&row[range], source, live.iter().map(String::as_str))
+        {
+            return self.run_action(Action::new("terminal.peek").with("terminal", address));
+        }
+        if let Some(range) = crate::links::url(&row, at.min(row.len())) {
+            open_url(&row[range]);
+            return true;
+        }
+        false
+    }
+
     /// Folds a group in the agents list away, or back.
     pub(crate) fn toggle_group(&mut self, key: &str) -> bool {
         if !self.folded_agents_list.remove(key) {
@@ -1133,6 +1191,11 @@ impl App {
     /// Extends the pane selection under the pointer, or drags a divider or a
     /// pane by its header.
     fn drag_to(&mut self, x: u16, y: u16) -> bool {
+        if self.tab_drag.is_some() || self.space_drag.is_some() {
+            // The drop point is read on release.
+            self.hover = Some((x, y));
+            return true;
+        }
         if self.pane_drag.is_some() {
             // The drop point is read on release.
             self.hover = Some((x, y));
@@ -1170,6 +1233,30 @@ impl App {
     /// Ends a drag: a pane dropped on another swaps them, a selection goes to
     /// the clipboard.
     fn drag_end(&mut self) -> bool {
+        // A tab or space dropped over another reorders it; released on itself
+        // (or nothing) it was a click.
+        if let Some(from) = self.tab_drag.take() {
+            let over = self.hover.and_then(|(x, y)| self.at(x, y));
+            if let Some(Hit::Tab(to)) = over
+                && to != from
+            {
+                let index = self.ws.space().and_then(|s| s.tabs.iter().position(|t| t.id == to)).map(|i| i + 1);
+                if let Some(index) = index {
+                    return self.run_action(Action::new("tab.move").with("id", from).with("index", index as i64));
+                }
+            }
+        }
+        if let Some(from) = self.space_drag.take() {
+            let over = self.hover.and_then(|(x, y)| self.at(x, y));
+            if let Some(Hit::Space(to)) = over
+                && to != from
+            {
+                let index = self.ws.spaces.iter().position(|s| s.id == to).map(|i| i + 1);
+                if let Some(index) = index {
+                    return self.run_action(Action::new("space.move").with("id", from).with("index", index as i64));
+                }
+            }
+        }
         if self.divider_drag.take().is_some() {
             return true;
         }
@@ -1283,6 +1370,21 @@ pub(crate) fn bell() {
     use std::io::Write;
     let _ = std::io::stdout().write_all(b"\x07");
     let _ = std::io::stdout().flush();
+}
+
+/// Opens a URL with the system's handler: `xdg-open` on Linux, `open` on
+/// macOS, `cmd /c start` on Windows. Off the UI thread; a failure is silent,
+/// since there is nothing the person can do about it here.
+pub(crate) fn open_url(url: &str) {
+    let url = url.to_owned();
+    std::thread::spawn(move || {
+        let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "cmd" } else { "xdg-open" };
+        let mut command = std::process::Command::new(program);
+        if cfg!(windows) {
+            command.args(["/c", "start", ""]);
+        }
+        let _ = command.arg(&url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    });
 }
 
 pub(crate) fn copy(text: &str) {

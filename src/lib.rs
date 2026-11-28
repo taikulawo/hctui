@@ -16,6 +16,7 @@ pub mod core;
 pub mod files;
 pub mod find;
 pub mod keys;
+pub mod links;
 pub mod layout;
 pub mod model;
 pub mod programs;
