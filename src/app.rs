@@ -114,6 +114,8 @@ pub enum Hit {
     FilesBack,
     /// A click on the peek's "keep" button.
     PeekKeep,
+    /// A click on the peek's "go to" button, when the terminal has a pane.
+    PeekGo,
     PeekClose,
 }
 

@@ -146,6 +146,11 @@ impl Workspace {
     }
 
     /// The space a tab lives in.
+    /// The space a terminal is shown in, if it has a pane anywhere.
+    pub fn space_of_address(&self, address: &str) -> Option<&Space> {
+        self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.addresses().iter().any(|a| a == address)))
+    }
+
     pub fn space_of_tab(&self, tab: &str) -> Option<&Space> {
         self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.id == tab))
     }

@@ -405,10 +405,44 @@ fn a_remote_agents_row_names_its_machine() {
     agents.model = window.app.model.clone();
     agents.ws = window.app.ws.clone();
     agents.agents_view = true;
+    // A wide sidebar, as a person's is when the labels fit.
+    agents.sidebar_width = 60;
     let backend = ratatui::backend::TestBackend::new(140, 40);
     let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
     terminal.draw(|f| herdr_tui::ui::draw(f, &mut agents)).expect("draws");
     let buffer = terminal.backend().buffer();
     let screen: String = (0..40).map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
     assert!(screen.contains("vps"), "the machine is named on the row: {screen}");
+    assert!(screen.contains("remote"), "and the space it lives in: {screen}");
+}
+
+#[test]
+fn a_zoomed_tab_says_so_on_its_pill() {
+    let session = Session::new();
+    session.run_showing(&["--name", "a", "sh", "-c", &marker("alpha")], "alpha");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("alpha"));
+    let tab_row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| r.y).expect("the tab");
+    assert!(!window.row(tab_row).contains('Z'), "not zoomed at first");
+    chord(&mut window, 'z', SHIFT_CTRL);
+    window.draw();
+    assert!(window.row(tab_row).contains('Z'), "the pill says it is zoomed: {:?}", window.row(tab_row));
+}
+
+#[test]
+fn enter_on_a_peeked_terminal_with_a_pane_goes_to_it() {
+    let session = Session::new();
+    let parent = session.run_showing(&["--name", "parent", "sh", "-c", &marker("parent")], "parent");
+    let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("claude")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the child in the tree", |w| {
+        w.app.model.children(&parent).iter().any(|(k, _)| k.address == child)
+    });
+    // Peek the child, which has a pane; Enter goes to that pane.
+    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.draw();
+    window.press(KeyCode::Enter, NONE);
+    assert!(window.app.peek.is_none(), "the peek closed");
+    assert_eq!(window.app.ws.focused_address(), Some(child.as_str()), "its pane is focused");
 }

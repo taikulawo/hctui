@@ -217,8 +217,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
 - A row per agent: program icon, name, space (and detail when needed), the
   machine for a remote agent, age since the state changed, status mark.
-  **done** (glyph, name, age, status, a remote agent's machine); **todo**:
-  the space · detail label, program icons beyond the glyph set.
+  **done** (glyph, name, age, status, the space · machine label where it
+  fits); **todo**: program icons beyond the glyph set.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
 - Order: **Priority** (sections *Needs you*, *Done*, *Working*, *Idle*) or
@@ -236,7 +236,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 
 ### 4.4 Tabs (`tabs` mod)
 - A pill per tab: program icon, name, spinner/dot, `Z` when zoomed, `×` on
-  the open one — **done** except the live name and the zoom marker.
+  the open one — **done**.
 - An unnamed tab follows its lead agent's live title — **done**.
 - A tab's status is its most urgent agent across its panes — **done**.
 - Drag to reorder, double-click to rename, wheel switches tabs — **done**.

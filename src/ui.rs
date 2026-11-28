@@ -249,13 +249,17 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                 let age_w = age.width() as u16;
                 f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
                 f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
-                // A remote agent names its machine, as the app's row does,
-                // where there is room left after the name.
+                // The space it lives in, and a remote agent's machine, after
+                // the name where there is room, as the app's rows show them.
+                let mut tail = app.ws.space_of_address(address).map(|s| s.label().to_string()).unwrap_or_default();
                 if let Some(machine) = crate::model::machine_of(address) {
+                    tail = if tail.is_empty() { machine.to_string() } else { format!("{tail} · {machine}") };
+                }
+                if !tail.is_empty() {
                     let at = name_at + name.width() as u16 + 1;
                     let room = area.right().saturating_sub(age_w + 5).saturating_sub(at);
-                    if room > machine.len() as u16 + 1 {
-                        f.buffer_mut().set_string(at, y, truncate(machine, room as usize), Style::default().fg(t.dim).bg(bg));
+                    if room > tail.width() as u16 + 1 {
+                        f.buffer_mut().set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
                     }
                 }
                 hits.push((Hit::AgentRow(address.clone()), row));
@@ -629,7 +633,13 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
                 Some("done") => t.done,
                 _ => t.idle,
             };
-            let dot = if status.is_some() { "●" } else { "" };
+            let mark_color = if tab.zoomed.is_some() { t.accent } else { dot_color };
+            // A zoomed tab says so with `Z`; its status dot follows.
+            let dot = match (tab.zoomed.is_some(), status.is_some()) {
+                (true, _) => "Z",
+                (false, true) => "●",
+                (false, false) => "",
+            };
             let glyph = lead.map_or("▸", agent_glyph);
             let label = app.model.tab_display(tab, space);
             let width = (label.width() as u16 + 6).min(20);
@@ -642,7 +652,7 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             f.buffer_mut().set_string(x + 1, area.y, glyph, Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg));
             let shown = truncate(&label, width.saturating_sub(4) as usize);
             f.buffer_mut().set_string(x + 3, area.y, &shown, Style::default().fg(if open { t.foreground } else { t.muted }).bg(bg));
-            f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(dot_color).bg(bg));
+            f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(mark_color).bg(bg));
             if open {
                 let close = Rect { x: x + width - 1, y: area.y, width: 1, height: 1 };
                 f.buffer_mut().set_string(close.x, area.y, "×", Style::default().fg(t.dim).bg(bg));
@@ -1729,9 +1739,18 @@ fn draw_peek(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     let term = app.model.terminals.get(&address);
     let name = term.map(|t| t.display().to_string()).unwrap_or_else(|| address.clone());
     let word = term.map(|t| t.attention()).unwrap_or("running");
-    let text = format!(" peek · {name} · {word}   [Enter] keep as a tab   [Esc] close ");
+    // A terminal with a pane of its own can be gone to; one without is kept.
+    let has_pane = app.ws.pane_of(&address).is_some();
+    let hint = if has_pane { "[Enter] go to it" } else { "[Enter] keep as a tab" };
+    // Whose it is: its parent, as the app's peek bar says.
+    let from = term.and_then(|t| t.parent.clone()).map(|p| format!(" · from {p}")).unwrap_or_default();
+    let text = format!(" peek · {name} · {word}{from}   {hint}   [Esc] close ");
     f.buffer_mut().set_string(area.x + 1, area.y, truncate(&text, area.width as usize - 2), Style::default().fg(t.foreground).bg(t.pill));
-    hits.push((Hit::PeekKeep, bar));
+    if has_pane {
+        hits.push((Hit::PeekGo, bar));
+    } else {
+        hits.push((Hit::PeekKeep, bar));
+    }
     let close = Rect { x: area.right().saturating_sub(2), y: area.y, width: 2, height: 1 };
     f.buffer_mut().set_string(close.x, close.y, "× ", Style::default().fg(t.dim).bg(t.pill));
     hits.push((Hit::PeekClose, close));

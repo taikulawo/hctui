@@ -89,7 +89,15 @@ impl App {
                     return true;
                 }
                 KeyCode::Enter => {
+                    // Enter goes to a terminal that has a pane, and keeps one
+                    // that doesn't, as the bar's hint says.
                     let address = self.peek.as_ref().map(|p| p.address.clone()).unwrap_or_default();
+                    if self.ws.pane_of(&address).is_some() {
+                        self.peek = None;
+                        self.ws.focus_address(&address);
+                        self.focus = Focus::Pane;
+                        return true;
+                    }
                     return self.run_action(Action::new("terminal.keep").with("terminal", address));
                 }
                 _ => {}
@@ -982,6 +990,17 @@ impl App {
                     self.run_action(Action::new("terminal.keep").with("terminal", peek.address))
                 } else {
                     false
+                }
+            }
+            Some(Hit::PeekGo) => {
+                // A terminal with a pane: close the peek and show it.
+                let Some(peek) = self.peek.take() else { return false };
+                if self.ws.pane_of(&peek.address).is_some() {
+                    self.ws.focus_address(&peek.address);
+                    self.focus = Focus::Pane;
+                    true
+                } else {
+                    self.run_action(Action::new("terminal.keep").with("terminal", peek.address))
                 }
             }
             Some(Hit::PeekClose) => {
