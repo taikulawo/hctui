@@ -54,6 +54,15 @@ pub fn expand(directory: &str, home: &str) -> String {
     directory.trim_end_matches('/').to_string()
 }
 
+/// The main checkout of a linked worktree, from its `.git` file's text: a
+/// worktree's `.git` is a file saying `gitdir: <main>/.git/worktrees/<name>`.
+/// None for a folder that isn't a linked worktree (its `.git` is a folder).
+pub fn main_checkout_of(gitfile: &str) -> Option<String> {
+    let path = gitfile.trim().strip_prefix("gitdir:")?.trim();
+    let (main, _) = path.split_once("/.git/worktrees/")?;
+    Some(main.trim_end_matches('/').to_string())
+}
+
 /// One checkout `git worktree list --porcelain` names: where it is, its
 /// branch, whether it is the main checkout, and when its branch last
 /// committed (seconds since the epoch; 0 when unknown).
@@ -196,6 +205,15 @@ mod tests {
     fn a_worktree_lands_under_the_root_named_for_its_repo_and_branch() {
         assert_eq!(path("/home/me/.herdr/worktrees", "api", "fix/login"), "/home/me/.herdr/worktrees/api/fix-login");
         assert_eq!(path("/root/", "api", "main"), "/root/api/main", "a trailing slash is not doubled");
+    }
+
+    #[test]
+    fn a_linked_worktrees_gitfile_names_its_main_checkout() {
+        assert_eq!(main_checkout_of("gitdir: /src/app/.git/worktrees/fix-login\n").as_deref(), Some("/src/app"));
+        assert_eq!(main_checkout_of("gitdir: /home/me/repo/.git/worktrees/a"), Some("/home/me/repo".into()));
+        // A `.git` folder's text is not this; neither is a relative gitdir.
+        assert_eq!(main_checkout_of("ref: refs/heads/main"), None);
+        assert_eq!(main_checkout_of("gitdir: ../elsewhere"), None);
     }
 
     #[test]

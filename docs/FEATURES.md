@@ -201,8 +201,9 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   letter, name, and — only when unusual — repo · branch and ↑ahead ↓behind.
   **done** (a stable color from the space's id, an emoji avatar, and the
   folder's `⎇ branch` once it is read).
-- Worktrees nest under their main checkout, moved with `space.move`.
-  **todo** (the checkout itself is done, see 4.14; the nesting is not).
+- Worktrees nest under their main checkout, moved with `space.move` —
+  **done** (a worktree's `.git` file names its main checkout, and its space
+  sits just after it).
 - Grouped by machine once there is more than one: header with monitor/server
   icon, connection dot, state word, fold chevron, `+` (new space there);
   `needs_login` shows the exact `hc machine login` with a Copy button; a

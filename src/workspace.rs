@@ -251,7 +251,48 @@ impl Workspace {
     /// Keeps the spaces ordered the way the app has them: this computer
     /// first, then each machine by name. The active space follows its id.
     pub fn order_spaces(&mut self) {
+        // Each machine's block, with a worktree's space just after the main
+        // checkout it belongs to, as the app nests them.
         self.spaces.sort_by(|a, b| a.machine.cmp(&b.machine));
+        // The main checkout a worktree's folder belongs to: its `.git` file
+        // names it (a `.git` folder is a checkout's own, not a link).
+        let main_of: std::collections::BTreeMap<String, String> = self
+            .spaces
+            .iter()
+            .filter_map(|s| {
+                let git = std::fs::read_to_string(std::path::Path::new(&s.folder).join(".git")).ok()?;
+                crate::worktree::main_checkout_of(&git).map(|main| (s.id.clone(), main))
+            })
+            .collect();
+        if main_of.is_empty() {
+            return;
+        }
+        let mut out: Vec<Space> = Vec::with_capacity(self.spaces.len());
+        let mut placed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for space in self.spaces.iter() {
+            if placed.contains(&space.id) {
+                continue;
+            }
+            out.push(space.clone());
+            placed.insert(space.id.clone());
+            // Its worktrees, in their order.
+            for other in self.spaces.iter() {
+                if placed.contains(&other.id) {
+                    continue;
+                }
+                if main_of.get(&other.id).is_some_and(|main| main == &space.folder) {
+                    out.push(other.clone());
+                    placed.insert(other.id.clone());
+                }
+            }
+        }
+        // A worktree whose main checkout isn't shown keeps its place.
+        for space in self.spaces.iter() {
+            if !placed.contains(&space.id) {
+                out.push(space.clone());
+            }
+        }
+        self.spaces = out;
     }
 
     /// Adds a space at the end of its machine's block.
@@ -604,6 +645,29 @@ mod tests {
         let mut s = Space::new("sp1", "", "/repo", None, Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t1".into(), size: Size::default(), name: String::new() }));
         s.tabs.push(Tab::new("tb2", "tests", Pane { id: "p2".into(), terminal: "t2".into(), size: Size::default(), name: String::new() }));
         s
+    }
+
+    #[test]
+    fn a_worktrees_space_sits_after_its_main_checkout() {
+        // Real folders, since the nesting reads each checkout's `.git`.
+        let root = std::env::temp_dir().join(format!("herdr-tui-nest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (main, other, tree) = (root.join("api"), root.join("other"), root.join("wt/fix"));
+        for dir in [&main, &other, &tree] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(main.join(".git"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}/.git/worktrees/fix\n", main.display())).unwrap();
+        let (main, other, tree) = (main.display().to_string(), other.display().to_string(), tree.display().to_string());
+        let mut ws = Workspace::default();
+        for (id, folder) in [("sp1", main.as_str()), ("sp2", other.as_str()), ("sp3", tree.as_str())] {
+            ws.add_space(Space::new(id, "", folder, None, Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t1".into(), size: Size::default(), name: String::new() })));
+        }
+        ws.order_spaces();
+        // A checkout of /src/api (its `.git` file says so) follows it, ahead
+        // of the unrelated space.
+        assert_eq!(ws.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sp1", "sp3", "sp2"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
