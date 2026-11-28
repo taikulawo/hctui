@@ -201,7 +201,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   letter, name, and — only when unusual — repo · branch and ↑ahead ↓behind.
   **todo**: stable colors, emoji avatar, git tail.
 - Worktrees nest under their main checkout, moved with `space.move`.
-  **todo** (with worktrees).
+  **todo** (the checkout itself is done, see 4.14; the nesting is not).
 - Grouped by machine once there is more than one: header with monitor/server
   icon, connection dot, state word, fold chevron, `+` (new space there);
   `needs_login` shows the exact `hc machine login` with a Copy button; a
@@ -211,8 +211,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - Drag to reorder — **todo**.
 - Space status shows only when something needs you (● blocked/done, · else)
   in the rail — **todo** (a status glyph on the row).
-- Right-click: Rename, New/Open/Remove worktree (in git), Close — **done**
-  except worktrees.
+- Right-click: Rename, New/Open/Remove worktree (in git), Close — **done**.
 - The active space scrolls into view — **todo** (the TUI draws only what fits).
 
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
@@ -319,7 +318,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   the rest by last commit; opens the space already there or a new one.
 - Remove worktree: warns about uncommitted changes and unpushed submodule
   commits, closes the space, waits for its terminals, then
-  `git worktree remove [--force]`. **todo**.
+  `git worktree remove [--force]`. **done** as commands and menus (a
+  branch-name prompt, a checkout menu, and a confirm), not a full dialog.
 
 ### 4.15 Workspace status bar (`workspace-status` mod)
 - Computer, branch, N agents (singular/plural), "· X need(s) you", the

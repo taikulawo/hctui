@@ -145,6 +145,17 @@ pub const COMMANDS: &[Command] = &[
     cmd("agent.prev", "Show the previous agent.", &[]),
     cmd("agent.select", "Show an agent by position (1 = first).", &[("index", true, "")]),
     cmd("agent.focus", "Show an agent.", &[("terminal", true, "")]),
+    cmd("worktree.new", "Make a worktree of the focused folder's repo on a branch, and open it as a space.", &[
+        ("branch", false, "The branch; a new one starts from HEAD, an existing one is checked out"),
+        ("folder", false, "Default: the focused terminal's folder"),
+    ]),
+    cmd("worktree.open", "List the focused folder's repo worktrees, and open one as a space.", &[
+        ("folder", false, "Default: the focused terminal's folder"),
+    ]),
+    cmd("worktree.remove", "Remove the shown space's worktree (asks first); the branch stays.", &[
+        ("space", false, "Default: the shown space"),
+        ("confirmed", false, "true skips the question and forces the removal"),
+    ]),
     cmd("machine.add", "Add a machine reached over ssh.", &[
         ("target", true, "user@host[:port], or a Host from ~/.ssh/config"),
         ("name", false, ""),

@@ -67,6 +67,16 @@ pub struct Settings {
     pub default_folder: Option<String>,
     /// Ring the terminal bell when an agent needs you or finishes (default true).
     pub sounds: Option<bool>,
+    /// Worktrees, as the app's `worktrees` object: where new ones go.
+    pub worktrees: Option<Worktrees>,
+}
+
+/// The `worktrees` object in `settings.json`: where new worktrees go.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Worktrees {
+    /// The directory; `~/.herdr/worktrees` when absent.
+    pub directory: Option<String>,
 }
 
 /// What the window read, and why a file didn't load.

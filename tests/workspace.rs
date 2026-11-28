@@ -337,7 +337,10 @@ fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
     window.mouse(MouseEventKind::Down(MouseButton::Right), space.x + 1, space.y);
     let menu = window.app.menu.as_ref().expect("the space's menu");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
-    assert_eq!(names, ["space.rename", "space.close"]);
+    // A space's menu: rename, the worktree actions, and close.
+    assert_eq!(names[0], "space.rename");
+    assert!(names.contains(&"worktree.new"), "it offers a new worktree: {names:?}");
+    assert_eq!(names.last(), Some(&"space.close"));
 }
 
 #[test]

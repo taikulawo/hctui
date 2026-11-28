@@ -451,7 +451,9 @@ fn the_tab_bars_plus_opens_the_new_tab_menu() {
     let menu = window.app.new_menu.as_ref().expect("the new-tab menu opened");
     let rows = menu.rows();
     assert!(matches!(rows.first(), Some(herdr_tui::app::NewRow::Terminal)), "the terminal comes first");
-    assert!(matches!(rows.last(), Some(herdr_tui::app::NewRow::NewSpace)), "a new space last");
+    assert!(matches!(rows.last(), Some(herdr_tui::app::NewRow::OpenWorktree)), "open worktree last");
+    assert!(rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::NewSpace)), "a new space is offered");
+    assert!(rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::NewWorktree)), "and a new worktree");
     assert!(
         rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::Agent(a, _) if a.key == "claude")),
         "the agents the app's table knows are offered"

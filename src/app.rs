@@ -162,6 +162,19 @@ pub(crate) enum Pending {
     Programs,
     /// The `events.subscribe` answer: the channel its notifications come on.
     Events,
+    /// A worktree listing, for the open dialog: the checkouts and the repo.
+    WorktreeList {
+        folder: String,
+        machine: Option<String>,
+    },
+    /// A worktree being made: whether its branch already exists.
+    WorktreeBranch {
+        folder: String,
+        machine: Option<String>,
+        path: String,
+        branch: String,
+        exists: bool,
+    },
     Other,
 }
 
@@ -191,6 +204,8 @@ pub enum Ask {
     Machine,
     /// A name: for a space, tab or pane.
     Rename(Rename),
+    /// A branch for a new worktree of the focused folder's repo.
+    WorktreeNew { folder: String, machine: Option<String> },
     /// A folder and a command for a terminal opened from the palette.
     TerminalOpen,
     /// Run a command by name, with its arguments.
@@ -256,6 +271,8 @@ impl NewMenu {
             rows.push(NewRow::Agent(*agent, *has));
         }
         rows.push(NewRow::NewSpace);
+        rows.push(NewRow::NewWorktree);
+        rows.push(NewRow::OpenWorktree);
         rows
     }
 
@@ -267,6 +284,8 @@ impl NewMenu {
                 Some(Action::new("tab.new").with("argv", serde_json::json!(agent.run)))
             }
             NewRow::NewSpace => Some(Action::new("space.new")),
+            NewRow::NewWorktree => Some(Action::new("worktree.new")),
+            NewRow::OpenWorktree => Some(Action::new("worktree.open")),
         }
     }
 }
@@ -277,6 +296,8 @@ pub enum NewRow {
     Terminal,
     Agent(crate::programs::Agent, bool),
     NewSpace,
+    NewWorktree,
+    OpenWorktree,
 }
 
 /// A menu under a click: the choices, the picked one, and where it sits.
@@ -393,6 +414,9 @@ pub struct App {
     pub toast: Option<Toast>,
     /// Whether sounds play when an agent needs you or finishes (settings).
     pub sounds: bool,
+    /// Where new worktrees go (`settings.json` `worktrees.directory`, else
+    /// `~/.herdr/worktrees`).
+    pub worktree_dir: Option<String>,
     pub peek: Option<Peek>,
     /// A question before something destructive, with the action that says yes.
     pub confirm: Option<Confirm>,
@@ -509,6 +533,7 @@ impl App {
             new_menu: None,
             toast: None,
             sounds: true,
+            worktree_dir: None,
             peek: None,
             confirm: None,
             panel: Panel::None,
@@ -592,6 +617,7 @@ impl App {
         self.agents_open = config.settings.agents.unwrap_or(true);
         self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
         self.sounds = config.settings.sounds.unwrap_or(true);
+        self.worktree_dir = config.settings.worktrees.as_ref().and_then(|w| w.directory.clone());
         if let Some(error) = config.errors.first() {
             self.notice = Some(format!("{error} (the defaults are in use)"));
         }
@@ -1169,6 +1195,87 @@ impl App {
                         panel.preview = Some((path, text));
                     }
                 }
+                true
+            }
+            Some(Pending::WorktreeBranch { folder, machine, path, branch, exists }) => {
+                let Ok(result) = result else {
+                    self.notice = Some("cannot find the repo".into());
+                    return true;
+                };
+                // The first answer is the repo; from it, the worktree's path,
+                // then whether the branch exists, then `worktree add`.
+                if path.is_empty() {
+                    let text = crate::files::exec_text(&result);
+                    let Some(repo) = crate::worktree::Repo::parse(&text) else {
+                        self.notice = Some("not a git repository".into());
+                        return true;
+                    };
+                    let path = crate::worktree::path(&self.worktree_root(), &repo.name, &branch);
+                    // Does the branch already exist?
+                    self.exec(
+                        crate::worktree::exists_argv(&folder, &branch),
+                        &folder,
+                        machine.as_deref(),
+                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: false },
+                    );
+                    return true;
+                } else if !exists && result["code"].as_i64() != Some(0) {
+                    // The branch doesn't exist: make it from HEAD.
+                    self.exec(
+                        crate::worktree::add_argv(&folder, &path, &branch, false),
+                        &folder,
+                        machine.as_deref(),
+                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: true },
+                    );
+                    return true;
+                } else if !exists {
+                    // It exists: check it out.
+                    self.exec(
+                        crate::worktree::add_argv(&folder, &path, &branch, true),
+                        &folder,
+                        machine.as_deref(),
+                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: true },
+                    );
+                    return true;
+                }
+                // The `worktree add` finished: open a space there.
+                if result["code"].as_i64() == Some(0) {
+                    let place = Place::NewSpace { name: String::new(), folder: path.clone(), machine: machine.clone() };
+                    let _ = self.spawn_terminal(Vec::new(), None, path, machine, place);
+                } else {
+                    self.notice = Some(format!("worktree add failed: {}", crate::files::exec_text(&result).trim()));
+                }
+                true
+            }
+            Some(Pending::WorktreeList { folder, machine }) => {
+                if let Ok(result) = result {
+                    let text = crate::files::exec_text(&result);
+                    let checkouts = crate::worktree::ordered(crate::worktree::parse_list(&text, &[]));
+                    if checkouts.is_empty() {
+                        self.notice = Some("no worktrees here".into());
+                    } else {
+                        // A menu of the checkouts, each opening its space or a
+                        // new one there.
+                        let items: Vec<(String, Action)> = checkouts
+                            .iter()
+                            .map(|c| {
+                                let label = format!(
+                                    "{} · {}",
+                                    c.branch.clone().unwrap_or_else(|| "detached".into()),
+                                    if c.main { "main checkout".into() } else { crate::model::folder_name(&c.path) }
+                                );
+                                let action = match self.ws.spaces.iter().find(|s| s.folder == c.path) {
+                                    Some(space) => Action::new("space.select").with("id", space.id.clone()),
+                                    None => Action::new("space.new").with("folder", c.path.clone()).with("machine", machine.clone().unwrap_or_default()),
+                                };
+                                (label, action)
+                            })
+                            .collect();
+                        let at = ratatui::layout::Rect { x: 10, y: 5, width: 50, height: items.len() as u16 + 2 };
+                        self.menu = Some(crate::app::Menu { title: "Worktrees".into(), items, pick: 0, at });
+                    }
+                }
+                let _ = folder;
                 true
             }
             Some(Pending::Events) => {

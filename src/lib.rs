@@ -24,3 +24,4 @@ pub mod theme;
 pub mod ui;
 pub mod vt;
 pub mod workspace;
+pub mod worktree;

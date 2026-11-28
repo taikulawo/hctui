@@ -565,6 +565,53 @@ impl App {
             }
 
             // ---- machines ----------------------------------------------
+            "worktree.new" => {
+                let (folder, machine) = match action.str("folder") {
+                    Some(f) => (f.to_string(), self.space().and_then(|s| s.machine.clone())),
+                    None => match self.focused_folder() {
+                        (Some(f), m) => (f, m),
+                        _ => return Err("no folder to make a worktree of".into()),
+                    },
+                };
+                match action.str("branch") {
+                    Some(branch) => self.start_worktree(&folder, machine, branch),
+                    None => {
+                        self.open_prompt(
+                            "New worktree",
+                            "",
+                            "A branch: a new one starts from HEAD, an existing one is checked out",
+                            Ask::WorktreeNew { folder, machine },
+                        );
+                        Ok(true)
+                    }
+                }
+            }
+            "worktree.open" => {
+                let (folder, machine) = match action.str("folder") {
+                    Some(f) => (f.to_string(), self.space().and_then(|s| s.machine.clone())),
+                    None => match self.focused_folder() {
+                        (Some(f), m) => (f, m),
+                        _ => return Err("no folder to list worktrees of".into()),
+                    },
+                };
+                self.list_worktrees(folder, machine);
+                Ok(true)
+            }
+            "worktree.remove" => {
+                let id = self.target_space(action.str("space"))?;
+                let folder = self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default();
+                let machine = self.ws.space_by_id(&id).and_then(|s| s.machine.clone());
+                if action.bool("confirmed") != Some(true) {
+                    self.confirm(
+                        &format!("Remove the worktree {}?", crate::model::folder_name(&folder)),
+                        "Its space closes and the folder is deleted; the branch stays.",
+                        Action::new("worktree.remove").with("space", id).with("confirmed", true),
+                    );
+                    return Ok(true);
+                }
+                self.remove_worktree(&folder, machine, &id);
+                Ok(true)
+            }
             "machine.add" => {
                 let target = action.str("target").ok_or("machine.add needs a target")?.to_string();
                 let tag = self.core().new_tag();
@@ -1078,6 +1125,76 @@ impl App {
         self.refresh_changes();
     }
 
+    /// Runs a `machine.exec` of `argv` in `folder` on `machine`, carrying
+    /// `pending` as the answer's tag.
+    pub(crate) fn exec(&mut self, argv: Value, folder: &str, machine: Option<&str>, pending: Pending) {
+        let mut params = json!({"argv": argv, "cwd": folder});
+        if let Some(machine) = machine {
+            params["on"] = json!(machine);
+        }
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, pending);
+        self.core().call(tag, "machine.exec", params);
+    }
+
+    /// The worktree directory from settings (`~/.herdr/worktrees` by default),
+    /// expanded.
+    pub(crate) fn worktree_root(&self) -> String {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = self
+            .worktree_dir
+            .clone()
+            .unwrap_or_else(|| crate::worktree::DEFAULT_DIRECTORY.to_string());
+        crate::worktree::expand(&dir, &home)
+    }
+
+    /// Finds the repo of `folder` and makes a worktree on `branch`, then opens
+    /// it as a space. A branch that exists is checked out; a new one starts
+    /// from HEAD.
+    pub(crate) fn start_worktree(&mut self, folder: &str, machine: Option<String>, branch: &str) -> Result<bool, String> {
+        if branch.trim().is_empty() {
+            return Err("a worktree needs a branch".into());
+        }
+        // The repo's name comes from rev-parse; then the branch's existence
+        // decides `worktree add`.
+        self.exec(
+            crate::worktree::repo_argv(folder),
+            folder,
+            machine.as_deref(),
+            Pending::WorktreeBranch {
+                folder: folder.into(),
+                machine: machine.clone(),
+                path: String::new(),
+                branch: branch.into(),
+                exists: false,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Asks the core for the repo's worktrees, to offer them.
+    pub(crate) fn list_worktrees(&mut self, folder: String, machine: Option<String>) {
+        self.exec(
+            crate::worktree::list_argv(&folder),
+            &folder,
+            machine.as_deref(),
+            Pending::WorktreeList { folder: folder.clone(), machine: machine.clone() },
+        );
+    }
+
+    /// Closes a worktree's space and removes its folder, forced: the person
+    /// said yes.
+    pub(crate) fn remove_worktree(&mut self, folder: &str, machine: Option<String>, space: &str) {
+        // Close the space first (its terminals end), then remove the folder.
+        let _ = self.close_space(space);
+        self.exec(
+            crate::worktree::remove_argv(folder, folder, true),
+            folder,
+            machine.as_deref(),
+            Pending::Other,
+        );
+    }
+
     /// Opens the new-tab menu (the tab bar's `+`), asking the machine which
     /// startable agents it has. A machine that can't answer offers them all,
     /// and the ones it lacks fail when started.
@@ -1212,6 +1329,11 @@ impl App {
             Ask::Rename(Rename::Tab(_)) => ("Rename tab".into(), String::new(), "Empty goes back to its number".into()),
             Ask::Rename(Rename::Pane(_)) => ("Rename pane".into(), String::new(), "Empty makes it unnamed".into()),
             Ask::Rename(Rename::Machine(_)) => ("Rename machine".into(), String::new(), "The new name here".into()),
+            Ask::WorktreeNew { .. } => (
+                "New worktree".into(),
+                String::new(),
+                "A branch: a new one starts from HEAD, an existing one is checked out".into(),
+            ),
             Ask::TerminalOpen => ("New terminal".into(), String::new(), "A command, or empty for a shell".into()),
             Ask::Command(name) => (name.to_string(), String::new(), "Arguments".into()),
         };
@@ -1293,6 +1415,13 @@ impl App {
                 self.pending.insert(tag, Pending::Other);
                 self.core().call(tag, "machine.rename", json!({"machine": name, "new_name": line}));
                 Ok(())
+            }
+            Ask::WorktreeNew { folder, machine } => {
+                if line.is_empty() {
+                    self.prompt = Some(Prompt { error: Some("a worktree needs a branch".into()), ..prompt });
+                    return true;
+                }
+                self.start_worktree(folder, machine.clone(), &line).map(|_| ())
             }
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());

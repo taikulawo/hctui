@@ -946,6 +946,17 @@ impl App {
         }
     }
 
+    /// Whether a space is a linked worktree: its folder's `.git` is a file
+    /// (a worktree records its git dir there), not a directory. A folder on
+    /// another machine can't be read here, so it isn't offered for removal.
+    fn is_worktree_space(&self, space: &str) -> bool {
+        let Some(space) = self.ws.space_by_id(space) else { return false };
+        if space.machine.is_some() {
+            return false;
+        }
+        std::path::Path::new(&space.folder).join(".git").is_file()
+    }
+
     /// Folds a group in the agents list away, or back.
     pub(crate) fn toggle_group(&mut self, key: &str) -> bool {
         if !self.folded_agents_list.remove(key) {
@@ -1025,13 +1036,19 @@ impl App {
             self.menu = Some(crate::app::Menu { title: "Tab".into(), items, pick: 0, at });
             return true;
         }
-        // A space: rename, or close.
+        // A space: rename, worktrees, or close.
         if let Some(Hit::Space(id)) = self.at(x, y) {
-            let items = vec![
+            let mut items = vec![
                 ("Rename".to_string(), Action::new("space.rename").with("id", id.clone())),
-                ("Close".to_string(), Action::new("space.close").with("id", id)),
+                ("New worktree".to_string(), Action::new("worktree.new").with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default())),
+                ("Open worktree".to_string(), Action::new("worktree.open").with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default())),
             ];
-            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            // A linked worktree can be removed; the main checkout cannot.
+            if self.is_worktree_space(&id) {
+                items.push(("Remove worktree".to_string(), Action::new("worktree.remove").with("space", id.clone())));
+            }
+            items.push(("Close".to_string(), Action::new("space.close").with("id", id)));
+            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 26, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Space".into(), items, pick: 0, at });
             return true;
         }

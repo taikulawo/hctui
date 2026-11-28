@@ -1531,6 +1531,8 @@ fn draw_new_menu(f: &mut Frame, t: &Theme, menu: &crate::app::NewMenu, area: Rec
                 }
             }
             crate::app::NewRow::NewSpace => ("New space".to_string(), String::new(), true),
+            crate::app::NewRow::NewWorktree => ("New worktree…".to_string(), String::new(), true),
+            crate::app::NewRow::OpenWorktree => ("Open worktree…".to_string(), String::new(), true),
         };
         let fg = if !enabled { t.dim } else if on { t.foreground } else { t.muted };
         let style = Style::default().fg(fg).bg(if on { t.selected } else { t.popover });
@@ -1692,6 +1694,7 @@ fn ask_label(ask: &Ask) -> &'static str {
         Ask::Split(_) => "split",
         Ask::Machine => "machine",
         Ask::Rename(_) => "rename",
+        Ask::WorktreeNew { .. } => "worktree",
         Ask::TerminalOpen => "terminal",
         Ask::Command(_) => "command",
     }
