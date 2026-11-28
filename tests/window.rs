@@ -119,6 +119,42 @@ fn the_help_sheet_lists_the_keys() {
 }
 
 #[test]
+fn the_quit_button_and_ctrl_q_both_leave_with_the_programs_running() {
+    let session = Session::new();
+    let address = session.run_showing(&["--name", "keep", "sh", "-c", &marker("stays")], "stays");
+    let mut window = Window::open(&session);
+    window.until("the terminal", |w| w.screen().contains("stays"));
+    // The button is drawn at the status line's right end, and a click on it
+    // quits as ^Q does.
+    let quit = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::Quit)
+        .map(|(_, r)| *r)
+        .expect("the quit button is drawn");
+    assert!(window.row(quit.y).contains("quit"), "it says what it does");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), quit.x + 1, quit.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), quit.x + 1, quit.y);
+    assert!(window.app.quitting(), "the window quits");
+    // What it leaves behind is the core's: the program keeps running.
+    session.wait_live(&address);
+    assert!(session.text(&address).contains("stays"));
+}
+
+#[test]
+fn ctrl_q_quits_from_the_composer_too() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the terminal", |w| w.screen().contains("x"));
+    window.chord(KeyCode::Char('e'), CTRL);
+    assert_eq!(window.focus(), Focus::Composer);
+    window.chord(KeyCode::Char('q'), CTRL);
+    assert!(window.app.quitting(), "a typed ^Q still quits");
+}
+
+#[test]
 fn the_search_palette_opens_what_is_picked() {
     let session = Session::new();
     let (one, two) = two_tabs(&session);

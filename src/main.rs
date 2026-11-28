@@ -36,7 +36,8 @@ Keys
   ctrl+k   search spaces, tabs and agents
   ctrl+n   a new tab: type a command, empty for a shell
   ?        every key and mouse gesture
-  ctrl+q   quit (the core keeps every program running)
+  ctrl+q   quit (the core keeps every program running); the quit button
+           at the status line's right end does the same, with the mouse
 
 In the composer: Enter sends, Alt+Enter starts a new line, Tab returns to
 the terminal. The pane takes every other key.

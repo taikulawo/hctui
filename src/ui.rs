@@ -32,7 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut hits = Vec::new();
     draw_sidebar(f, app, cols[0], &mut hits);
     draw_main(f, app, cols[1], &mut hits);
-    draw_status(f, app, rows[1]);
+    draw_status(f, app, rows[1], &mut hits);
     // Overlays sit on top and take every click.
     if let Some(prompt) = &app.prompt {
         draw_prompt(f, prompt, area);
@@ -721,7 +721,7 @@ fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// The status line: the mode on the left, the keys for where you are.
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+fn draw_status(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     f.render_widget(Block::default().style(Style::default().bg(PANEL)), area);
     if let Some(notice) = &app.notice {
         let text = truncate(notice, area.width.saturating_sub(2) as usize);
@@ -732,14 +732,22 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let left = "◦ demo mode   ? help";
     f.buffer_mut().set_string(area.x + 1, area.y, left, Style::default().fg(DIM).bg(PANEL));
     let hint = match app.focus {
-        Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help",
+        Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
         Focus::Pane => "Tab focus · ^T terminal (detach ^]) · ^B sidebar · ^E tools · ^K search · ^N new · ^Q quit",
         Focus::Agents => "↑↓ pick an agent · Enter open · → tabs · Esc back · ^Q quit",
         Focus::Tabs => "←→ pick a tab · Enter open · ← agents · Esc back · ^Q quit",
     };
+    // The quit button, always at the right end: the one way out that needs no
+    // key to remember. It says what quitting leaves behind.
+    let label = " quit ^Q ";
+    let quit = area.right().saturating_sub(label.len() as u16);
+    if quit > area.x + SIDEBAR {
+        f.buffer_mut().set_string(quit, area.y, label, Style::default().fg(FG).bg(HOVER));
+        hits.push((Hit::Quit, Rect { x: quit, y: area.y, width: label.len() as u16, height: 1 }));
+    }
     let at = area.x + SIDEBAR + 1;
     if at < area.right() {
-        let room = (area.right() - at) as usize;
+        let room = quit.saturating_sub(at + 1) as usize;
         f.buffer_mut().set_string(at, area.y, truncate(hint, room), Style::default().fg(DIM).bg(PANEL));
     }
 }

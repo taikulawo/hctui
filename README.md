@@ -72,6 +72,8 @@ and the drawing are all here.
 
 ## Mouse
 
+- Click `quit` at the status line's right end to leave (^Q does the same);
+  either way every program keeps running in the core.
 - Click a space or an agent in the sidebar to open it; click a tab to switch;
   click `+ New space`, a machine's `+`, or `+ Add machine`.
 - Click the pane to focus it. Drag to select text; releasing copies it (OSC 52

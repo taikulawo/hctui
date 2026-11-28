@@ -41,6 +41,8 @@ pub enum Hit {
     NewTab,
     /// The sidebar's Spaces / Agents tabs.
     AgentsTab,
+    /// The `quit` button at the status line's right end.
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

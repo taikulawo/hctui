@@ -28,13 +28,16 @@ impl App {
             self.help = false;
             return true;
         }
-        // Global: quit and the tool keys work from anywhere but a text field.
+        // ^Q quits from anywhere but a dialog: a terminal program that wants
+        // it takes ^Q only once you are in the pane and the core is typing
+        // for you, which is what the button is for.
+        if ctrl && key.code == KeyCode::Char('q') && self.prompt.is_none() {
+            self.quit = true;
+            return true;
+        }
+        // Global: the tool keys work from anywhere but a text field.
         if ctrl && self.focus != Focus::Composer && self.prompt.is_none() {
             match key.code {
-                KeyCode::Char('q') => {
-                    self.quit = true;
-                    return true;
-                }
                 KeyCode::Char('t') => {
                     self.right = RightSide::Terminal;
                     self.focus = Focus::Pane;
@@ -218,10 +221,6 @@ impl App {
                 }
                 KeyCode::Char('n') => {
                     self.ask_command();
-                    return true;
-                }
-                KeyCode::Char('q') => {
-                    self.quit = true;
                     return true;
                 }
                 _ => {}
@@ -619,6 +618,10 @@ impl App {
             }
             Some(Hit::NewTab) => {
                 self.ask_command();
+                true
+            }
+            Some(Hit::Quit) => {
+                self.quit = true;
                 true
             }
             None => false,
