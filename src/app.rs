@@ -163,6 +163,8 @@ pub(crate) enum Pending {
     Changes,
     /// The Changes panel's numstat.
     Numstat,
+    /// The shown space's folder's branch, for the status line.
+    Branch,
     /// The Changes panel's diff, for a file.
     Diff {
         path: String,
@@ -466,6 +468,9 @@ pub struct App {
     pub sides: HashMap<String, RightSide>,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
+    /// The shown space's folder's git branch, when it is in a repo.
+    pub branch: Option<String>,
+    last_branch: Instant,
     pub(crate) pending: HashMap<u64, Pending>,
     chats: HashMap<String, Transcript>,
     pub(crate) quit: bool,
@@ -589,6 +594,8 @@ impl App {
             show_tools: false,
             sides: HashMap::new(),
             notice: None,
+            branch: None,
+            last_branch: Instant::now(),
             pending: HashMap::new(),
             chats: HashMap::new(),
             quit: false,
@@ -1202,9 +1209,11 @@ impl App {
                 if let Ok(result) = result {
                     let entries = crate::files::parse_listing(&crate::files::exec_text(&result));
                     if let Panel::Files(panel) = &mut self.panel {
+                        // A folder past the listing's limit says it was cut.
+                        let cut = entries.len() >= crate::files::LIMIT;
                         if path == panel.folder {
                             panel.root = entries;
-                            panel.error = None;
+                            panel.error = cut.then(|| crate::files::LIMIT_NOTICE.to_string());
                         } else {
                             panel.open.insert(path, entries);
                         }
@@ -1213,9 +1222,16 @@ impl App {
                 true
             }
             Some(Pending::FilePreview { path }) => {
-                if let Ok(result) = result {
-                    let text = crate::files::exec_text(&result);
-                    if let Panel::Files(panel) = &mut self.panel {
+                // A file that isn't text (the core answers `not_text`) says so
+                // in the preview, not as a silent empty panel.
+                let (text, error) = match result {
+                    Ok(result) => (crate::files::exec_text(&result), None),
+                    Err(e) => (String::new(), Some(format!("{path}: {}", e.message))),
+                };
+                if let Panel::Files(panel) = &mut self.panel {
+                    if let Some(error) = error {
+                        panel.preview = Some((path, error));
+                    } else {
                         panel.preview = Some((path, text));
                     }
                 }
@@ -1392,6 +1408,14 @@ impl App {
                     let have: std::collections::BTreeSet<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
                     menu.agents = crate::programs::with_installed(|program| have.contains(program));
                 }
+                true
+            }
+            Some(Pending::Branch) => {
+                // A folder that isn't in a repo has no branch; nothing is said.
+                self.branch = result
+                    .ok()
+                    .map(|v| crate::files::exec_text(&v).trim().to_string())
+                    .filter(|b| !b.is_empty() && b != "HEAD");
                 true
             }
             Some(Pending::Other) => {
@@ -1750,6 +1774,12 @@ impl App {
             let tag = self.core().new_tag();
             self.pending.insert(tag, Pending::List);
             self.core().call(tag, "terminal.list", json!({"all": false}));
+        }
+        // The branch changes rarely and costs a `git` run: once in a while,
+        // and never while an earlier answer is still coming.
+        if self.last_branch.elapsed() > Duration::from_secs(10) && !self.pending.values().any(|p| matches!(p, Pending::Branch)) {
+            self.last_branch = Instant::now();
+            self.poll_branch();
         }
         if self.last_machines.elapsed() > Duration::from_secs(10) {
             self.last_machines = Instant::now();

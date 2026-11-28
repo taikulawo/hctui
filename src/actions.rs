@@ -1357,6 +1357,20 @@ impl App {
         self.core().call(tag, method, params);
     }
 
+    /// Asks the shown space's folder for its branch, for the status line.
+    pub fn poll_branch(&mut self) {
+        let Some(space) = self.ws.space() else { return };
+        let folder = space.folder.clone();
+        if folder.is_empty() {
+            return;
+        }
+        let machine = space.machine.clone();
+        let (method, params) = crate::files::branch_call(&folder, machine.as_deref());
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::Branch);
+        self.core().call(tag, method, params);
+    }
+
     /// Opens a folder under the Files panel's root, or previews a file.
     pub(crate) fn open_file_entry(&mut self, path: &str, dir: bool) {
         let (machine, root) = match &self.panel {

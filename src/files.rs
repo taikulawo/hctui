@@ -60,8 +60,11 @@ pub fn mark_for(status: &std::collections::BTreeMap<String, String>, path: &str)
 /// `LIMIT` entries, NUL-separated so a name with a newline survives.
 pub const LIST_SCRIPT: &str = r#"n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\0%s\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1""#;
 
-/// At most this many entries are listed.
+/// At most this many entries are listed; a folder with more says so.
 pub const LIMIT: usize = 500;
+
+/// What a listing's panel says when the folder has more than `LIMIT` entries.
+pub const LIMIT_NOTICE: &str = "showing the first 500 entries";
 
 /// The `machine.exec` call that lists `folder`, on `machine` (None: here).
 pub fn list_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
@@ -276,6 +279,11 @@ pub fn numstat_call(folder: &str, machine: Option<&str>) -> (&'static str, Value
 /// The `machine.exec` call that shows one file's diff in `folder`.
 pub fn diff_call(path: &str, folder: &str, machine: Option<&str>) -> (&'static str, Value) {
     git_call(&["--no-optional-locks", "diff", "--", path], folder, machine)
+}
+
+/// The `machine.exec` call that names `folder`'s branch (`rev-parse`).
+pub fn branch_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    git_call(&["--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"], folder, machine)
 }
 
 /// The `machine.exec` call that runs `git diff --stat` in `folder`.

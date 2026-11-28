@@ -859,3 +859,26 @@ fn a_ctrl_click_on_a_file_path_opens_it() {
     window.mouse_with(MouseEventKind::Down(MouseButton::Left), pane.x + col as u16 + 1, pane.y + row_at, KeyModifiers::CONTROL);
     assert!(window.app.notice.as_deref().is_some_and(|n| n.contains("src/main.rs")), "the path is opened: {:?}", window.app.notice);
 }
+
+#[test]
+fn the_status_line_names_the_branch() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = session.command("git").args(args).current_dir(&folder).output().expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "topic"]);
+    git(&["add", "a.txt"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+    let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("ready"));
+    window.app.poll_branch();
+    window.until("the branch", |w| w.app.branch.as_deref() == Some("topic"));
+    window.draw();
+    assert!(window.screen().contains("· topic"), "the status line names it: {}", window.screen());
+}

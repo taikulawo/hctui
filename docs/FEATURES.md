@@ -283,7 +283,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - A lazy tree of the focused pane's folder, read on its machine; folders
   first; `.git` hidden; click a folder to expand, a file to preview; git
   status marks A/M/D/U on files. **done** (tree, preview, folders-first, git
-  marks, a `←` back); **todo**: the binary check and the limit notice.
+  marks, a `←` back, the binary check, the limit notice).
 
 ### 4.11 Changes panel (`changes` mod)
 - Header: "Changes", N files, +added / −deleted totals. **done**.
@@ -321,7 +321,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 
 ### 4.15 Workspace status bar (`workspace-status` mod)
 - Computer, branch, N agents (singular/plural), "· X need(s) you", the
-  palette key as actually bound. **done** except the branch (**todo**).
+  palette key as actually bound. **done** (the branch is read from the
+  shown space's folder every few seconds).
 
 ### 4.16 Toast (`toast` mod) and alerts
 - A toast for an error or a notification, click to go there. **done**: the

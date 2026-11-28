@@ -1199,6 +1199,9 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     };
     put("◦ herdr-tui", Style::default().fg(t.dim));
     put(&format!("   {machine}"), Style::default().fg(t.muted));
+    if let Some(branch) = &app.branch {
+        put(&format!(" · {branch}"), Style::default().fg(t.accent));
+    }
     put(&format!("   {} agents", agents.len()), Style::default().fg(t.dim));
     if needs > 0 {
         put(&format!(" · {needs} needs you"), Style::default().fg(t.blocked));

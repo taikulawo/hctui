@@ -207,3 +207,37 @@ fn the_changes_commit_button_and_the_files_back_work() {
     window.press(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
     window.until("the commit", |w| w.app.notice.as_deref() == Some("committed"));
 }
+
+#[test]
+fn a_binary_file_says_it_is_not_text() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Bytes that are not UTF-8: the core refuses to read them as text.
+    std::fs::write(folder.join("blob.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    std::fs::write(folder.join("notes.txt"), "plain\n").unwrap();
+    let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("ready"));
+    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.until("the listing", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "blob.bin"))
+    });
+    window.draw();
+    let row = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::FileEntry(p, false) if p.ends_with("blob.bin")))
+        .map(|(_, r)| *r)
+        .expect("the file's row");
+    window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row.x + 2, row.y);
+    window.until("the preview", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.preview.is_some())
+    });
+    let herdr_tui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
+    let (_, text) = panel.preview.as_ref().unwrap();
+    assert!(text.contains("blob.bin"), "the preview names the file: {text}");
+    assert!(!text.contains("plain"), "and isn't another file's text");
+}
