@@ -97,6 +97,8 @@ pub enum Hit {
     DialogOk,
     /// A dialog's cancel button.
     DialogCancel,
+    /// The sidebar's footer: open the settings sheet.
+    Settings,
     /// The tab bar's panel buttons.
     PanelFiles,
     PanelChanges,

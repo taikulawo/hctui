@@ -167,9 +167,13 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         y += 1;
     }
     if y < area.bottom() {
-        let row = Rect { x: area.x, y, width: area.width, height: 1 };
-        hits.push((Hit::AddMachine, row));
-        f.buffer_mut().set_string(area.x + 1, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
+        // The footer: the settings sheet on the left, a machine to add right.
+        let settings = Rect { x: area.x + 1, y, width: 10, height: 1 };
+        f.buffer_mut().set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
+        hits.push((Hit::Settings, settings));
+        let add = Rect { x: area.x + 12, y, width: area.width.saturating_sub(12), height: 1 };
+        hits.push((Hit::AddMachine, add));
+        f.buffer_mut().set_string(area.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
     }
     // What ↑↓ walk: the rows in the order they are drawn.
     app.sidebar_rows = hits[first..].iter().map(|(h, _)| h.clone()).collect();

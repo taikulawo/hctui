@@ -192,8 +192,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - Brand (logo + "Herdr"), search button (picker), sidebar toggle — **done**
   as a title band (`▤ Herdr`, `^P ^B`); the rail (narrow) mode is **desktop**
   look.
-- Footer: Settings, Add machine, update dot — **done** (`+ Add machine`; a
-  settings dialog is **todo**).
+- Footer: Settings, Add machine, update dot — **done** (`⚙ Settings`,
+  `+ Add machine`; the update dot is **desktop**).
 - The app folds the sidebar to a rail by width; here `^B` hides it — **done**.
 
 ### 4.2 Spaces (`spaces` mod)

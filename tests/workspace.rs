@@ -446,3 +446,16 @@ fn enter_on_a_peeked_terminal_with_a_pane_goes_to_it() {
     assert!(window.app.peek.is_none(), "the peek closed");
     assert_eq!(window.app.ws.focused_address(), Some(child.as_str()), "its pane is focused");
 }
+
+#[test]
+fn the_sidebar_footer_opens_the_settings_sheet() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    window.draw();
+    assert!(window.screen().contains("Settings"), "the footer names it");
+    let settings = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Settings).map(|(_, r)| *r).expect("the settings button");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), settings.x, settings.y);
+    assert!(window.app.settings_open, "the settings sheet opened");
+}

@@ -971,6 +971,7 @@ impl App {
                 self.quit = true;
                 true
             }
+            Some(Hit::Settings) => self.run_action(Action::new("app.settings")),
             Some(Hit::PanelFiles) => self.run_action(Action::new("panel.files")),
             Some(Hit::PanelChanges) => self.run_action(Action::new("panel.changes")),
             Some(Hit::PanelClose) => {
