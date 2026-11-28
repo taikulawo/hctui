@@ -65,6 +65,9 @@ pub enum Hit {
     NewMenuRow(usize),
     /// The attention toast over the status line.
     Toast,
+    /// A machine's login command, and its "programs stop at logout" warning.
+    MachineLogin(String),
+    MachineLogout(String),
     /// The pane header's split buttons.
     SplitRight,
     SplitDown,

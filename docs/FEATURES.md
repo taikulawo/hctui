@@ -175,7 +175,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 | ctrl-click a terminal address | peek at it | **todo** |
 | ctrl-click a URL / file path | open with the system | **todo** |
 | hover an agent row | pin / unpin button | **todo** |
-| agents header sort button | pick priority / grouped | **todo** |
+| agents header sort button | pick priority / grouped | **done** |
 | picker rows, ctrl+d | go / close a tab | **todo** |
 | new-menu rows, 1..9 | start a terminal or agent | **todo** |
 | Files `←` | back from a preview | **todo** |
@@ -224,9 +224,9 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
 - Order: **Priority** (sections *Needs you*, *Done*, *Working*, *Idle*) or
   **Grouped by space**; a sort button in the header; a "Pinned" group first.
-  **todo**.
+  **done**.
 - Pinned agents first in either order; a pin/unpin button on hover —
-  **done** as ordering; **todo** the button.
+  **done** (ordering and the hover pin button).
 - Sub-agents: a tree under the parent with ├/└ lines, depth, the fold
   chevron (folded: the count, colored by the most urgent child); a parent
   takes its most urgent child's place in the order; a child is never "done";
@@ -243,7 +243,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   (currently the first terminal's).
 - Drag to reorder, double-click to rename, wheel switches tabs — **todo**.
 - Right-click: Rename, New tab, Close — **done**.
-- `+` opens the new menu (see 4.5) — **todo** (currently a plain prompt).
+- `+` opens the new menu (see 4.5) — **done**.
 - Files / Changes buttons, remembered per space — **done** buttons; **todo**
   per-space memory.
 
@@ -251,7 +251,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - Terminal (its key), then "Start an agent": the installed agents the app's
   program table knows (claude, codex, pi, …), numbered 1–9, the not-installed
   ones dimmed and last; then New space, New worktree…, Open worktree…
-  **todo**.
+  **done** (the menu, installed agents first, digits 1–9).
 
 ### 4.6 Pane header (`pane` mod)
 - Program icon, name (pane name, else program, else title), folder (`~`
@@ -262,9 +262,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 ### 4.7 Picker (`picker` mod, go to)
 - A search field; spaces with something that needs you first (blocked
   first); quiet spaces folded under "earlier: N quiet spaces"; each tab row
-  with its agents, status word and team count; last rows: new tab, new space
-  on this computer, new space on each connected machine; ↑↓, Enter, ctrl+d
-  closes the picked tab, Esc. **todo** (the TUI's ^K is a flat list).
+  with its status; last rows: new tab, new space on each connected machine;
+  ↑↓, Enter, ctrl+d closes the picked tab, Esc. **done** (no team counts).
 
 ### 4.8 Peek (`peek` mod)
 - A bar: status glyph, program icon, name, status word, "from <parent>",
@@ -327,14 +326,14 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   palette key as actually bound. **done** except the branch (**todo**).
 
 ### 4.16 Toast (`toast` mod) and alerts
-- A toast for an error or a notification, click to go there. **done** as the
-  status line's notice; **todo**: a clickable toast for "agent needs you" /
-  "agent finished", with sounds.
+- A toast for an error or a notification, click to go there. **done**: the
+  status line's notice, and a clickable toast for "agent needs you" /
+  "agent finished" (terminal bell as the sound).
 - Attention: needing you always alerts; finishing alerts only when not
   looking; a sub-agent or an unshown terminal never alerts; needing you
-  brings a settled tab back. **todo**.
-- Sounds (`settings.sounds`): on by default, `done` and `blocked` files
-  overridable. **todo** (a terminal bell, or the configured player).
+  brings a settled tab back. **done** (off the core's `status`/`turn` events).
+- Sounds: on by default (`settings.json` `sounds`), a terminal bell (off with
+  `HERDR_TUI_NO_SOUND`). **done**; a file per sound is **desktop**.
 
 ### 4.17 Prompt / confirm dialogs (`prompt`, `confirm` mods)
 - A titled field with a hint and an error, Enter/Esc; a destructive confirm
@@ -369,7 +368,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 | seen: looking writes `herdr.seen=<turn>`, raise-only, once per turn | yes | **done** |
 | pinned: `herdr.pinned=1`, shared, ends with the terminal | yes | **done** |
 | sub-agent parent/child from the core | yes | **done** |
-| a space's/tab's status is its most urgent agent | yes | **todo** (tab status is the lead's) |
+| a space's/tab's status is its most urgent agent | yes | **done** (tabs); a space's row status is **todo** |
 | closing the last tab closes the space | yes | **done** |
 | a program exiting closes its pane | core | **done** (adoption/reconcile) |
 | kept panes come back in their last folders after a restart | core | **done** (core's keep) |

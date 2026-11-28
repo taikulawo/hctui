@@ -830,6 +830,20 @@ impl App {
                 self.new_menu = None;
                 action.map(|a| self.run_action(a)).unwrap_or(false)
             }
+            Some(Hit::MachineLogin(machine)) => {
+                // The app copies the login command for the person to run.
+                let command = format!("hc machine login {machine}");
+                copy(&command);
+                self.notice = Some(format!("copied: {command}"));
+                true
+            }
+            Some(Hit::MachineLogout(machine)) => {
+                // The fix: keep the user's programs alive after logout.
+                let command = format!("sudo loginctl enable-linger {machine}");
+                copy(&command);
+                self.notice = Some(format!("on {machine}, run once: {command}"));
+                true
+            }
             Some(Hit::Toast) => {
                 // Clicking the toast goes to the agent it names.
                 let address = self.toast.take().map(|t| t.address);

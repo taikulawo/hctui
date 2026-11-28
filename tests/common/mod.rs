@@ -243,6 +243,12 @@ impl Window {
         }
     }
 
+    /// Grows the window, then draws it: for content below the fold.
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("a test terminal");
+        self.draw();
+    }
+
     /// Draws the window once.
     pub fn draw(&mut self) {
         let app = &mut self.app;

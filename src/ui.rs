@@ -131,6 +131,12 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         if folded {
             continue;
         }
+        // A machine that needs a login says how, under its header.
+        if let Some(name) = machine.as_deref()
+            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
+        {
+            y = draw_login_hint(f, app, t, area, y, name, hits);
+        }
         let spaces: Vec<usize> = app
             .ws
             .spaces
@@ -285,15 +291,30 @@ fn draw_machine(
     f.buffer_mut().set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(t.chrome));
     f.buffer_mut().set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(t.chrome));
     let x = area.x + 4 + name.width() as u16;
-    let (dot, note) = match machine.and_then(|m| app.model.machines.get(m)) {
+    let record = machine.and_then(|m| app.model.machines.get(m));
+    let (dot, note) = match record {
         None if machine.is_none() => (t.done, ""),
         None => (t.idle, ""),
         Some(m) if m.connected() => (t.done, ""),
+        // A machine that needs a login says how, not just that.
+        Some(m) if m.state == "needs_login" => (t.blocked, "needs login"),
         Some(m) => (t.blocked, m.note()),
     };
     f.buffer_mut().set_string(x, y, "●", Style::default().fg(dot).bg(t.chrome));
+    let mut end = x + 2;
     if !note.is_empty() && (x + 2 + note.len() as u16) < area.right().saturating_sub(12) {
         f.buffer_mut().set_string(x + 2, y, note, Style::default().fg(t.dim).bg(t.chrome));
+        end = x + 2 + note.width() as u16;
+    }
+    // A machine whose programs stop when the person disconnects warns, and the
+    // warning explains the fix (click for the command).
+    if let (Some(name), Some(m)) = (machine, record)
+        && m.keeps_running_after_logout == Some(false)
+        && end + 3 < area.right().saturating_sub(12)
+    {
+        f.buffer_mut().set_string(end + 1, y, "⚠", Style::default().fg(t.blocked).bg(t.chrome));
+        hits.push((Hit::MachineLogout(name.to_string()), Rect { x: end + 1, y, width: 1, height: 1 }));
+        end += 2;
     }
     // A folded group says so; a machine's `+` makes a space there.
     if folded {
@@ -301,11 +322,27 @@ fn draw_machine(
     }
     let label = "+";
     let at = area.right().saturating_sub(2);
-    if at > x + note.len() as u16 {
+    if at > end + 1 {
         f.buffer_mut().set_string(at, y, label, Style::default().fg(t.dim).bg(t.chrome));
         hits.push((Hit::NewSpaceOn(machine.map(Into::into)), Rect { x: at, y, width: 2, height: 1 }));
     }
     hits.push((Hit::MachineHeader(machine.map(Into::into)), Rect { x: area.x, y, width: area.width, height: 1 }));
+    y + 1
+}
+
+/// The line under a machine that needs a login: the command, with its copy.
+fn draw_login_hint(f: &mut Frame, app: &App, t: &Theme, area: Rect, y: u16, machine: &str, hits: &mut Vec<(Hit, Rect)>) -> u16 {
+    if y >= area.bottom() {
+        return y;
+    }
+    let command = format!("hc machine login {machine}");
+    let row = Rect { x: area.x, y, width: area.width, height: 1 };
+    f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
+    let text = format!("  run: {command}");
+    f.buffer_mut().set_string(area.x, y, truncate(&text, area.width as usize - 1), Style::default().fg(t.blocked).bg(t.chrome));
+    // The whole line copies the command, so a narrow sidebar still offers it.
+    hits.push((Hit::MachineLogin(machine.to_string()), row));
+    let _ = app;
     y + 1
 }
 
@@ -557,11 +594,17 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             let open = space.active.as_deref() == Some(tab.id.as_str());
             let picked = app.focus == Focus::Tabs && app.tab_cursor.as_deref() == Some(tab.id.as_str());
             let lead = tab.addresses().iter().find_map(|a| app.model.terminals.get(a));
-            let (glyph, dot, color) = match lead {
-                Some(term) => (agent_glyph(term), if term.state.is_empty() { "" } else { "●" }, word_color(term, t)),
-                None => ("▸", "", t.idle),
+            // The dot is the tab's most urgent agent, not just its lead's.
+            let status = app.model.tab_status(tab);
+            let dot_color = match status {
+                Some("blocked") => t.blocked,
+                Some("working") => t.working,
+                Some("done") => t.done,
+                _ => t.idle,
             };
-            let label = tab.label(space);
+            let dot = if status.is_some() { "●" } else { "" };
+            let glyph = lead.map_or("▸", agent_glyph);
+            let label = app.model.tab_display(tab, space);
             let width = (label.width() as u16 + 6).min(20);
             if x + width > area.right() {
                 break;
@@ -572,7 +615,7 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             f.buffer_mut().set_string(x + 1, area.y, glyph, Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg));
             let shown = truncate(&label, width.saturating_sub(4) as usize);
             f.buffer_mut().set_string(x + 3, area.y, &shown, Style::default().fg(if open { t.foreground } else { t.muted }).bg(bg));
-            f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(color).bg(bg));
+            f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(dot_color).bg(bg));
             if open {
                 let close = Rect { x: x + width - 1, y: area.y, width: 1, height: 1 };
                 f.buffer_mut().set_string(close.x, area.y, "×", Style::default().fg(t.dim).bg(bg));
@@ -727,9 +770,10 @@ fn draw_pane(
         f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(t.dim).bg(t.chrome));
         let name = truncate(if pane_name.is_empty() { term.display() } else { &pane_name }, 30);
         f.buffer_mut().set_string(area.x + 3, area.y, &name, Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD));
+        let folder = tilde(&term.cwd);
         let where_ = match term.machine() {
-            Some(machine) => format!("{machine}:{}", term.cwd),
-            None => term.cwd.clone(),
+            Some(machine) => format!("{machine}:{folder}"),
+            None => folder,
         };
         let at = area.x + 4 + name.width() as u16;
         let room = area.width.saturating_sub(name.width() as u16 + 16);
@@ -1615,6 +1659,21 @@ fn draw_peek(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     hits.push((Hit::Pane(String::new()), body));
 }
 
+/// A folder with the home folder as `~`, as the app's headers show it.
+fn tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if !home.is_empty() {
+        let home = home.trim_end_matches('/');
+        if path == home {
+            return "~".into();
+        }
+        if let Some(rest) = path.strip_prefix(home).and_then(|r| r.strip_prefix('/')) {
+            return format!("~/{rest}");
+        }
+    }
+    path.to_string()
+}
+
 /// The axis a split goes along, for the header's label.
 #[allow(dead_code)]
 fn axis_label(axis: Axis) -> &'static str {
@@ -1648,6 +1707,18 @@ mod tests {
         assert_eq!(wrap("abcdef", 3), ["abc", "def"]);
         assert_eq!(wrap("中文字", 4), ["中文", "字"]);
         assert_eq!(wrap("", 5), [""]);
+    }
+
+    #[test]
+    fn the_home_folder_reads_as_a_tilde() {
+        // SAFETY: this test reads the process's own HOME; other tests don't set it.
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.is_empty() {
+            return;
+        }
+        assert_eq!(tilde(&home), "~");
+        assert_eq!(tilde(&format!("{home}/src/app")), "~/src/app");
+        assert_eq!(tilde("/etc"), "/etc", "a folder outside home is unchanged");
     }
 
     #[test]

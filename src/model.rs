@@ -373,6 +373,40 @@ impl Model {
         terminal.parent.is_some() && ws.pane_of(&terminal.address).is_none()
     }
 
+    /// A tab's most urgent agent status, across all its panes: blocked > done >
+    /// working > idle, as the app's tab bar shows it. None when it has none.
+    pub fn tab_status(&self, tab: &crate::workspace::Tab) -> Option<&'static str> {
+        tab.addresses()
+            .iter()
+            .filter_map(|a| self.terminals.get(a))
+            .filter(|t| t.is_agent() && t.live)
+            .map(Terminal::attention)
+            .max_by_key(|w| match *w {
+                "blocked" => 4,
+                "done" => 3,
+                "working" => 2,
+                _ => 1,
+            })
+    }
+
+    /// What a tab is called: a name the person gave stays; an unnamed tab
+    /// follows its lead agent's live title, as the app's tab bar does.
+    pub fn tab_display(&self, tab: &crate::workspace::Tab, space: &crate::workspace::Space) -> String {
+        if !tab.name.is_empty() {
+            return tab.name.clone();
+        }
+        let lead = tab.addresses().iter().find_map(|a| self.terminals.get(a));
+        if let Some(t) = lead
+            && t.is_agent()
+            && !t.title.is_empty()
+            && t.title != t.agent
+            && t.title != t.address
+        {
+            return t.title.clone();
+        }
+        tab.label(space)
+    }
+
     /// A machine's record, or this computer's when None.
     pub fn machine(&self, name: Option<&str>) -> Option<&Machine> {
         name.and_then(|n| self.machines.get(n))
@@ -534,6 +568,42 @@ mod tests {
         // A blocked that stays blocked, or a shell that never worked, is quiet.
         assert_eq!(alert(Some("blocked"), Some("blocked"), false), None);
         assert_eq!(alert(None, Some("idle"), false), None);
+    }
+
+    #[test]
+    fn a_tabs_status_is_its_most_urgent_agent() {
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), terminal("t1", "working", 1));
+        m.terminals.insert("t2".into(), terminal("t2", "blocked", 1));
+        let mut tab = Tab::new(
+            "tb1",
+            "",
+            Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() },
+        );
+        assert_eq!(m.tab_status(&tab), Some("working"));
+        tab.root.split("p1", crate::layout::Axis::Row, crate::layout::Node::pane("p2", "t2"), "s1");
+        assert_eq!(m.tab_status(&tab), Some("blocked"), "the most urgent of its panes wins");
+    }
+
+    #[test]
+    fn an_unnamed_tab_follows_its_agents_live_title() {
+        let mut m = Model::default();
+        let mut t = terminal("t1", "working", 1);
+        t.title = "fixing the login".into();
+        m.terminals.insert("t1".into(), t);
+        let space = Space::new(
+            "sp1",
+            "",
+            "/repo",
+            None,
+            Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() }),
+        );
+        let tab = &space.tabs[0];
+        assert_eq!(m.tab_display(tab, &space), "fixing the login");
+        // A name the person gave stays.
+        let mut named = tab.clone();
+        named.name = "api".into();
+        assert_eq!(m.tab_display(&named, &space), "api");
     }
 
     #[test]

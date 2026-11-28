@@ -565,3 +565,46 @@ fn a_sub_agents_change_never_alerts() {
     );
 }
 
+
+#[test]
+fn a_machine_that_needs_a_login_shows_the_command() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("This computer"));
+    window.app.model.machines.insert(
+        "vps".into(),
+        herdr_tui::model::Machine { name: "vps".into(), state: "needs_login".into(), ..Default::default() },
+    );
+    // Room for the machine's group below the space.
+    window.resize(110, 44);
+    // The machine's group and its login line are drawn, even if below the fold.
+    assert!(
+        window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::MachineHeader(Some("vps".into()))),
+        "the machine's header is drawn"
+    );
+    let copy_hit = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineLogin("vps".into())).map(|(_, r)| *r);
+    assert!(copy_hit.is_some(), "the login command and its copy button are drawn");
+}
+
+#[test]
+fn a_machine_whose_programs_stop_at_logout_warns() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("This computer"));
+    window.app.model.machines.insert(
+        "box".into(),
+        herdr_tui::model::Machine {
+            name: "box".into(),
+            state: "connected".into(),
+            keeps_running_after_logout: Some(false),
+            ..Default::default()
+        },
+    );
+    window.draw();
+    assert!(
+        window.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::MachineLogout(_))),
+        "the warning is drawn"
+    );
+}
