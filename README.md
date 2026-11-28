@@ -155,7 +155,14 @@ JavaScript mods and layouts, its update and telemetry machinery, and the OS
 window controls. Mods are trusted code with no TUI equivalent here; the
 window is one layout, customizable by theme and by which parts show.
 
-The app's own scale (its zoom, `app.zoom_*`) belongs to the terminal here:
-those commands say so rather than doing nothing. Worktrees are the app's
-`worktree` mod (its own git dialogs) and are not a command of its core;
-`space.new` in a checkout is how one is opened here.
+The app's own scale (its zoom, `app.zoom_*`), its OS window controls
+(`window.minimize`/`maximize`), and its update, welcome, feedback and
+mod-layout machinery (`app.check_updates`, `app.update*`, `app.welcome`,
+`app.whats_new`, `app.feedback`, `app.hide*`, `app.show_all`, `layout.clone`/
+`reset`/`set`/`switch`, `mod.clone`/`open`, `terminal.paste_image`) are the
+desktop's. The ones a key could reach answer honestly here rather than doing
+nothing: `window.close` quits, `app.settings` says where the files are, and
+the zoom commands say the size is the terminal's.
+
+Worktrees are the app's `worktree` mod (its own git dialogs), not a core
+command; `space.new` in a checkout is how one is opened here.
