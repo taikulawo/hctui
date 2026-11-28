@@ -34,7 +34,26 @@ pub fn parse_listing(stdout: &str) -> Vec<Entry> {
         }
         out.push(Entry { name: name.to_string(), dir: kind == "d", depth: 0 });
     }
+    // Folders first, then files, each by name, as the app's tree shows them.
+    out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
+}
+
+/// A file's git mark from a `git status --porcelain` map (path -> status), as
+/// the Files tree shows it: `A` for a new file, `D` deleted, `U` conflicted,
+/// `M` changed. None for an unmarked file.
+pub fn mark_for(status: &std::collections::BTreeMap<String, String>, path: &str) -> Option<char> {
+    let xy = status.get(path)?;
+    let fresh = xy == "??";
+    Some(if fresh || xy.contains('A') {
+        'A'
+    } else if xy.contains('U') || xy == "AA" || xy == "DD" {
+        'U'
+    } else if xy.contains('D') {
+        'D'
+    } else {
+        'M'
+    })
 }
 
 /// The shell loop that lists a folder: folders first, `.git` left out, at most
@@ -230,12 +249,35 @@ mod tests {
     fn a_folder_listing_splits_into_folders_and_files() {
         let out = parse_listing("d\0src\0f\0README.md\0d\0tests\0");
         assert_eq!(out.len(), 3);
+        // Folders first, by name, then files.
         assert_eq!(out[0], Entry { name: "src".into(), dir: true, depth: 0 });
-        assert_eq!(out[1], Entry { name: "README.md".into(), dir: false, depth: 0 });
+        assert_eq!(out[1], Entry { name: "tests".into(), dir: true, depth: 0 });
+        assert_eq!(out[2], Entry { name: "README.md".into(), dir: false, depth: 0 });
         assert!(parse_listing("").is_empty());
         // A name with a newline survives, since the fields are NUL-separated.
         let out = parse_listing("f\0a\nb\0");
         assert_eq!(out[0].name, "a\nb");
+    }
+
+    #[test]
+    fn a_listing_puts_folders_before_files() {
+        let out = parse_listing("f\0zebra.txt\0d\0src\0f\0apple.txt\0");
+        assert_eq!(out.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["src", "apple.txt", "zebra.txt"]);
+        assert!(out[0].dir, "the folder is first");
+    }
+
+    #[test]
+    fn a_status_gives_each_file_its_mark() {
+        let mut status = std::collections::BTreeMap::new();
+        status.insert("new.txt".to_string(), "??".to_string());
+        status.insert("mod.txt".to_string(), " M".to_string());
+        status.insert("gone.txt".to_string(), " D".to_string());
+        status.insert("both.txt".to_string(), "UU".to_string());
+        assert_eq!(mark_for(&status, "new.txt"), Some('A'));
+        assert_eq!(mark_for(&status, "mod.txt"), Some('M'));
+        assert_eq!(mark_for(&status, "gone.txt"), Some('D'));
+        assert_eq!(mark_for(&status, "both.txt"), Some('U'));
+        assert_eq!(mark_for(&status, "unmarked.txt"), None);
     }
 
     #[test]

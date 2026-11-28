@@ -167,6 +167,16 @@ pub(crate) enum Pending {
         folder: String,
         machine: Option<String>,
     },
+    /// The Files tree's git marks: the changed files' statuses.
+    FileMarks,
+    /// A `git add -A` before a commit's `git commit`.
+    CommitAdd {
+        folder: String,
+        machine: Option<String>,
+        message: String,
+    },
+    /// The `git commit` answer: re-read the changes.
+    Commit,
     /// A worktree being made: whether its branch already exists.
     WorktreeBranch {
         folder: String,
@@ -208,6 +218,8 @@ pub enum Ask {
     WorktreeNew { folder: String, machine: Option<String> },
     /// A folder and a command for a terminal opened from the palette.
     TerminalOpen,
+    /// A commit message for the Changes panel's folder.
+    Commit { folder: String, machine: Option<String> },
     /// Run a command by name, with its arguments.
     Command(String),
 }
@@ -359,6 +371,8 @@ pub struct FilesPanel {
     pub open: std::collections::BTreeMap<String, Vec<crate::files::Entry>>,
     /// The file being previewed: its path and its first lines.
     pub preview: Option<(String, String)>,
+    /// Each changed file's git status (`??`, ` M`, ...), for the tree's marks.
+    pub marks: std::collections::BTreeMap<String, String>,
     pub error: Option<String>,
 }
 
@@ -1211,6 +1225,45 @@ impl App {
                     let text = crate::files::exec_text(&result);
                     if let Panel::Changes(panel) = &mut self.panel {
                         panel.preview = Some((path, text));
+                    }
+                }
+                true
+            }
+            Some(Pending::CommitAdd { folder, machine, message }) => {
+                // `git add -A` done: commit. Its failure is reported, not hidden.
+                if let Ok(result) = &result
+                    && result["code"].as_i64() != Some(0)
+                {
+                    self.notice = Some(format!("git add failed: {}", crate::files::exec_text(result).trim()));
+                    return true;
+                }
+                self.exec(
+                    json!(["git", "commit", "-m", message]),
+                    &folder,
+                    machine.as_deref(),
+                    Pending::Commit,
+                );
+                true
+            }
+            Some(Pending::Commit) => {
+                match &result {
+                    Ok(result) if result["code"].as_i64() == Some(0) => self.notice = Some("committed".into()),
+                    Ok(result) => self.notice = Some(format!("commit failed: {}", crate::files::exec_text(result).trim())),
+                    Err(e) => self.notice = Some(format!("commit failed: {}", e.message)),
+                }
+                // Read the changes again, whatever happened.
+                self.refresh_changes();
+                true
+            }
+            Some(Pending::FileMarks) => {
+                if let Ok(result) = result
+                    && let crate::app::Panel::Files(panel) = &mut self.panel
+                {
+                    let text = crate::files::exec_text(&result);
+                    panel.marks.clear();
+                    for change in crate::files::parse_status(&text) {
+                        let xy = change.status.clone();
+                        panel.marks.insert(change.path, xy);
                     }
                 }
                 true

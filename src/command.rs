@@ -179,6 +179,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("panel.changes", "Show or hide the focused folder's git changes.", &[]),
     cmd("panel.refresh", "Read the shown panel again.", &[]),
     cmd("panel.close", "Close the shown panel.", &[]),
+    cmd("panel.commit", "Commit the Changes panel's folder: `git add -A` then a commit message.", &[
+        ("message", false, "The commit message; empty asks for one"),
+    ]),
     cmd("terminal.side_terminal", "Show the pane as its live terminal.", &[]),
     cmd("terminal.side_chat", "Show the pane as the agent's chat; again: its tool calls.", &[]),
     cmd("app.theme", "Use a theme by name.", &[("name", true, "graphite, ink, moss, paper, atom-one-dark")]),

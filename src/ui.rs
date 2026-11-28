@@ -1282,7 +1282,12 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
     // The title band.
     let title = match &app.panel {
         crate::app::Panel::Files(panel) => format!(" Files · {}", truncate(&panel.folder, 30)),
-        crate::app::Panel::Changes(panel) => format!(" Changes · {}", truncate(&panel.folder, 30)),
+        crate::app::Panel::Changes(panel) => {
+            // The app's header: N files, and the +/− totals.
+            let add: u32 = panel.changes.iter().filter_map(|c| c.added).sum();
+            let del: u32 = panel.changes.iter().filter_map(|c| c.removed).sum();
+            format!(" Changes · {} files +{add} −{del}", panel.changes.len())
+        }
         crate::app::Panel::None => return,
     };
     f.buffer_mut().set_style(rows[0], Style::default().bg(t.surface));
@@ -1301,8 +1306,11 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
             for entry in &panel.root {
                 let glyph = if entry.dir { "▸" } else { "·" };
                 let path = format!("{}/{}", panel.folder.trim_end_matches('/'), entry.name);
+                // A changed file's git mark, as the app's tree shows it.
+                let rel = entry.name.as_str();
+                let mark = crate::files::mark_for(&panel.marks, rel).map(|m| format!(" {m}")).unwrap_or_default();
                 lines.push((
-                    format!(" {glyph} {}", entry.name),
+                    format!(" {glyph} {}{mark}", entry.name),
                     Style::default().fg(if entry.dir { t.accent } else { t.foreground }),
                     Some(Hit::FileEntry(path, entry.dir)),
                 ));
@@ -1784,6 +1792,7 @@ fn ask_label(ask: &Ask) -> &'static str {
         Ask::Machine => "machine",
         Ask::Rename(_) => "rename",
         Ask::WorktreeNew { .. } => "worktree",
+        Ask::Commit { .. } => "commit",
         Ask::TerminalOpen => "terminal",
         Ask::Command(_) => "command",
     }

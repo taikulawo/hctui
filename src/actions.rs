@@ -228,6 +228,22 @@ impl App {
                 self.panel = crate::app::Panel::None;
                 Ok(true)
             }
+            "panel.commit" => {
+                let crate::app::Panel::Changes(panel) = &self.panel else {
+                    return Err("open the Changes panel first".into());
+                };
+                if panel.changes.is_empty() {
+                    return Err("nothing to commit".into());
+                }
+                let (folder, machine) = (panel.folder.clone(), panel.machine.clone());
+                match action.str("message") {
+                    Some(message) => self.commit(&folder, machine, message),
+                    None => {
+                        self.open_prompt("Commit", "", "A message for the commit", Ask::Commit { folder, machine });
+                        Ok(true)
+                    }
+                }
+            }
             "panel.refresh" => {
                 match self.panel.clone() {
                     crate::app::Panel::Files(_) => self.refresh_files(),
@@ -1120,6 +1136,11 @@ impl App {
             ..Default::default()
         });
         self.list_folder(&folder);
+        // The tree's git marks, from the same folder's status.
+        let (method, params) = crate::files::status_call(&folder, machine.as_deref());
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::FileMarks);
+        self.core().call(tag, method, params);
     }
 
     /// Opens the Changes panel on the focused pane's folder.
@@ -1230,6 +1251,21 @@ impl App {
         self.pending.insert(tag, Pending::Programs);
         self.core().call(tag, "machine.exec", params);
         true
+    }
+
+    /// Commits the folder: `git add -A`, then `git commit -m`. The answer
+    /// re-reads the changes.
+    pub(crate) fn commit(&mut self, folder: &str, machine: Option<String>, message: &str) -> Result<bool, String> {
+        if message.trim().is_empty() {
+            return Err("a commit needs a message".into());
+        }
+        self.exec(
+            json!(["git", "add", "-A"]),
+            folder,
+            machine.as_deref(),
+            Pending::CommitAdd { folder: folder.into(), machine: machine.clone(), message: message.trim().to_string() },
+        );
+        Ok(true)
     }
 
     /// The focused terminal's live folder and the machine it is on.
@@ -1350,6 +1386,7 @@ impl App {
                 String::new(),
                 "A branch: a new one starts from HEAD, an existing one is checked out".into(),
             ),
+            Ask::Commit { .. } => ("Commit".into(), String::new(), "A message for the commit".into()),
             Ask::TerminalOpen => ("New terminal".into(), String::new(), "A command, or empty for a shell".into()),
             Ask::Command(name) => (name.to_string(), String::new(), "Arguments".into()),
         };
@@ -1438,6 +1475,13 @@ impl App {
                     return true;
                 }
                 self.start_worktree(folder, machine.clone(), &line).map(|_| ())
+            }
+            Ask::Commit { folder, machine } => {
+                if line.is_empty() {
+                    self.prompt = Some(Prompt { error: Some("a commit needs a message".into()), ..prompt });
+                    return true;
+                }
+                self.commit(folder, machine.clone(), &line).map(|_| ())
             }
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());

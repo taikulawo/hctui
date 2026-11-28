@@ -283,19 +283,17 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 ### 4.10 Files panel (`files` mod)
 - A lazy tree of the focused pane's folder, read on its machine; folders
   first; `.git` hidden; click a folder to expand, a file to preview; git
-  status marks A/M/D/U on files; a `←` back from the preview; "Binary file ·
-  no text preview"; 500 per folder / 5,000 total limit notice. **done**
-  (tree, preview); **todo**: git marks, folders-first, back button, binary
-  check, limits.
+  status marks A/M/D/U on files. **done** (tree, preview, folders-first, git
+  marks); **todo**: a `←` back button, the binary check and the limit notice.
 
 ### 4.11 Changes panel (`changes` mod)
-- Header: "Changes", N files, +added / −deleted totals.
+- Header: "Changes", N files, +added / −deleted totals. **done**.
 - Changed files: status letter, folder/name, per-file +/−; a conflict is U.
 - Diff: hunk headers (`@@`), a line-number gutter, green/red rows,
   horizontal scroll, "Select a file to view its changes", 1,000-file limit.
 - A commit message field and a Commit button (`git add -A` then
-  `git commit -m`), with the failure shown. **done** (status list, diff);
-  **todo**: totals, gutter, hunks, commit, limits.
+  `git commit -m`), with the failure shown. **done** (`panel.commit`, a
+  message prompt); **todo**: the line-number gutter and hunk headers.
 
 ### 4.12 Help (`help` mod)
 - The keys from `keys.json`, each with its action spelled out; a filter;
