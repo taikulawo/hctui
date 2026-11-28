@@ -617,7 +617,7 @@ impl App {
             "agent.prev" => self.step_agent(-1),
             "agent.select" => {
                 let index = action.num("index").ok_or("agent.select needs index")?;
-                let agents: Vec<String> = self.agents_list().order;
+                let agents: Vec<String> = self.agent_order();
                 let Some(address) = agents.get((index.max(1) as usize) - 1).cloned() else {
                     return Err("no agent at that position".into());
                 };
@@ -863,7 +863,6 @@ impl App {
                 Ok(true)
             }
             "layout.focus_sidebar" => {
-                self.agents_view = true;
                 self.focus = Focus::Agents;
                 self.sidebar_cursor = self
                     .focused_address()
@@ -978,7 +977,7 @@ impl App {
     }
 
     fn step_agent(&mut self, step: isize) -> Result<bool, String> {
-        let agents: Vec<String> = self.agents_list().order;
+        let agents: Vec<String> = self.agent_order();
         if agents.is_empty() {
             return Ok(false);
         }

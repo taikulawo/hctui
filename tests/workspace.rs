@@ -377,7 +377,10 @@ fn a_space_row_marks_an_agent_that_needs_you() {
     let row = window.row(0);
     let _ = row;
     let space_row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| r.y).expect("the space row");
-    assert!(window.row(space_row).trim_end().ends_with('●'), "the space row has its status mark: {:?}", window.row(space_row));
+    // The sidebar's width, not the whole window row: the pane beside it is
+    // drawn on the same line.
+    let sidebar: String = window.row(space_row).chars().take(window.app.sidebar_width as usize).collect();
+    assert!(sidebar.trim_end().ends_with('●'), "the space row has its status mark: {sidebar:?}");
 }
 
 #[test]
@@ -397,6 +400,20 @@ fn a_remote_agents_row_names_its_machine() {
         ..Default::default()
     };
     window.app.model.terminals.insert(address.clone(), t);
+    // The machine the core knows, so its group is drawn.
+    window.app.model.machines.insert(
+        "vps".into(),
+        herdr_tui::model::Machine {
+            name: "vps".into(),
+            state: "connected".into(),
+            host: "vps.example".into(),
+            version: String::new(),
+            target: "vps".into(),
+            temporary: false,
+            keeps_running_after_logout: None,
+            why: None,
+        },
+    );
     // A space on that machine, with the agent in it.
     let pane = herdr_tui::layout::Pane { id: "p9".into(), terminal: address.clone(), size: Default::default(), name: String::new() };
     let space = herdr_tui::workspace::Space::new("sp9", "remote", "/repo", Some("vps".into()), herdr_tui::workspace::Tab::new("tb9", "", pane));
@@ -404,7 +421,6 @@ fn a_remote_agents_row_names_its_machine() {
     let mut agents = herdr_tui::app::App::new();
     agents.model = window.app.model.clone();
     agents.ws = window.app.ws.clone();
-    agents.agents_view = true;
     // A wide sidebar, as a person's is when the labels fit.
     agents.sidebar_width = 60;
     let backend = ratatui::backend::TestBackend::new(140, 40);
@@ -413,7 +429,7 @@ fn a_remote_agents_row_names_its_machine() {
     let buffer = terminal.backend().buffer();
     let screen: String = (0..40).map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
     assert!(screen.contains("vps"), "the machine is named on the row: {screen}");
-    assert!(screen.contains("remote"), "and the space it lives in: {screen}");
+    assert!(screen.contains("remote"), "and the space above it: {screen}");
 }
 
 #[test]
@@ -516,13 +532,13 @@ fn the_open_space_stays_in_view_on_a_short_sidebar() {
     let session = Session::new();
     // Many spaces, each with a shell: the last is opened.
     let mut addresses = Vec::new();
-    for n in 0..8 {
+    for n in 0..16 {
         let folder = session.root.join("home").join(format!("space{n}"));
         std::fs::create_dir_all(&folder).unwrap();
         addresses.push(session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker(&format!("marker{n}"))], &format!("marker{n}")));
     }
     let mut window = Window::open(&session);
-    window.until("the spaces", |w| w.app.ws.spaces.len() == 8);
+    window.until("the spaces", |w| w.app.ws.spaces.len() == 16);
     // A short window: only a few sidebar rows fit.
     window.resize(110, 14);
     // Open the last space: its row must come into view.

@@ -148,9 +148,11 @@ impl Terminal {
         }
     }
 
-    /// Whether it is a program at all (a shell reports no status).
+    /// Whether it is an agent: a program that reports a status (OSC 7501).
+    /// A shell reports none, so it is not one, as the app's agents list has
+    /// it (`model.status` needs the program's own word).
     pub fn is_agent(&self) -> bool {
-        !self.agent.is_empty()
+        !self.agent.is_empty() && !self.state.is_empty()
     }
 
     /// The machine it runs on: `vps` in `vps/t7`, None here.
@@ -698,8 +700,9 @@ mod tests {
 
     #[test]
     fn a_shell_is_not_an_agent() {
+        // A shell is named by its program but reports no status.
         let mut shell = terminal("t1", "", 0);
-        shell.agent.clear();
+        shell.agent = "sh".into();
         let mut m = Model::default();
         m.terminals.insert("t1".into(), shell);
         let ws = ws_with(&["t1"]);

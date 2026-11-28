@@ -24,8 +24,8 @@ fn the_sidebar_lists_each_space_under_its_computer() {
     let mut window = Window::open(&session);
     window.until("the space to appear", |w| w.screen().contains("This computer"));
     let screen = window.screen();
-    assert!(screen.contains("Spaces"), "the sidebar's tabs");
-    assert!(screen.contains("Agents 1"), "the shell is listed as a program");
+    assert!(screen.contains("This computer"), "the sidebar groups by machine");
+    assert!(screen.contains("agents"), "the band counts the agents: {screen}");
     assert!(screen.contains("+ New space"));
     assert!(screen.contains("+ Add machine"));
 }
@@ -281,7 +281,7 @@ fn the_agents_list_names_a_program_that_reports_itself() {
     window.settle(std::time::Duration::from_millis(600));
     let agent = window.app.model.terminals.get(&address).expect("the terminal");
     assert_eq!(agent.state, "working");
-    assert!(window.screen().contains("Agents 1"), "one agent is counted");
+    assert!(window.screen().contains("1 agent"), "one agent is counted: {}", window.screen());
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn a_terminal_that_ends_is_shown_as_ended() {
 }
 
 #[test]
-fn the_agents_tab_lists_every_agent_across_spaces_by_priority() {
+fn the_sidebar_lists_every_agent_under_its_space_by_priority() {
     let session = Session::new();
     // Two agents that report a status, in two folders: two spaces.
     let one = session.root.join("home").join("one");
@@ -386,66 +386,37 @@ fn the_agents_tab_lists_every_agent_across_spaces_by_priority() {
             && session.json(&["get", &blocked])["status"]["state"] == "blocked"
     });
     let mut window = Window::open(&session);
-    window.until("both agents", |w| w.app.agents_list().order.len() == 2);
-    // ^B opens the Agents tab, and the blocked agent is in "Needs you" first.
-    window.chord(KeyCode::Char('b'), CTRL);
-    window.draw();
-    assert!(window.app.agents_view, "the Agents tab is open");
+    window.until("both agents", |w| w.app.agent_order().len() == 2);
+    window.resize(110, 40);
     let screen = window.screen();
-    assert!(screen.contains("Needs you"), "the sections are drawn: {screen}");
-    let order = window.app.agents_list().order;
+    // The agents sit under their spaces, in the same sidebar, no second tab.
+    assert!(screen.contains("agents"), "the band counts them: {screen}");
+    assert!(!screen.contains("Needs you"), "no section headers: each agent is under its space");
+    let order = window.app.agent_order();
     assert_eq!(order.first().map(String::as_str), Some(blocked.as_str()), "blocked first");
+    // Both agent rows are drawn in the one list.
+    let rows = window.app.hits.iter().filter(|(h, _)| matches!(h, herdr_tui::app::Hit::AgentRow(_))).count();
+    assert_eq!(rows, 2, "both agents are listed: {screen}");
 }
 
 #[test]
-fn the_agents_sort_button_switches_between_priority_and_spaces() {
+fn an_agents_sub_agents_fold_under_it_in_the_sidebar() {
     let session = Session::new();
-    let folder = session.root.join("home").join("work");
-    std::fs::create_dir_all(&folder).unwrap();
-    session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
+    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
-    window.until("the agent", |w| !w.app.agents_list().order.is_empty());
-    window.chord(KeyCode::Char('b'), CTRL);
-    window.draw();
-    let sort = window
-        .app
-        .hits
-        .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::AgentsSort)
-        .map(|(_, r)| *r)
-        .expect("the sort button is drawn");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), sort.x, sort.y);
-    assert_eq!(window.app.agents_sort, herdr_tui::agents::Sort::Grouped);
-    window.draw();
-    assert!(window.screen().contains("Grouped by space"), "the button says how it sorts");
-    // Clicking again goes back.
-    let sort = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::AgentsSort).map(|(_, r)| *r).unwrap();
-    window.mouse(MouseEventKind::Down(MouseButton::Left), sort.x, sort.y);
-    assert_eq!(window.app.agents_sort, herdr_tui::agents::Sort::Priority);
-}
-
-#[test]
-fn the_agents_tab_folds_a_group_and_its_rows_go() {
-    let session = Session::new();
-    let folder = session.root.join("home");
-    session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &agent_line("claude")]);
-    let mut window = Window::open(&session);
-    window.until("the agent", |w| !w.app.agents_list().order.is_empty());
-    window.chord(KeyCode::Char('b'), CTRL);
-    window.draw();
-    let fold = window
-        .app
-        .hits
-        .iter()
-        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::FoldGroup(_)))
-        .map(|(_, r)| *r)
-        .expect("a group chevron is drawn");
-    let before = window.app.agents_list().addresses().len();
+    window.until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
+    window.resize(110, 40);
+    // The chevron folds the child away, and it comes back.
+    let fold = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone())).map(|(_, r)| *r).expect("the chevron");
     window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
-    assert!(window.app.agents_list().addresses().len() < before, "the folded group draws no rows");
-    // The navigation order still holds the folded agents.
-    assert_eq!(window.app.agents_list().order.len(), before);
+    assert!(window.app.folded_agents.contains(&parent), "the parent is folded");
+    window.draw();
+    assert!(!window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())), "the child's row is gone");
 }
+
 
 #[test]
 fn the_tab_bars_plus_opens_the_new_tab_menu() {
@@ -694,10 +665,12 @@ fn a_double_click_on_a_tab_asks_for_a_new_name() {
     let mut window = Window::open(&session);
     window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))));
     let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
-    // Two presses in the same spot, close in time.
-    window.mouse(MouseEventKind::Down(MouseButton::Left), tab.x + 1, tab.y);
-    window.mouse(MouseEventKind::Up(MouseButton::Left), tab.x + 1, tab.y);
-    window.mouse(MouseEventKind::Down(MouseButton::Left), tab.x + 1, tab.y);
+    // Two presses in the same spot, close in time. They go straight to the
+    // app: a pump between them can take longer than a double click may.
+    let at = |kind| crossterm::event::MouseEvent { kind, column: tab.x + 1, row: tab.y, modifiers: NONE };
+    window.app.mouse(at(MouseEventKind::Down(MouseButton::Left)));
+    window.app.mouse(at(MouseEventKind::Up(MouseButton::Left)));
+    window.app.mouse(at(MouseEventKind::Down(MouseButton::Left)));
     assert!(window.app.prompt.is_some(), "the rename dialog is open");
 }
 
@@ -900,4 +873,37 @@ fn a_keys_file_object_binding_runs_its_command() {
     );
     window.chord(KeyCode::Char('g'), CTRL | KeyModifiers::SHIFT);
     window.until("the rename", |w| w.app.ws.space().map(|s| s.name.clone()) == Some("from the key".into()));
+}
+
+#[test]
+fn a_coding_agent_opens_as_its_chat_and_the_header_switches() {
+    let session = Session::new();
+    let address = session.run(&["sh", "-c", &agent_line("claude")]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the agent", |w| w.app.model.terminals.get(&address).is_some_and(|t| t.is_agent()));
+    // An agent opens on its chat, not its raw screen.
+    assert_eq!(window.app.right_side(), RightSide::Chat, "an agent opens as its chat");
+    window.draw();
+    let screen = window.screen();
+    assert!(screen.contains(" Chat "), "the header offers the switch: {screen}");
+    assert!(screen.contains(" Term "));
+    // The header's Term button shows the live terminal; Chat goes back.
+    let term = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Terminal).map(|(_, r)| *r).expect("the Term button");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), term.x, term.y);
+    assert_eq!(window.app.right_side(), RightSide::Terminal, "the switch shows the terminal");
+    window.draw();
+    let chat = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Chat).map(|(_, r)| *r).expect("the Chat button");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), chat.x, chat.y);
+    assert_eq!(window.app.right_side(), RightSide::Chat);
+}
+
+#[test]
+fn a_shell_opens_as_its_terminal() {
+    let session = Session::new();
+    let address = session.run_showing(&["sh", "-c", &marker("a shell")], "a shell");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("a shell"));
+    assert_eq!(window.app.right_side(), RightSide::Terminal, "a shell is not an agent");
+    let _ = address;
 }

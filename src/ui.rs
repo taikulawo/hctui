@@ -92,28 +92,16 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
     f.buffer_mut().set_style(row, Style::default().bg(t.surface));
     f.buffer_mut().set_string(area.x + 1, y, "▤ Herdr", Style::default().fg(t.foreground).bg(t.surface));
-    let keys = "^P ^B";
-    let at = area.right().saturating_sub(keys.chars().count() as u16 + 1);
-    f.buffer_mut().set_string(at, y, keys, Style::default().fg(t.dim).bg(t.surface));
-    y += 1;
-    // The two tabs of the sidebar, the one open picked out.
-    if y < area.bottom() {
-        let (spaces, agents) = if app.agents_view {
-            (Style::default().fg(t.dim), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))
-        } else {
-            (Style::default().fg(t.foreground).add_modifier(Modifier::BOLD), Style::default().fg(t.dim))
-        };
-        let row = Rect { x: area.x, y, width: area.width, height: 1 };
-        f.buffer_mut().set_style(row, Style::default().bg(t.surface));
-        f.buffer_mut().set_string(area.x + 1, y, "Spaces", spaces.bg(t.surface));
-        let count = format!("Agents {}", app.agents_list().order.len());
-        f.buffer_mut().set_string(area.x + 9, y, &count, agents.bg(t.surface));
-        let left = Rect { x: area.x, y, width: 9, height: 1 };
-        let right = Rect { x: area.x + 9, y, width: area.width.saturating_sub(9), height: 1 };
-        hits.push((Hit::SpacesTab, left));
-        hits.push((Hit::AgentsTab, right));
-        y += 1;
+    // How many agents there are, and how many need you, at the band's right.
+    let agents = app.agent_order().len();
+    let needs = app.model.agents(&app.ws).iter().filter(|a| a.attention() == "blocked").count();
+    let plural = if agents == 1 { "agent" } else { "agents" };
+    let count = if needs > 0 { format!("{agents} {plural} · {needs} need you") } else { format!("{agents} {plural}") };
+    let at = area.right().saturating_sub(count.width() as u16 + 1);
+    if at > area.x + 12 {
+        f.buffer_mut().set_string(at, y, &count, Style::default().fg(if needs > 0 { t.blocked } else { t.dim }).bg(t.surface));
     }
+    y += 1;
     // A hairline under the band.
     if y < area.bottom() {
         f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.border));
@@ -121,26 +109,6 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     }
     let visible = area.bottom().saturating_sub(y);
     if visible == 0 {
-        return;
-    }
-    if app.agents_view {
-        let mut buffer = Buffer::empty(Rect { x: area.x, y: 0, width: area.width, height: visible });
-        let band = buffer.area;
-        let mut local = Vec::new();
-        draw_agents_list(&mut buffer, app, t, band, &mut local);
-        for dy in 0..visible {
-            for x in area.x..area.right() {
-                f.buffer_mut()[(x, y + dy)] = buffer[(x, dy)].clone();
-            }
-        }
-        app.agents_rows = local
-            .into_iter()
-            .filter(|(_, r)| r.height > 0)
-            .map(|(h, r)| {
-                hits.push((h.clone(), Rect { x: r.x, y: y + r.y, width: r.width, height: r.height }));
-                h
-            })
-            .collect();
         return;
     }
     // The spaces list, scrolled so the open space is in view.
@@ -225,6 +193,19 @@ fn y_row(area: Rect, visible: u16, dy: u16) -> u16 {
     area.bottom() - visible + dy
 }
 
+/// How many rows a space takes: its own, then each agent's, and its unfolded
+/// sub-agents' under it.
+fn space_lines(app: &App, space: &crate::workspace::Space) -> u16 {
+    let mut lines = 1u16;
+    for agent in app.space_agents(space) {
+        lines += 1;
+        if !app.folded_agents.contains(&agent.address) {
+            lines += app.model.children(&agent.address).len() as u16;
+        }
+    }
+    lines
+}
+
 /// The scroll (in rows) that keeps the open space's row inside a list of
 /// `visible` rows, or 0 when it already is.
 fn follow_open_space(app: &App, visible: u16) -> u16 {
@@ -241,7 +222,7 @@ fn follow_open_space(app: &App, visible: u16) -> u16 {
             row += 1;
         }
         for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
-            let lines = 1 + app.agents_in(space).len() as u16;
+            let lines = space_lines(app, space);
             if app.ws.active.as_deref() == Some(space.id.as_str()) {
                 let below = (row + lines).saturating_sub(visible);
                 return below.min(row);
@@ -250,107 +231,6 @@ fn follow_open_space(app: &App, visible: u16) -> u16 {
         }
     }
     0
-}
-
-/// The Agents tab: every agent with a pane, across every space, grouped the
-/// way the app's agents mod groups them (sections by what they need, or by
-/// space), each parent with its sub-agents under it.
-fn draw_agents_list(f: &mut Buffer, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
-    if area.height == 0 || area.width < 8 {
-        return;
-    }
-    let list = app.agents_list();
-    // The header: the word "Agents" and a sort button saying how it is sorted.
-    let mut y = area.y;
-    let sort = app.agents_sort.name();
-    let header = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.set_style(header, Style::default().bg(t.chrome));
-    f.set_string(area.x + 1, y, "Agents", Style::default().fg(t.dim).bg(t.chrome));
-    let label = format!("⇅ {sort} ");
-    let at = area.right().saturating_sub(label.width() as u16 + 1);
-    if at > area.x + 8 {
-        f.set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
-        hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
-    }
-    y += 1;
-    if list.order.is_empty() && y < area.bottom() {
-        f.set_string(area.x + 1, y, "no agent status yet", Style::default().fg(t.dim).bg(t.chrome));
-        return;
-    }
-    let now = crate::app::now_ms();
-    for line in &list.lines {
-        if y >= area.bottom() {
-            break;
-        }
-        match line {
-            crate::agents::Line::Header { key, label, count, status, folded } => {
-                let row = Rect { x: area.x, y, width: area.width, height: 1 };
-                f.set_style(row, Style::default().bg(t.chrome));
-                let color = match status {
-                    Some("blocked") => t.blocked,
-                    Some("done") => t.done,
-                    Some("working") => t.working,
-                    _ => t.dim,
-                };
-                let chevron = if *folded { "▸" } else { "▾" };
-                f.set_string(area.x + 1, y, chevron, Style::default().fg(t.dim).bg(t.chrome));
-                f.set_string(area.x + 3, y, label, Style::default().fg(color).bg(t.chrome).add_modifier(Modifier::BOLD));
-                let count = count.to_string();
-                let at = area.right().saturating_sub(count.width() as u16 + 2);
-                f.set_string(at, y, &count, Style::default().fg(t.dim).bg(t.chrome));
-                // The chevron folds; the rest of the row does nothing.
-                let chev = Rect { x: area.x + 1, y, width: 2, height: 1 };
-                hits.push((Hit::FoldGroup(key.clone()), chev));
-                y += 1;
-            }
-            crate::agents::Line::Agent { address, depth, last, .. } => {
-                let Some(agent) = app.model.terminals.get(address) else { continue };
-                let row = Rect { x: area.x, y, width: area.width, height: 1 };
-                let shown = app.focused_address().as_deref() == Some(address.as_str());
-                let picked = app.focus == Focus::Agents
-                    && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::AgentRow(address.clone()));
-                let bg = if shown || picked { t.selected } else { t.chrome };
-                f.set_style(row, Style::default().bg(bg));
-                // The tree line for a sub-agent, indented by its depth.
-                let indent = area.x + 1 + (depth * 2) as u16;
-                if *depth > 0 {
-                    f.set_string(indent, y, if *last { "└" } else { "├" }, Style::default().fg(t.dim).bg(bg));
-                }
-                let glyph_at = indent + if *depth > 0 { 2 } else { 0 };
-                f.set_string(glyph_at, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
-                let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 14));
-                let name_at = glyph_at + 2;
-                f.set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
-                // The age, then the status mark, at the right.
-                let age = agent.since(now);
-                let age_w = age.width() as u16;
-                f.set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
-                f.set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
-                // The space it lives in, and a remote agent's machine, after
-                // the name where there is room, as the app's rows show them.
-                let mut tail = app.ws.space_of_address(address).map(|s| s.label().to_string()).unwrap_or_default();
-                if let Some(machine) = crate::model::machine_of(address) {
-                    tail = if tail.is_empty() { machine.to_string() } else { format!("{tail} · {machine}") };
-                }
-                if !tail.is_empty() {
-                    let at = name_at + name.width() as u16 + 1;
-                    let room = area.right().saturating_sub(age_w + 5).saturating_sub(at);
-                    if room > tail.width() as u16 + 1 {
-                        f.set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
-                    }
-                }
-                hits.push((Hit::AgentRow(address.clone()), row));
-                // The pin button, drawn while the pointer is over this row.
-                if app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12 {
-                    let pin = if agent.pinned() { "⊝" } else { "⊕" };
-                    let at = area.right().saturating_sub(age_w + 5);
-                    f.set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
-                    hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
-                }
-                y += 1;
-            }
-        }
-    }
 }
 
 /// A space's own chip index, from its id: stable across reordering, so a
@@ -455,7 +335,8 @@ fn draw_login_hint(f: &mut Buffer, app: &App, t: &Theme, area: Rect, y: u16, mac
     y + 1
 }
 
-/// One space: a chip with its first letter and its name, then its agents.
+/// One space: a chip with its first letter and its name, then its tabs' agents
+/// as a flat list of rows under it.
 fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: usize, hits: &mut Vec<(Hit, Rect)>) -> u16 {
     let Some(space) = app.ws.spaces.get(i) else { return y };
     if y >= area.bottom() {
@@ -494,36 +375,15 @@ fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: u
     hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
     y += 1;
 
-    // Its agents, numbered from one, most urgent first. A kept sub-agent (one
-    // with a pane of its own) shows once, under its parent, unless pinned.
-    // The agents list can be turned off, as settings.json says.
-    let listed: Vec<&Terminal> = if app.agents_open {
-        space
-            .tabs
-            .iter()
-            .flat_map(|tab| tab.addresses())
-            .filter_map(|a| app.model.terminals.get(&a))
-            .filter(|t| t.is_agent())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let nested: std::collections::BTreeSet<String> = listed
-        .iter()
-        .flat_map(|a| app.model.children(&a.address).into_iter().map(|(k, _)| k.address.clone()))
-        .collect();
-    let mut agents: Vec<&Terminal> = listed.into_iter().filter(|t| t.pinned() || !nested.contains(&t.address)).collect();
-    // A parent takes its most urgent sub-agent's place in the order.
-    let urgency = |a: &Terminal| {
-        app.model.children(&a.address).iter().map(|(k, _)| k.kid_priority()).fold(a.priority(), u8::max)
-    };
-    agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(urgency(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
-    for (n, agent) in agents.iter().enumerate() {
+    // Its agents, numbered from one, most urgent first, each with its
+    // sub-agents indented under it. A kept sub-agent (one with a pane of its
+    // own) shows once, under its parent, unless pinned. The agents list can
+    // be turned off, as settings.json says.
+    for (n, agent) in app.space_agents(space).into_iter().enumerate() {
         if y >= area.bottom() {
             break;
         }
         y = draw_agent(f, app, t, area, y, n + 1, agent, selected, hits);
-        // Its sub-agents, indented under it, unless it is folded.
         if app.folded_agents.contains(&agent.address) {
             continue;
         }
@@ -609,6 +469,15 @@ fn draw_agent(
     f.set_string(area.x + 3, y, &num, Style::default().fg(t.dim).bg(bg));
     let name = truncate(agent.label(), (area.width as usize).saturating_sub(14));
     f.set_string(area.x + 3 + num.width() as u16, y, &name, Style::default().fg(t.foreground).bg(bg));
+    // A remote agent names its machine after its name, where there is room.
+    if let Some(machine) = crate::model::machine_of(&agent.address) {
+        let at = area.x + 3 + num.width() as u16 + name.width() as u16 + 1;
+        let age = agent.since(crate::app::now_ms());
+        let room = area.right().saturating_sub(age.width() as u16 + 6).saturating_sub(at);
+        if room > machine.len() as u16 + 1 {
+            f.set_string(at, y, truncate(machine, room as usize), Style::default().fg(t.dim).bg(bg));
+        }
+    }
     let age = agent.since(crate::app::now_ms());
     let age_w = age.width() as u16;
     // A fold chevron when it has sub-agents: ▾ open, ▸ folded with the count,
@@ -698,13 +567,22 @@ fn word_color(t: &Terminal, theme: &Theme) -> Color {
 // ---- main pane ---------------------------------------------------------
 
 fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+    // The composer belongs to an agent's chat; a shell uses the whole height
+    // for its terminal, as the app's window has no composer over a shell.
+    let composer = app.focused_terminal().is_some_and(|term| term.is_agent());
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(5)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(if composer { 5 } else { 0 }),
+        ])
         .split(area);
     draw_tabs(f, app, t, rows[0], hits);
     draw_panes(f, app, t, rows[1], hits);
-    draw_composer(f, app, t, rows[2]);
+    if composer {
+        draw_composer(f, app, t, rows[2]);
+    }
 }
 
 /// The tab bar: the space's tabs, each with its status dot; the open one in a
@@ -926,7 +804,9 @@ fn draw_pane(
         f.buffer_mut().set_string(area.x + 1, area.y, "▸ starting…", Style::default().fg(t.dim).bg(t.chrome));
     }
     hits.push((Hit::PaneHeader(pane.to_string()), header));
-    // The buttons at the right: split right, split down, zoom, close.
+    // The Chat / Terminal switch at the right, then the buttons: split right,
+    // split down, zoom, close.
+    let side = app.side_of(&address).unwrap_or(app.right);
     let buttons = "⊟ ⊞ ⤢ ×";
     let at = area.right().saturating_sub(buttons.width() as u16 + 1);
     if at > area.x + 20 {
@@ -936,10 +816,23 @@ fn draw_pane(
         hits.push((Hit::SplitDown, one(1)));
         hits.push((Hit::Zoom, one(2)));
         hits.push((Hit::ClosePane, one(3)));
+        // The switch, left of the buttons: the side in use is picked out.
+        let chat = side == RightSide::Chat;
+        let (chat_style, term_style) = if chat {
+            (Style::default().fg(t.foreground).bg(t.selected), Style::default().fg(t.dim).bg(t.chrome))
+        } else {
+            (Style::default().fg(t.dim).bg(t.chrome), Style::default().fg(t.foreground).bg(t.selected))
+        };
+        let chat_at = at.saturating_sub(13);
+        if chat_at > area.x + 12 {
+            f.buffer_mut().set_string(chat_at, area.y, " Chat ", chat_style);
+            f.buffer_mut().set_string(chat_at + 6, area.y, " Term ", term_style);
+            hits.push((Hit::Chat, Rect { x: chat_at, y: area.y, width: 6, height: 1 }));
+            hits.push((Hit::Terminal, Rect { x: chat_at + 6, y: area.y, width: 6, height: 1 }));
+        }
     }
     hits.push((Hit::Pane(pane.to_string()), body));
     // The body: the terminal, or the chat with the composer under it.
-    let side = app.sides.get(&address).copied().unwrap_or(app.right);
     match side {
         RightSide::Terminal => draw_terminal(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), focused),
         RightSide::Chat => draw_chat(f, app, t, body, (!address.is_empty()).then_some(address.as_str())),
@@ -1298,7 +1191,7 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     let hint = match app.focus {
         Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
         Focus::Pane => "^T terminal · ^E chat · ^B sidebar · ^P commands · ^N split · ^Q quit",
-        Focus::Agents => "↑↓ pick · Enter open · → tabs · Esc back · ^Q quit",
+        Focus::Agents => "↑↓ pick a space or agent · Enter open · → tabs · Esc back · ^Q quit",
         Focus::Sidebar => "↑↓ pick a space · Enter open · → tabs · Esc back · ^Q quit",
         Focus::Tabs => "←→ pick a tab · Enter open · ← agents · Esc back · ^Q quit",
     };

@@ -275,7 +275,10 @@ mod tests {
         ws.add_space(space);
         ws.active = Some("sp1".into());
         let mut m = Model::default();
-        m.terminals.insert("t1".into(), Terminal { address: "t1".into(), live: true, agent: "claude".into(), ..Default::default() });
+        m.terminals.insert(
+            "t1".into(),
+            Terminal { address: "t1".into(), live: true, agent: "claude".into(), state: "working".into(), ..Default::default() },
+        );
         (m, ws)
     }
 

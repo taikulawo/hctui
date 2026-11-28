@@ -77,12 +77,6 @@ pub enum Hit {
     ClosePane,
     /// A tab's `×`.
     CloseTab(String),
-    /// The sidebar's Spaces / Agents tabs: the Spaces tab, and the Agents one.
-    SpacesTab,
-    AgentsTab,
-    /// The agents list's sort button, and the chevron folding a group.
-    AgentsSort,
-    FoldGroup(String),
     /// An agent's pin button, drawn while the pointer is over its row.
     PinAgent(String),
     /// A machine's header: show or hide its spaces.
@@ -540,18 +534,8 @@ pub struct App {
     pub sidebar_width: u16,
     /// The machines whose sidebar group is folded.
     pub folded: std::collections::BTreeSet<String>,
-    /// The sidebar's `Agents` tab: every agent with a pane, across every
-    /// space, as the app's agents mod lists them.
-    pub agents_view: bool,
-    /// How the agents list groups: priority sections, or by space.
-    pub agents_sort: crate::agents::Sort,
-    /// Groups and agents folded in the agents list, by `agents::Line` key.
-    pub folded_agents_list: std::collections::BTreeSet<String>,
     /// The row with the pointer, for the pin button that shows on hover.
     pub agents_hover: Option<String>,
-    /// The sidebar's rows in the agents view as last drawn, top to bottom:
-    /// what ↑↓ walk.
-    pub agents_rows: Vec<Hit>,
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
@@ -647,11 +631,7 @@ impl App {
             agents_open: true,
             sidebar_width: 30,
             folded: std::collections::BTreeSet::new(),
-            agents_view: false,
-            agents_sort: crate::agents::Sort::Priority,
-            folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
-            agents_rows: Vec::new(),
             sidebar_scroll: 0,
             ssh_config: None,
             recent_spaces: Vec::new(),
@@ -732,9 +712,6 @@ impl App {
             self.theme = saved.theme.unwrap_or_else(|| self.theme.clone());
             self.sidebar_open = saved.sidebar.unwrap_or(true);
             self.agents_open = saved.agents.unwrap_or(true);
-            if let Some(sort) = saved.agents_sort.as_deref().and_then(crate::agents::Sort::from_id) {
-                self.agents_sort = sort;
-            }
             self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
             self.space_panels = saved.panels;
         }
@@ -947,9 +924,9 @@ impl App {
     }
 
     /// The agents list as it is drawn: the sort, the folded groups, the trees.
-    /// The agents shown under a space's row, as the sidebar numbers them: a
-    /// kept sub-agent shows under its parent, unless pinned.
-    pub fn agents_in(&self, space: &crate::workspace::Space) -> Vec<&Terminal> {
+    /// A space's agents as its row's numbered list: parents only, most urgent
+    /// first, a kept sub-agent under its parent unless pinned.
+    pub fn space_agents(&self, space: &crate::workspace::Space) -> Vec<&Terminal> {
         if !self.agents_open {
             return Vec::new();
         }
@@ -969,24 +946,30 @@ impl App {
             self.model.children(&a.address).iter().map(|(k, _)| k.kid_priority()).fold(a.priority(), u8::max)
         };
         agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(urgency(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
-        // Each parent's sub-agents are rows of their own under it, unless
-        // the parent is folded.
-        let mut rows = Vec::new();
-        for agent in agents {
-            let kids = if self.folded_agents.contains(&agent.address) { Vec::new() } else { self.model.children(&agent.address) };
-            rows.push(agent);
-            rows.extend(kids.into_iter().map(|(k, _)| k));
-        }
-        rows
+        agents
     }
 
-    pub fn agents_list(&self) -> crate::agents::List {
-        crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list)
+    /// Every agent, in the order the sidebar numbers them across spaces:
+    /// pinned first, then by urgency. ↑↓ and `agent.next`/`prev` walk it.
+    pub fn agent_order(&self) -> Vec<String> {
+        crate::agents::order(&self.model, &self.ws)
     }
 
     /// The side (terminal or chat) the shown terminal is on.
     pub fn right_side(&self) -> RightSide {
-        self.shown_address().and_then(|a| self.sides.get(&a).copied()).unwrap_or(self.right)
+        self.shown_address().and_then(|a| self.side_of(&a)).unwrap_or(self.right)
+    }
+
+    /// The side a terminal shows on: the one a person picked for it, else the
+    /// chat for a coding agent (what people watch most) and the terminal for
+    /// anything else, a shell included.
+    pub fn side_of(&self, address: &str) -> Option<RightSide> {
+        if let Some(side) = self.sides.get(address) {
+            return Some(*side);
+        }
+        let t = self.model.terminals.get(address)?;
+        let coding_agent = crate::programs::name_for(&t.agent).is_some();
+        Some(if coding_agent { RightSide::Chat } else { RightSide::Terminal })
     }
 
     pub fn set_side(&mut self, side: RightSide) {
@@ -1911,7 +1894,6 @@ impl App {
         saved.theme = Some(self.theme.clone());
         saved.sidebar = Some(self.sidebar_open);
         saved.agents = Some(self.agents_open);
-        saved.agents_sort = Some(self.agents_sort.id().into());
         saved.sidebar_width = Some(self.sidebar_width);
         saved.panels = self.space_panels.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {

@@ -48,6 +48,7 @@ splits are shared with every Herdr client through the core's document.
 Keys
   ctrl+p   every command by name (ctrl+k goes to a space, tab or agent)
   ctrl+t   the pane as its live terminal; ctrl+e its chat (again: tools)
+           a coding agent opens on its chat; the pane header switches
   ctrl+b   the sidebar: arrows pick a space or agent, enter opens
   ctrl+n   split the focused pane right (empty: a shell)
   ctrl+q   quit (the core keeps every program running)

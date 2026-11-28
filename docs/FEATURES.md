@@ -190,8 +190,9 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 
 ### 4.1 Sidebar chrome (`workspace-chrome`)
 - Brand (logo + "Herdr"), search button (picker), sidebar toggle — **done**
-  as a title band (`▤ Herdr`, `^P ^B`); the rail (narrow) mode is **desktop**
-  look.
+  as a title band (`▤ Herdr`, then the agent count and `^P ^B`); the rail
+  (narrow) mode is **desktop** look. There is no Spaces/Agents tab: the
+  spaces and their agents share the one list, as the app's sidebar has them.
 - Footer: Settings, Add machine, update dot — **done** (`⚙ Settings`,
   `+ Add machine`; the update dot is **desktop**).
 - The app folds the sidebar to a rail by width; here `^B` hides it — **done**.
@@ -217,25 +218,26 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 - The active space scrolls into view — **done**.
 
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
-- A row per agent: program icon, name, space (and detail when needed), the
-  machine for a remote agent, age since the state changed, status mark.
-  **done** (glyph, name, age, status, the space · machine label where it
-  fits). The app's per-program SVG icons are **desktop** (image assets); a
-  glyph and a tint stand in for them.
+The app gives the agents their own block under the spaces, in the same
+sidebar. This window does the same: each space's agents are numbered rows
+under it, with no separate tab.
+- A row per agent: program glyph, its number in the space, name, the machine
+  for a remote agent, status mark, age. The app's per-program SVG icons are
+  **desktop** (image assets); a glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
-- Order: **Priority** (sections *Needs you*, *Done*, *Working*, *Idle*) or
-  **Grouped by space**; a sort button in the header; a "Pinned" group first.
-  **done**.
-- Pinned agents first in either order; a pin/unpin button on hover —
-  **done** (ordering and the hover pin button).
-- Sub-agents: a tree under the parent with ├/└ lines, depth, the fold
+- Order inside a space: pinned first, then what needs you, then by when it
+  last changed. The band at the top counts the agents and how many need you.
+- Pinned agents first; a pin/unpin button on hover — **done**.
+- Sub-agents: a tree under the parent with ├/└ lines and depth, the fold
   chevron (folded: the count, colored by the most urgent child); a parent
-  takes its most urgent child's place in the order; a child is never "done";
-  a kept child (one with a pane) shows once, in the tree, unless pinned —
-  **done** (tree, fold count, urgency, never-done, kept-once).
+  takes its most urgent child's place; a child is never "done"; a kept child
+  (one with a pane) shows once, in the tree, unless pinned — **done**.
 - Click a row: focus its pane, or peek a terminal with no pane — **done**.
 - Empty state: "no agent status yet" — **done**.
+- The app's separate **Priority** / **Grouped by space** sort is **not here**:
+  with each agent under its space, grouping by space is the only order that
+  reads; the one list still orders by urgency inside each space.
 
 ### 4.4 Tabs (`tabs` mod)
 - A pill per tab: program icon, name, spinner/dot, `Z` when zoomed, `×` on
@@ -256,9 +258,12 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 
 ### 4.6 Pane header (`pane` mod)
 - Program icon, name (pane name, else program, else title), folder (`~`
-  shortened), status spinner / "Needs you" / done dot, and on hover the four
-  buttons (split right, split down, zoom/unzoom, close) — **done** (the
-  buttons are always shown; the folder is `~`-shortened).
+  shortened), status spinner / "Needs you" / done dot, and the four buttons
+  (split right, split down, zoom/unzoom, close) — **done** (the buttons are
+  always shown; the folder is `~`-shortened).
+- The body is the live terminal or the agent's chat, with ` Chat ` / ` Term `
+  in the header to switch (`^E` / `^T` too). A coding agent opens on its
+  chat, since that is what people watch; a shell opens on its terminal.
 
 ### 4.7 Picker (`picker` mod, go to)
 - A search field; spaces with something that needs you first (blocked

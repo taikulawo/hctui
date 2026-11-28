@@ -559,33 +559,21 @@ impl App {
     }
 
     /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
-    /// the keyboard, ←/→ switch between spaces and agents.
+    /// the keyboard, →/← go on to the tabs or back to the pane.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
-        // The Agents tab has its own rows; the Spaces tab its own. ↑↓ walk
-        // whichever is drawn, ←/→ switch between them.
-        let rows = if self.agents_view { self.agents_rows.clone() } else { self.sidebar_rows.clone() };
+        let rows = self.sidebar_rows.clone();
         match key.code {
             KeyCode::Esc => {
                 self.focus = Focus::Pane;
                 return true;
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                if self.agents_view {
-                    self.agents_view = false;
-                    self.focus = Focus::Sidebar;
-                    self.sidebar_cursor = self.ws.active.clone().map(Hit::Space);
-                }
+                self.focus = Focus::Pane;
                 return true;
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                if !self.agents_view {
-                    self.agents_view = true;
-                    self.focus = Focus::Agents;
-                    self.sidebar_cursor = self.focused_address().map(Hit::AgentRow);
-                } else {
-                    self.focus = Focus::Tabs;
-                    self.tab_cursor = self.tab().map(|t| t.id.clone());
-                }
+                self.focus = Focus::Tabs;
+                self.tab_cursor = self.tab().map(|t| t.id.clone());
                 return true;
             }
             _ => {}
@@ -609,9 +597,6 @@ impl App {
                     }
                     Hit::MachineHeader(machine) => {
                         self.toggle_machine(machine);
-                    }
-                    Hit::FoldGroup(key) => {
-                        self.toggle_group(&key);
                     }
                     _ => {}
                 }
@@ -959,21 +944,6 @@ impl App {
                 true
             }
             Some(Hit::FoldAgent(address)) => self.toggle_folded_agent(&address),
-            Some(Hit::SpacesTab) => {
-                self.agents_view = false;
-                self.focus = Focus::Sidebar;
-                true
-            }
-            Some(Hit::AgentsTab) => {
-                self.agents_view = true;
-                self.focus = Focus::Agents;
-                true
-            }
-            Some(Hit::AgentsSort) => {
-                self.agents_sort = self.agents_sort.next();
-                true
-            }
-            Some(Hit::FoldGroup(key)) => self.toggle_group(&key),
             Some(Hit::PinAgent(address)) => {
                 let pinned = self.model.terminals.get(&address).is_none_or(|t| !t.pinned());
                 self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", pinned))
@@ -1094,14 +1064,6 @@ impl App {
             return true;
         }
         false
-    }
-
-    /// Folds a group in the agents list away, or back.
-    pub(crate) fn toggle_group(&mut self, key: &str) -> bool {
-        if !self.folded_agents_list.remove(key) {
-            self.folded_agents_list.insert(key.into());
-        }
-        true
     }
 
     /// Folds an agent's sub-agents away, or back.
