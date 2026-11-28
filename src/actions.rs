@@ -393,12 +393,28 @@ impl App {
                 if let Some((pane, axis)) = beside {
                     self.place_new(&address, &Place::Split { pane, axis });
                 } else {
-                    let space = self
-                        .ws
-                        .spaces
-                        .iter()
-                        .find(|s| s.machine == machine)
-                        .map(|s| s.id.clone());
+                    // The nearest ancestor's space when it is on the terminal's
+                    // machine, else the shown space there, else the first.
+                    let mut ancestor = self.model.terminals.get(&address).and_then(|t| t.parent.clone());
+                    let mut space = None;
+                    while let Some(parent) = ancestor {
+                        if let Some(found) = self.ws.space_of_address(&parent)
+                            && found.machine == machine
+                        {
+                            space = Some(found.id.clone());
+                            break;
+                        }
+                        ancestor = self.model.terminals.get(&parent).and_then(|t| t.parent.clone());
+                    }
+                    if space.is_none()
+                        && let Some(shown) = self.ws.space()
+                        && shown.machine == machine
+                    {
+                        space = Some(shown.id.clone());
+                    }
+                    let space = space.or_else(|| {
+                        self.ws.spaces.iter().find(|s| s.machine == machine).map(|s| s.id.clone())
+                    });
                     self.place_new(&address, &Place::Keep { space });
                 }
                 self.ws.focus_address(&address);

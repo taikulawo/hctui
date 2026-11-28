@@ -267,8 +267,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - A bar: status glyph, program icon, name, status word, "from <parent>",
   and `↗ keep` (or `↗ go to` when it already has a pane) + `✕`; keeping
   lands in a space on the terminal's machine (the shown one, else its
-  nearest ancestor's, else the first there). **done** (bar, keep, close);
-  **todo**: go-to, ancestor space, parent label.
+  nearest ancestor's, else the first there). **done** (bar, keep, go to,
+  close, the parent's name, an ancestor's space).
 
 ### 4.9 Context menu (`menu` mod)
 - Pane: Rename, Split right, Split down, Zoom, right-click target switch,

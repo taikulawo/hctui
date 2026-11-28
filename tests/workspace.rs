@@ -459,3 +459,22 @@ fn the_sidebar_footer_opens_the_settings_sheet() {
     window.mouse(MouseEventKind::Down(MouseButton::Left), settings.x, settings.y);
     assert!(window.app.settings_open, "the settings sheet opened");
 }
+
+#[test]
+fn keeping_a_sub_agent_lands_it_in_its_parents_space() {
+    let session = Session::new();
+    // The parent has a pane in the shown space; the child, started from it,
+    // has none. Keeping the child puts it in the parent's space.
+    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the parent's space", |w| {
+        w.app.ws.spaces.len() == 1 && w.app.ws.space().is_some_and(|s| s.tabs.iter().any(|t| t.addresses().iter().any(|a| a == &parent)))
+    });
+    let space = window.app.ws.space().map(|s| s.id.clone()).expect("the space");
+    window.app.run_action(herdr_tui::command::Action::new("terminal.keep").with("terminal", child.clone()));
+    window.until("the child kept", |w| w.app.ws.pane_of(&child).is_some());
+    assert_eq!(window.app.ws.space_of_address(&child).map(|s| s.id.clone()), Some(space), "in its parent's space");
+}
