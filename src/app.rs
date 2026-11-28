@@ -67,8 +67,11 @@ pub(crate) enum Pending {
 /// What the app shows besides the panes.
 pub struct Prompt {
     pub title: String,
+    /// What the field already holds; the cursor starts after it.
     pub text: String,
     pub cursor: usize,
+    /// What it says under the field: what is being asked for.
+    pub hint: String,
     pub kind: PromptKind,
 }
 

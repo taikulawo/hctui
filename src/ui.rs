@@ -141,13 +141,14 @@ fn draw_machine(
         Some(m) => (NEEDS, m.note()),
     };
     f.buffer_mut().set_string(x, y, "●", Style::default().fg(dot).bg(BG));
-    if !note.is_empty() {
+    // The state, when the row has room for it after the name.
+    if !note.is_empty() && (x + 2 + note.len() as u16) < area.right().saturating_sub(12) {
         f.buffer_mut().set_string(x + 2, y, note, Style::default().fg(DIM).bg(BG));
     }
     // `+ New space` at the right end: a space there.
     let label = "+ New space";
     let at = area.right().saturating_sub(label.len() as u16 + 1);
-    if at > x + note.len() as u16 + 1 {
+    if at > x + note.len() as u16 {
         f.buffer_mut().set_string(at, y, label, Style::default().fg(DIM).bg(BG));
         hits.push((
             Hit::NewSpaceOn(machine.map(Into::into)),
@@ -747,8 +748,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
 /// A prompt as a dialog: its question, a field, and what Enter and Esc do.
 fn draw_prompt(f: &mut Frame, prompt: &crate::app::Prompt, area: Rect) {
-    let width = 62.min(area.width.saturating_sub(4)).max(24);
-    let height = 6.min(area.height);
+    let width = 66.min(area.width.saturating_sub(4)).max(24);
+    let height = 7.min(area.height);
     let pop = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 3,
@@ -777,18 +778,54 @@ fn draw_prompt(f: &mut Frame, prompt: &crate::app::Prompt, area: Rect) {
         rows[0],
     );
     let field = Rect { x: rows[1].x, y: rows[1].y, width: rows[1].width, height: 1 };
+    let room = field.width.saturating_sub(4) as usize;
+    let shown = tail_of(&prompt.text, room, prompt.cursor);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" ▸ {}  ", prompt.text), Style::default().fg(FG).bg(HOVER))))
+        Paragraph::new(Line::from(Span::styled(format!(" ▸ {shown} "), Style::default().fg(FG).bg(HOVER))))
             .style(Style::default().bg(HOVER)),
         field,
     );
+    // What the field wants, then what the keys do.
+    let hint = truncate(&prompt.hint, inner.width.saturating_sub(2) as usize);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled("   Enter run · Esc cancel", Style::default().fg(DIM).bg(PANEL))))
+        Paragraph::new(Line::from(Span::styled(format!(" {hint}"), Style::default().fg(DIM).bg(PANEL))))
             .style(Style::default().bg(PANEL)),
         rows[2],
     );
-    let at = (field.x + 3 + prompt.cursor as u16).min(field.right().saturating_sub(1));
+    if rows[3].height > 0 {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(" Enter run · Esc cancel", Style::default().fg(FAINT).bg(PANEL))))
+                .style(Style::default().bg(PANEL)),
+            rows[3],
+        );
+    }
+    let at = (field.x + 3 + shown.width() as u16).min(field.right().saturating_sub(2));
     f.set_cursor_position((at, field.y));
+}
+
+/// The end of `text` that fits in `room` columns, with the cursor in it.
+fn tail_of(text: &str, room: usize, cursor: usize) -> String {
+    let before = &text[..cursor.min(text.len())];
+    let after = &text[cursor.min(text.len())..];
+    let mut shown = String::new();
+    let mut used = 0usize;
+    for c in before.chars().rev() {
+        let w = c.to_string().width();
+        if used + w > room.saturating_sub(1) {
+            break;
+        }
+        shown.insert(0, c);
+        used += w;
+    }
+    for c in after.chars() {
+        let w = c.to_string().width();
+        if used + w > room {
+            break;
+        }
+        shown.push(c);
+        used += w;
+    }
+    shown
 }
 
 /// The `^K` palette: a query line and the choices it keeps, over the window.

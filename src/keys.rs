@@ -97,9 +97,10 @@ impl App {
             KeyCode::Enter => {
                 let line = std::mem::take(&mut prompt.text);
                 let kind = std::mem::take(&mut prompt.kind);
+                let line = line.trim().to_string();
                 self.prompt = None;
-                if !line.trim().is_empty() {
-                    self.run_line(line.trim(), kind);
+                if let Err(why) = self.run_line(&line, kind) {
+                    self.notice = Some(why);
                 }
             }
             KeyCode::Backspace => {
@@ -123,32 +124,51 @@ impl App {
     /// Asks for a command to run in the focused space's folder, on `machine`
     /// (this one for `Command`).
     fn ask_on(&mut self, kind: PromptKind) {
-        let title = match &kind {
-            PromptKind::Machine => "Add a machine: how ssh reaches it (user@host[:port])".into(),
-            PromptKind::Command => "New tab: a command, or empty for a shell".into(),
-            PromptKind::Space(Some(machine)) => {
-                format!("New space on {machine}: its folder, or empty for that machine's home")
+        // A space asks for a folder: it starts where the space on screen does,
+        // and the field says so, so Enter is enough for the usual case.
+        let (title, text, hint) = match &kind {
+            PromptKind::Machine => (
+                "Add a machine".into(),
+                String::new(),
+                "How ssh reaches it: user@host[:port], or a Host from ~/.ssh/config".into(),
+            ),
+            PromptKind::Command => {
+                ("New tab".into(), String::new(), "A command, or empty for a shell, in the space's folder".into())
             }
-            PromptKind::Space(None) => "New space: its folder, or empty for this one".into(),
+            PromptKind::Space(Some(machine)) => (
+                "New space".into(),
+                String::new(),
+                format!("The folder it starts in on {machine}, or empty for that machine's home"),
+            ),
+            PromptKind::Space(None) => {
+                let here = self.model.space().map(|s| s.folder.clone()).unwrap_or_default();
+                ("New space".into(), here, "The folder it starts in".into())
+            }
         };
-        self.prompt = Some(Prompt { title, text: String::new(), cursor: 0, kind });
+        let cursor = text.len();
+        self.prompt = Some(Prompt { title, text, cursor, hint, kind });
     }
 
-    fn run_line(&mut self, line: &str, kind: PromptKind) {
+    /// Does what the prompt asked. An error is the dialog's: nothing was run.
+    fn run_line(&mut self, line: &str, kind: PromptKind) -> Result<(), String> {
         let space = self.model.space().map(|s| (s.folder.clone(), s.machine.clone()));
         // Not a terminal: the core dials it and keeps it under a name.
         if let PromptKind::Machine = kind {
+            if line.is_empty() {
+                return Err("a machine needs how ssh reaches it".into());
+            }
             let tag = self.core().new_tag();
             self.pending.insert(tag, Pending::Machine);
             self.core().call(tag, "machine.add", json!({"target": line}));
-            return;
+            return Ok(());
         }
         // A space: a shell in that folder, there.
         if let PromptKind::Space(machine) = kind {
             let folder = if line.is_empty() {
                 space.filter(|(_, m)| *m == machine).map(|(f, _)| f).unwrap_or_default()
             } else {
-                line.to_string()
+                // A path as a person writes one: `~`, and no relative guesswork.
+                folder_here(line)?
             };
             let tag = self.core().new_tag();
             let mut params = json!({"no_parent": true});
@@ -160,7 +180,7 @@ impl App {
             }
             self.pending.insert(tag, Pending::Run { folder });
             self.core().call(tag, "terminal.run", params);
-            return;
+            return Ok(());
         }
         let tag = self.core().new_tag();
         let mut params = json!({"line": line, "no_parent": true});
@@ -173,6 +193,7 @@ impl App {
         }
         self.pending.insert(tag, Pending::Run { folder });
         self.core().call(tag, "terminal.run", params);
+        Ok(())
     }
 
     fn composer_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
@@ -667,6 +688,29 @@ impl App {
 }
 
 /// Opens whatever the selected space/tab shows.
+/// The folder a typed path names, as a person wrote it: `~` is home, and a
+/// relative path is from home too (the core would join it to its own cwd).
+/// A folder that isn't there is the dialog's error, not a spawn failure.
+fn folder_here(path: &str) -> Result<String, String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let full = if path == "~" {
+        home.clone()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{home}/{path}")
+    };
+    let full = full.trim_end_matches('/').to_string();
+    let full = if full.is_empty() { "/".into() } else { full };
+    match std::fs::metadata(&full) {
+        Ok(m) if m.is_dir() => Ok(full),
+        Ok(_) => Err(format!("{full} is a file, not a folder")),
+        Err(_) => Err(format!("no folder {full}")),
+    }
+}
+
 impl App {
     pub(crate) fn open_focused(&mut self) {
         if let Some(address) = self.model.focused_address() {
@@ -755,6 +799,24 @@ fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(vt::Key, vt::Mods, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_folder_is_checked_before_a_space_starts_in_it() {
+        // The core joins a cwd to its own folder, so a path that isn't there
+        // fails as "cannot start <shell>": the dialog must catch it first.
+        assert_eq!(folder_here("/tmp"), Ok("/tmp".into()), "an absolute folder that is there");
+        let err = folder_here("/no/such/folder").unwrap_err();
+        assert!(err.contains("no folder"), "{err}");
+        assert!(folder_here("/etc/hostname").unwrap_err().contains("is a file"));
+        // A path as a person writes it: `~` is home, and so is a bare name.
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(folder_here("~"), Ok(home.clone()));
+        assert_eq!(folder_here("~/"), Ok(home.clone()));
+        // A trailing slash is the same folder; a bare name is under home.
+        assert_eq!(folder_here("/tmp/"), Ok("/tmp".into()));
+        assert_eq!(folder_here("/"), Ok("/".into()));
+        assert!(folder_here("no-such-name").unwrap_err().contains("no folder"));
+    }
 
     #[test]
     fn typing_keys_encodes_like_a_terminal() {
