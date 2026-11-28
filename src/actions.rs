@@ -638,6 +638,21 @@ impl App {
                 self.quit = true;
                 Ok(true)
             }
+            // The window is the terminal's here: closing it quits, and the
+            // app's settings live in the two files rather than a sheet.
+            "window.close" => {
+                self.quit = true;
+                Ok(true)
+            }
+            "window.maximize" | "window.minimize" => {
+                self.notice = Some("the window is your terminal's".into());
+                Ok(true)
+            }
+            "app.settings" => {
+                let where_ = crate::config::home().map(|p| p.display().to_string()).unwrap_or_else(|| "~/.config/herdr-tui".into());
+                self.notice = Some(format!("settings: {where_}/settings.json and keys.json"));
+                Ok(true)
+            }
             "app.theme" => {
                 let name = action.str("name").ok_or("app.theme needs a name")?.to_string();
                 if crate::theme::by_name(&name).is_none() {
