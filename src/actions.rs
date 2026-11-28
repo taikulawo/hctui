@@ -997,6 +997,7 @@ impl App {
         if self.ws.focus_address(address) {
             self.peek = None;
             self.focus = Focus::Pane;
+            self.focus_on_shown();
         } else {
             self.peek = Some(crate::app::Peek { address: address.into() });
         }

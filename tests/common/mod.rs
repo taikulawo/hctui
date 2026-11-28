@@ -249,6 +249,14 @@ impl Window {
         self.draw();
     }
 
+    /// Where the terminal's own cursor is: what a person's terminal draws as
+    /// the caret. (Whether it is shown is not readable from ratatui's test
+    /// backend; a frame that sets none leaves the position as it was.)
+    pub fn caret(&mut self) -> (u16, u16) {
+        let pos = self.terminal.get_cursor_position().expect("a cursor position");
+        (pos.x, pos.y)
+    }
+
     /// Draws the window once.
     pub fn draw(&mut self) {
         let app = &mut self.app;

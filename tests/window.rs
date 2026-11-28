@@ -907,3 +907,95 @@ fn a_shell_opens_as_its_terminal() {
     assert_eq!(window.app.right_side(), RightSide::Terminal, "a shell is not an agent");
     let _ = address;
 }
+
+#[test]
+fn clicking_the_chat_box_puts_the_keys_in_it() {
+    let session = Session::new();
+    // `cat` echoes what it is given, so the screen proves where typing went.
+    let address = session.run(&["sh", "-c", "printf 'ready\\n'; cat"]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.contains_key(&address));
+    window.chord(KeyCode::Char('e'), CTRL);
+    window.draw();
+    // The box is a click target: a click on it takes the keys, and typing
+    // lands in the composer, not in the program.
+    let box_ = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Composer).map(|(_, r)| *r);
+    let box_ = box_.expect("the message box is a click target");
+    window.app.focus = Focus::Pane;
+    window.mouse(MouseEventKind::Down(MouseButton::Left), box_.x + 2, box_.y + 1);
+    assert_eq!(window.focus(), Focus::Composer, "the click took the keys");
+    window.type_text("hello");
+    assert_eq!(window.app.composer, "hello");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!session.text(&address).contains("hello"), "nothing went to the program");
+}
+
+#[test]
+fn the_chat_box_shows_a_caret_with_and_without_the_keys() {
+    let session = Session::new();
+    let address = session.run(&["sh", "-c", &agent_line("claude")]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the agent", |w| w.app.model.terminals.get(&address).is_some_and(|t| t.is_agent()));
+    window.draw();
+    // An agent opens on its chat with the box holding the keys: the
+    // terminal's own cursor is put where the next character goes, inside the
+    // box (a terminal draws that as the blinking caret).
+    assert_eq!(window.focus(), Focus::Composer);
+    let (x, y) = window.caret();
+    let box_ = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Composer).map(|(_, r)| *r).unwrap();
+    assert!(x > box_.x && x < box_.right() && y > box_.y && y < box_.bottom(), "the caret is inside the box: ({x}, {y}) in {box_:?}");
+    // Typing moves it along.
+    window.type_text("hi");
+    window.draw();
+    let (x2, _) = window.caret();
+    assert_eq!(x2, x + 2, "the caret follows the text");
+    // Without the keys, the box keeps its own dim mark, so typing never
+    // seems to go to the hidden program.
+    window.press(KeyCode::Esc, NONE);
+    window.draw();
+    assert_eq!(window.focus(), Focus::Pane);
+    assert!(!window.app.composer_has_cursor(), "the box does not claim the caret");
+    let screen = window.screen();
+    assert!(screen.contains('▏'), "the box still marks where typing goes: {screen}");
+}
+
+/// Every click target the window handles must be drawn somewhere: a handler
+/// with nothing to click is invisible wiring, which is how the composer once
+/// lost its caret and its click. This checks the default window's targets as
+/// the frame lays them out.
+#[test]
+fn every_main_click_target_is_drawn() {
+    use herdr_tui::app::Hit;
+    let session = Session::new();
+    let address = session.run(&["sh", "-c", &agent_line("claude")]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the agent's chat", |w| w.focus() == Focus::Composer);
+    window.draw();
+    let drawn: Vec<Hit> = window.app.hits.iter().map(|(h, _)| h.clone()).collect();
+    let has = |name: &str| drawn.iter().any(|h| format!("{h:?}").starts_with(name));
+    for target in [
+        "Composer",
+        "Chat",
+        "Terminal",
+        "Pane(",
+        "PaneHeader(",
+        "SplitRight",
+        "SplitDown",
+        "Zoom",
+        "ClosePane",
+        "Tab(",
+        "CloseTab(",
+        "NewTab",
+        "Space(",
+        "MachineHeader(",
+        "NewSpace",
+        "AddMachine",
+        "Settings",
+        "Quit",
+    ] {
+        assert!(has(target), "{target} is handled by a click but never drawn: {drawn:?}");
+    }
+}

@@ -263,7 +263,9 @@ under it, with no separate tab.
   always shown; the folder is `~`-shortened).
 - The body is the live terminal or the agent's chat, with ` Chat ` / ` Term `
   in the header to switch (`^E` / `^T` too). A coding agent opens on its
-  chat, since that is what people watch; a shell opens on its terminal.
+  chat, since that is what people watch; a shell opens on its terminal. On
+  the chat side the message box takes the keys and shows the caret; a click
+  anywhere in the box takes the keys back from the pane.
 
 ### 4.7 Picker (`picker` mod, go to)
 - A search field; spaces with something that needs you first (blocked

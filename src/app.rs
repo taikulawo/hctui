@@ -719,6 +719,10 @@ impl App {
         self.prune_views();
         self.attach_all();
         self.subscribe();
+        // A coding agent opens on its chat, whose box takes the keys.
+        if self.focused_terminal().is_some_and(Terminal::is_agent) {
+            self.focus = Focus::Composer;
+        }
     }
 
     /// The connected core. Every caller but `connect` runs after it.
@@ -887,9 +891,19 @@ impl App {
         (self.composer.clone(), cursor_in(&self.composer, self.composer_at, width))
     }
 
-    /// Whether the composer draws the cursor: whenever it has the keys.
+    /// Whether the composer draws the terminal's cursor: whenever it has the
+    /// keys. Anything else drawing the cursor (the shown terminal's own, a
+    /// dialog's field) would point where typing does not go.
+    /// Where the keys go once a terminal is shown: the chat's message box
+    /// when that side is in front, else the pane.
+    pub fn focus_on_shown(&mut self) {
+        if self.focus == Focus::Pane && self.right_side() == RightSide::Chat {
+            self.focus = Focus::Composer;
+        }
+    }
+
     pub fn composer_has_cursor(&self) -> bool {
-        self.focus == Focus::Composer
+        self.focus == Focus::Composer && self.prompt.is_none() && self.palette.is_none()
     }
 
     // ---- what is on screen ------------------------------------------------

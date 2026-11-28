@@ -1321,6 +1321,9 @@ impl App {
     pub(crate) fn open_focused(&mut self) {
         if let Some(address) = self.focused_address() {
             self.attach(&address);
+            // A chat has its message box in front: the keys belong there, not
+            // to the terminal hidden behind it.
+            self.focus_on_shown();
         }
     }
 }

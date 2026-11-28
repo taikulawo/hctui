@@ -567,9 +567,9 @@ fn word_color(t: &Terminal, theme: &Theme) -> Color {
 // ---- main pane ---------------------------------------------------------
 
 fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
-    // The composer belongs to an agent's chat; a shell uses the whole height
-    // for its terminal, as the app's window has no composer over a shell.
-    let composer = app.focused_terminal().is_some_and(|term| term.is_agent());
+    // The composer belongs to the chat side; the terminal side uses the whole
+    // height, as the app's window has no composer over a terminal.
+    let composer = app.focused_terminal().is_some() && app.right_side() == RightSide::Chat;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -581,7 +581,7 @@ fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     draw_tabs(f, app, t, rows[0], hits);
     draw_panes(f, app, t, rows[1], hits);
     if composer {
-        draw_composer(f, app, t, rows[2]);
+        draw_composer(f, app, t, rows[2], hits);
     }
 }
 
@@ -1106,7 +1106,7 @@ fn truncate(s: &str, width: usize) -> String {
 
 /// The composer: a box titled with the agent, a hint inside, and the model's
 /// effort at the right.
-fn draw_composer(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
+fn draw_composer(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     let Some(term) = app.focused_terminal() else {
         f.render_widget(Block::default().style(Style::default().bg(t.background)), area);
         return;
@@ -1120,22 +1120,31 @@ fn draw_composer(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
         .title(Span::styled(format!(" {label} "), Style::default().fg(t.dim)));
     let inner = block.inner(box_);
     f.render_widget(block, box_);
+    // A click anywhere in the box puts the keys in it, as the app's composer
+    // takes a click: the box is the way in.
+    hits.push((Hit::Composer, box_));
     let (text, _) = app.composer_lines(inner.width);
     let hint_row = inner.height.saturating_sub(1);
     let (start, shown) = if text.is_empty() {
         f.buffer_mut().set_string(inner.x, inner.y + hint_row, "+  Enter send · Alt+Enter newline · ^T terminal", Style::default().fg(t.dim).bg(t.background));
-        (hint_row, String::new())
+        (0, String::new())
     } else {
         let paragraph = Paragraph::new(text.clone()).style(Style::default().fg(t.foreground)).wrap(Wrap { trim: false });
         f.render_widget(paragraph, inner);
         (0, text)
     };
-    if app.focus == Focus::Composer {
-        let (x, y) = crate::app::cursor_in(&shown, app.composer_at.min(shown.len()), inner.width);
-        let (x, y) = (x, y.saturating_add(start));
-        if x < inner.width && y < inner.height {
+    // The box says whether it has the keys: with them, the terminal's own
+    // blinking cursor where the next character goes; without them, a dim
+    // `▏` mark, so the chat is not a field nobody can find.
+    let (x, y) = crate::app::cursor_in(&shown, app.composer_at.min(shown.len()), inner.width);
+    let (x, y) = (x, y.saturating_add(start));
+    let inside = x < inner.width && y < inner.height;
+    if app.composer_has_cursor() {
+        if inside {
             f.set_cursor_position((inner.x + x, inner.y + y));
         }
+    } else if inside {
+        f.buffer_mut().set_string(inner.x + x, inner.y + y, "▏", Style::default().fg(t.input).bg(t.background));
     }
     if let Some(model) = app.focused_model() {
         let tail = format!("{model} ");
