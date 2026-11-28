@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Keeps the co-author trailer this repository uses, and never the old TRAE one.
+# Install once per clone with: git config core.hooksPath .githooks
+
+set -eu
+
+COMMIT_MSG_FILE="$1"
+COMMIT_SOURCE="${2:-}"
+
+TRAILER="Co-authored-by: Claude Code <noreply@anthropic.com>"
+OLD_TRAILER="Co-authored-by: TRAE CLI <traecli@bytedance.com>"
+
+case "$COMMIT_SOURCE" in
+    merge)
+        exit 0
+        ;;
+esac
+
+if grep -qxF "$TRAILER" "$COMMIT_MSG_FILE" && ! grep -qxF "$OLD_TRAILER" "$COMMIT_MSG_FILE"; then
+    exit 0
+fi
+
+python3 - "$COMMIT_MSG_FILE" "$TRAILER" "$OLD_TRAILER" <<'PY'
+import sys, pathlib
+
+path = pathlib.Path(sys.argv[1])
+trailer = sys.argv[2]
+old_trailer = sys.argv[3]
+text = path.read_text()
+
+lines = text.splitlines()
+body = []
+comments = []
+for line in lines:
+    if line.startswith('#'):
+        comments.append(line)
+    elif line.strip() == old_trailer:
+        # The old co-author line is replaced, never kept.
+        continue
+    else:
+        body.append(line)
+
+while body and body[-1].strip() == '':
+    body.pop()
+
+if body:
+    body.append('')
+    body.append(trailer)
+else:
+    body = [trailer]
+
+result = '\n'.join(body)
+if comments:
+    result += '\n' + '\n'.join(comments)
+if not result.endswith('\n'):
+    result += '\n'
+
+path.write_text(result)
+PY
