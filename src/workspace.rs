@@ -221,6 +221,19 @@ impl Workspace {
     pub fn settle(&mut self, tab_id: &str, at: u64) -> bool {
         let Some(tab) = self.tab_mut(tab_id) else { return false };
         tab.settled = Some(at);
+        // The shown tab hands over to the next one still out, as the app does.
+        let Some(space) = self.spaces.iter_mut().find(|s| s.tabs.iter().any(|t| t.id == tab_id)) else {
+            return true;
+        };
+        if space.active.as_deref() != Some(tab_id) {
+            return true;
+        }
+        let i = space.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
+        let n = space.tabs.len();
+        let next = (1..n).map(|k| &space.tabs[(i + k) % n]).find(|t| t.settled.is_none());
+        if let Some(next) = next {
+            space.active = Some(next.id.clone());
+        }
         true
     }
 

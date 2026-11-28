@@ -200,7 +200,7 @@ fn the_sidebar_hides_and_shows_with_the_shared_chord() {
     window.until("the space", |w| w.screen().contains("This computer"));
     chord(&mut window, 'b', SHIFT_CTRL);
     assert!(!window.app.sidebar_open, "the sidebar is hidden");
-    assert!(!window.screen().contains("This computer"), "and not drawn");
+    assert!(!window.screen().contains("+ New space"), "and not drawn");
     chord(&mut window, 'b', SHIFT_CTRL);
     assert!(window.app.sidebar_open, "and back");
 }
@@ -250,6 +250,94 @@ fn a_sub_agent_without_a_pane_peeks_over_the_tab() {
     assert!(window.screen().contains("peek"), "the peek bar is drawn");
     window.press(KeyCode::Esc, NONE);
     assert!(window.app.peek.is_none(), "Esc closes it");
+}
+
+#[test]
+fn a_sub_agent_shows_under_its_parent_and_folds_away() {
+    let session = Session::new();
+    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    // A child started from that terminal: the core records its parent.
+    let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the tree", |w| {
+        w.app.model.children(&parent).iter().any(|(k, _)| k.address == child)
+    });
+    window.until("the child's row", |w| {
+        w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone()))
+    });
+    // The chevron folds it away, and the row goes.
+    let fold = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone()))
+        .map(|(_, r)| *r)
+        .expect("the fold chevron is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), fold.x, fold.y);
+    assert!(window.app.folded_agents.contains(&parent));
+    window.draw();
+    assert!(
+        !window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())),
+        "the folded tree draws no child"
+    );
+    // Clicking again brings it back.
+    let fold = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone())).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), fold.x, fold.y);
+    window.draw();
+    assert!(window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
+}
+
+#[test]
+fn a_right_click_on_a_machine_offers_its_own_actions() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("This computer"));
+    // A machine the core reports: the sidebar groups by it, and its header
+    // carries the actions that only apply there.
+    window.app.model.machines.insert(
+        "box".into(),
+        herdr_tui::model::Machine { name: "box".into(), state: "unreachable".into(), ..Default::default() },
+    );
+    window.draw();
+    let header = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::MachineHeader(Some("box".into())))
+        .map(|(_, r)| *r)
+        .expect("the machine's header is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Right), header.x + 2, header.y);
+    let menu = window.app.menu.as_ref().expect("the machine's menu");
+    assert_eq!(menu.title, "box");
+    let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+    assert_eq!(names, ["machine.connect", "machine.rename", "machine.rm"]);
+    window.press(KeyCode::Esc, NONE);
+    assert!(window.app.menu.is_none(), "Esc closes it");
+}
+
+#[test]
+fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))));
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Right), tab.x + 1, tab.y);
+    let menu = window.app.menu.as_ref().expect("the tab's menu");
+    let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+    assert_eq!(names, ["tab.rename", "tab.new", "tab.close"]);
+    window.press(KeyCode::Esc, NONE);
+    // A space's row: rename or close.
+    let space = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Right), space.x + 1, space.y);
+    let menu = window.app.menu.as_ref().expect("the space's menu");
+    let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+    assert_eq!(names, ["space.rename", "space.close"]);
 }
 
 #[test]

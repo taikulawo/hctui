@@ -231,22 +231,87 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
     hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
     y += 1;
 
-    // Its agents, numbered from one, most urgent first.
-    let mut agents: Vec<&Terminal> = space
-        .tabs
+    // Its agents, numbered from one, most urgent first. A kept sub-agent (one
+    // with a pane of its own) shows once, under its parent, unless pinned.
+    // The agents list can be turned off, as settings.json says.
+    let listed: Vec<&Terminal> = if app.agents_open {
+        space
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.addresses())
+            .filter_map(|a| app.model.terminals.get(&a))
+            .filter(|t| t.is_agent())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let nested: std::collections::BTreeSet<String> = listed
         .iter()
-        .flat_map(|tab| tab.addresses())
-        .filter_map(|a| app.model.terminals.get(&a))
-        .filter(|t| t.is_agent())
+        .flat_map(|a| app.model.children(&a.address).into_iter().map(|(k, _)| k.address.clone()))
         .collect();
-    agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(t.priority()), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
+    let mut agents: Vec<&Terminal> = listed.into_iter().filter(|t| t.pinned() || !nested.contains(&t.address)).collect();
+    // A parent takes its most urgent sub-agent's place in the order.
+    let urgency = |a: &Terminal| {
+        app.model.children(&a.address).iter().map(|(k, _)| k.kid_priority()).fold(a.priority(), u8::max)
+    };
+    agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(urgency(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
     for (n, agent) in agents.iter().enumerate() {
         if y >= area.bottom() {
             break;
         }
         y = draw_agent(f, app, t, area, y, n + 1, agent, selected, hits);
+        // Its sub-agents, indented under it, unless it is folded.
+        if app.folded_agents.contains(&agent.address) {
+            continue;
+        }
+        for (kid, depth) in app.model.children(&agent.address) {
+            if y >= area.bottom() {
+                break;
+            }
+            y = draw_sub_agent(f, app, t, area, y, kid, depth, selected, hits);
+        }
     }
     y
+}
+
+/// A sub-agent's row under its parent, indented by its depth in the tree.
+#[allow(clippy::too_many_arguments)]
+fn draw_sub_agent(
+    f: &mut Frame,
+    app: &App,
+    t: &Theme,
+    area: Rect,
+    y: u16,
+    agent: &Terminal,
+    depth: usize,
+    in_open_space: bool,
+    hits: &mut Vec<(Hit, Rect)>,
+) -> u16 {
+    let shown = app.focused_address().as_deref() == Some(agent.address.as_str());
+    let picked = app.focus == Focus::Agents
+        && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::SubRow(agent.address.clone()));
+    let bg = if shown || picked {
+        t.selected
+    } else if in_open_space {
+        t.surface
+    } else {
+        t.chrome
+    };
+    let row = Rect { x: area.x, y, width: area.width, height: 1 };
+    f.buffer_mut().set_style(row, Style::default().bg(bg));
+    let indent = area.x + 3 + (depth as u16) * 2;
+    f.buffer_mut().set_string(indent.saturating_sub(2), y, "└", Style::default().fg(t.dim).bg(bg));
+    f.buffer_mut().set_string(indent, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
+    let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 12));
+    f.buffer_mut().set_string(indent + 2, y, &name, Style::default().fg(t.muted).bg(bg));
+    let (glyph, color) = match agent.kid_word() {
+        "working" => ("◐", t.working),
+        "blocked" => ("◉", t.blocked),
+        _ => ("○", t.idle),
+    };
+    f.buffer_mut().set_string(area.right().saturating_sub(3), y, glyph, Style::default().fg(color).bg(bg));
+    hits.push((Hit::SubRow(agent.address.clone()), row));
+    y + 1
 }
 
 /// An agent row: a program glyph, its number, its name, its status dot, its
@@ -283,9 +348,34 @@ fn draw_agent(
     f.buffer_mut().set_string(area.x + 3 + num.width() as u16, y, &name, Style::default().fg(t.foreground).bg(bg));
     let age = agent.since(crate::app::now_ms());
     let age_w = age.width() as u16;
+    // A fold chevron when it has sub-agents: ▾ open, ▸ folded with the count,
+    // colored by the most urgent one so a folded tree still says what is in it.
+    let kids = app.model.children(&agent.address);
+    let mut fold = None;
+    if !kids.is_empty() {
+        let folded = app.folded_agents.contains(&agent.address);
+        let mark = if folded { format!("▸{}", kids.len()) } else { "▾".to_string() };
+        let color = if folded {
+            let top = kids.iter().map(|(k, _)| k.kid_priority()).max().unwrap_or(1);
+            match top {
+                4 => t.blocked,
+                2 => t.working,
+                _ => t.dim,
+            }
+        } else {
+            t.dim
+        };
+        let at = area.right().saturating_sub(age_w + 6);
+        f.buffer_mut().set_string(at, y, &mark, Style::default().fg(color).bg(bg));
+        fold = Some(Rect { x: at, y, width: mark.width() as u16, height: 1 });
+    }
     f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
     f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
     hits.push((Hit::AgentRow(agent.address.clone()), row));
+    // After the row: a click on the chevron folds, not opens.
+    if let Some(fold) = fold {
+        hits.push((Hit::FoldAgent(agent.address.clone()), fold));
+    }
     if raised && y + 1 < area.bottom() {
         let bar = Rect { x: area.x + 1, y: y + 1, width: area.width.saturating_sub(2), height: 1 };
         f.buffer_mut().set_style(bar, Style::default().bg(t.shadow));
@@ -895,8 +985,26 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         f.buffer_mut().set_string(area.x + 1, area.y, &text, Style::default().fg(t.blocked).bg(t.surface));
         return;
     }
-    let left = "◦ herdr-tui   ? help";
-    f.buffer_mut().set_string(area.x + 1, area.y, left, Style::default().fg(t.dim).bg(t.surface));
+    // What the app's status line says: the computer, how many agents, and how
+    // many need you, then the help hint.
+    let machine = app.space().and_then(|s| s.machine.clone()).unwrap_or_else(|| "This computer".into());
+    let agents = app.model.agents(&app.ws);
+    let needs = agents.iter().filter(|a| a.attention() == "blocked").count();
+    let mut x = area.x + 1;
+    let mut put = |text: &str, style: Style| {
+        if x + text.width() as u16 >= area.right() {
+            return;
+        }
+        f.buffer_mut().set_string(x, area.y, text, style.bg(t.surface));
+        x += text.width() as u16;
+    };
+    put("◦ herdr-tui", Style::default().fg(t.dim));
+    put(&format!("   {machine}"), Style::default().fg(t.muted));
+    put(&format!("   {} agents", agents.len()), Style::default().fg(t.dim));
+    if needs > 0 {
+        put(&format!(" · {needs} needs you"), Style::default().fg(t.blocked));
+    }
+    put("   ? help", Style::default().fg(t.dim));
     let hint = match app.focus {
         Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
         Focus::Pane => "^T terminal · ^E chat · ^B sidebar · ^P commands · ^N split · ^Q quit",
@@ -910,7 +1018,7 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         f.buffer_mut().set_string(quit, area.y, label, Style::default().fg(t.foreground).bg(t.hover));
         hits.push((Hit::Quit, Rect { x: quit, y: area.y, width: label.len() as u16, height: 1 }));
     }
-    let at = area.x + 22;
+    let at = x + 2;
     if at < area.right() {
         let room = quit.saturating_sub(at + 1) as usize;
         f.buffer_mut().set_string(at, area.y, truncate(hint, room), Style::default().fg(t.dim).bg(t.surface));

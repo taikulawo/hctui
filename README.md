@@ -48,11 +48,15 @@ with a default `keys.json` and `settings.json`, both editable.
 - **Spaces** are made with ⇧^N or `+ New space`, on this computer or on a
   machine's `+`; closed, renamed, or moved from the command palette.
 - **Machines** are the computers the core reaches (`hc machine add`); spaces
-  are grouped under each, and a terminal there is `vps/t7`.
+  are grouped under each, and a terminal there is `vps/t7`. A machine's header
+  right-clicks to connect now, rename or forget it (forgetting asks first).
 - **Agents** lists every program that reports a status (OSC 7501), pinned
   first, then blocked > done > working > idle. "Done" and "idle" come from the
   shared `herdr.seen` label every client writes, so an agent you have looked at
   here is idle on the desktop too; pinning is the shared `herdr.pinned`.
+  Sub-agents show under their parent as a tree (Space folds it; a kept
+  sub-agent shows once, in the tree, unless pinned); a parent takes its most
+  urgent sub-agent's place in the order, and a sub-agent is never "done".
 - **Chat** reads the agent's own transcript (Claude Code's or Codex's) and
   folds its tool calls; ^E again opens them. The composer sends through the
   core.
@@ -100,7 +104,11 @@ them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
   divider to resize two panes; drag a pane's header onto another to swap them.
 - The pane header's buttons split, zoom and close it. `Files` and `Diff` on
   the tab bar open the right-hand panels.
-- Right-click a pane for its menu (the program's own when it takes the mouse).
+- Right-click a pane for its menu (the program's own when it takes the mouse;
+  Shift+right-click is always the window's). A pane's menu renames, splits,
+  zooms, closes, switches where right-clicks go, and sends a kept sub-agent
+  back to its parent. A tab, a space, a machine's header and the empty window
+  have their own menus.
 - The wheel goes to the program when it takes the mouse, else walks history;
   Shift+wheel always walks history; middle click pastes.
 
@@ -110,7 +118,8 @@ them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
 
 - `keys.json` — what every key does, in the app's format.
 - `settings.json` — `theme` (`graphite`, `ink`, `moss`, `paper`,
-  `atom-one-dark`), and whether the `sidebar` and `agents` parts show.
+  `atom-one-dark`), whether the `sidebar` and `agents` parts show, and the
+  `sidebar_width`.
 
 A broken file is reported in the status line and the defaults stay, as the app
 keeps the last good version.
@@ -144,3 +153,8 @@ The desktop app's GPU window, fonts, images and Kitty graphics, its
 JavaScript mods and layouts, its update and telemetry machinery, and the OS
 window controls. Mods are trusted code with no TUI equivalent here; the
 window is one layout, customizable by theme and by which parts show.
+
+The app's own scale (its zoom, `app.zoom_*`) belongs to the terminal here:
+those commands say so rather than doing nothing. Worktrees are the app's
+`worktree` mod (its own git dialogs) and are not a command of its core;
+`space.new` in a checkout is how one is opened here.

@@ -28,8 +28,16 @@ impl App {
             // ---- spaces ------------------------------------------------
             "space.new" => {
                 let machine = action.str("machine").map(str::to_owned);
-                self.ask(Ask::NewSpace(machine), action.clone());
-                Ok(true)
+                let name = action.str("name").unwrap_or_default().to_string();
+                let folder = action.str("folder").unwrap_or_default().to_string();
+                // Given where it starts, it starts; without one, a person is
+                // asked for the folder, as the app's dialogs ask.
+                if folder.is_empty() && action.argv().is_empty() && action.str("task").is_none() {
+                    self.ask(Ask::NewSpace(machine), action.clone());
+                    return Ok(true);
+                }
+                let place = Place::NewSpace { name, folder: folder.clone(), machine: machine.clone() };
+                self.spawn_terminal(action.argv_task(), None, folder, machine, place)
             }
             "space.close" => {
                 let id = self.target_space(action.str("id"))?;
@@ -94,8 +102,15 @@ impl App {
                     None => self.target_space(None)?,
                 };
                 let name = action.str("name").unwrap_or_default().to_string();
-                self.ask(Ask::NewTab, Action::new("__tab.new").with("space", space).with("name", name));
-                Ok(true)
+                // With a program (or a folder, or a first message) it starts
+                // it; otherwise it asks what to run, as the app's dialogs do.
+                let folder = action.str("folder").map(str::to_owned).unwrap_or_default();
+                if action.argv().is_empty() && folder.is_empty() && action.str("task").is_none() {
+                    self.ask(Ask::NewTab, Action::new("__tab.new").with("space", space).with("name", name));
+                    return Ok(true);
+                }
+                let machine = self.ws.space_by_id(&space).and_then(|s| s.machine.clone());
+                self.spawn_terminal(action.argv_task(), None, folder, machine, Place::NewTab { space, name })
             }
             "tab.close" => {
                 let id = self.target_tab(action.str("id"))?;
@@ -165,6 +180,7 @@ impl App {
             "tab.settle" => {
                 let id = self.target_tab(action.str("id"))?;
                 self.ws.settle(&id, crate::app::now_ms());
+                self.save_document(self.ws.space_of_tab(&id).and_then(|s| s.machine.clone()));
                 self.open_focused();
                 Ok(true)
             }
@@ -339,15 +355,29 @@ impl App {
             "terminal.keep" => {
                 let address = action.str("terminal").ok_or("terminal.keep needs a terminal")?.to_string();
                 self.peek = None;
-                let machine = machine_of(&address).map(str::to_owned);
-                let space = self
-                    .ws
-                    .spaces
-                    .iter()
-                    .find(|s| s.machine.as_deref() == machine.as_deref())
-                    .map(|s| s.id.clone());
-                self.place_new(&address, &Place::Keep { space });
                 self.attach(&address);
+                // Beside the focused pane when asked (and the machine matches),
+                // else in a new tab, as the app's keep does.
+                let machine = machine_of(&address).map(str::to_owned);
+                let beside = match action.str("place") {
+                    Some(direction @ ("right" | "down")) => axis_of(direction).and_then(|axis| {
+                        let pane = self.ws.focused()?.id.clone();
+                        let on = self.ws.space_of_pane(&pane)?.machine.clone();
+                        (on == machine).then_some((pane, axis))
+                    }),
+                    _ => None,
+                };
+                if let Some((pane, axis)) = beside {
+                    self.place_new(&address, &Place::Split { pane, axis });
+                } else {
+                    let space = self
+                        .ws
+                        .spaces
+                        .iter()
+                        .find(|s| s.machine == machine)
+                        .map(|s| s.id.clone());
+                    self.place_new(&address, &Place::Keep { space });
+                }
                 self.ws.focus_address(&address);
                 Ok(true)
             }
@@ -553,14 +583,30 @@ impl App {
             }
             "machine.rename" => {
                 let machine = action.str("machine").ok_or("machine.rename needs a machine")?.to_string();
-                let new_name = action.str("new_name").ok_or("machine.rename needs new_name")?.to_string();
-                let tag = self.core().new_tag();
-                self.pending.insert(tag, Pending::Other);
-                self.core().call(tag, "machine.rename", json!({"machine": machine, "new_name": new_name}));
-                Ok(true)
+                match action.str("new_name") {
+                    Some(new_name) => {
+                        let tag = self.core().new_tag();
+                        self.pending.insert(tag, Pending::Other);
+                        self.core().call(tag, "machine.rename", json!({"machine": machine, "new_name": new_name}));
+                        Ok(true)
+                    }
+                    None => {
+                        let hint = format!("A new name for {machine}");
+                        self.open_prompt("Rename machine", &machine.clone(), &hint, Ask::Rename(Rename::Machine(machine)));
+                        Ok(true)
+                    }
+                }
             }
             "machine.rm" => {
                 let machine = action.str("machine").ok_or("machine.rm needs a machine")?.to_string();
+                if action.bool("confirmed") != Some(true) {
+                    self.confirm(
+                        &format!("Forget the machine {machine}?"),
+                        "Its terminals keep running there; this core stops reaching them.",
+                        Action::new("machine.rm").with("machine", machine).with("confirmed", true),
+                    );
+                    return Ok(true);
+                }
                 let tag = self.core().new_tag();
                 self.pending.insert(tag, Pending::Other);
                 self.core().call(tag, "machine.rm", json!({"machine": machine}));
@@ -598,7 +644,12 @@ impl App {
                 self.theme = name;
                 Ok(true)
             }
-            "app.zoom_in" | "app.zoom_out" | "app.zoom_reset" => Ok(false),
+            "app.zoom_in" | "app.zoom_out" | "app.zoom_reset" => {
+                // The app scales its own text; here the text is the terminal's,
+                // so the window says whose job it is rather than doing nothing.
+                self.notice = Some("the size is your terminal's: zoom it there".into());
+                Ok(true)
+            }
             "layout.toggle" => {
                 match action.str("id") {
                     Some("sidebar") => self.sidebar_open = !self.sidebar_open,
@@ -1063,6 +1114,7 @@ impl App {
             Ask::Rename(Rename::Space(_)) => ("Rename space".into(), String::new(), "Empty goes back to its folder's name".into()),
             Ask::Rename(Rename::Tab(_)) => ("Rename tab".into(), String::new(), "Empty goes back to its number".into()),
             Ask::Rename(Rename::Pane(_)) => ("Rename pane".into(), String::new(), "Empty makes it unnamed".into()),
+            Ask::Rename(Rename::Machine(_)) => ("Rename machine".into(), String::new(), "The new name here".into()),
             Ask::TerminalOpen => ("New terminal".into(), String::new(), "A command, or empty for a shell".into()),
             Ask::Command(name) => (name.to_string(), String::new(), "Arguments".into()),
         };
@@ -1135,6 +1187,16 @@ impl App {
             Ask::Rename(Rename::Space(id)) => self.rename_space(id, &line).map(|_| ()),
             Ask::Rename(Rename::Tab(id)) => self.rename_tab(id, &line).map(|_| ()),
             Ask::Rename(Rename::Pane(id)) => self.rename_pane(id, &line).map(|_| ()),
+            Ask::Rename(Rename::Machine(name)) => {
+                if line.is_empty() {
+                    self.prompt = Some(Prompt { error: Some("a machine needs a name".into()), ..prompt });
+                    return true;
+                }
+                let tag = self.core().new_tag();
+                self.pending.insert(tag, Pending::Other);
+                self.core().call(tag, "machine.rename", json!({"machine": name, "new_name": line}));
+                Ok(())
+            }
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());
                 let space = self.ws.active.clone().unwrap_or_default();
@@ -1243,6 +1305,22 @@ pub(crate) fn read_clipboard() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_machine_asks_first_and_a_rename_asks_for_a_name() {
+        let mut app = App::new();
+        app.run_action(Action::new("machine.rm").with("machine", "box"));
+        let confirm = app.confirm.as_ref().expect("the question");
+        assert!(confirm.title.contains("box"), "{}", confirm.title);
+        assert_eq!(confirm.yes.name, "machine.rm");
+        assert_eq!(confirm.yes.str("machine"), Some("box"));
+        assert_eq!(confirm.yes.bool("confirmed"), Some(true), "yes runs it confirmed");
+        // A rename with no new name opens the field, as the app's does.
+        let mut app = App::new();
+        app.run_action(Action::new("machine.rename").with("machine", "box"));
+        let prompt = app.prompt.as_ref().expect("the field");
+        assert!(matches!(prompt.kind, Ask::Rename(Rename::Machine(_))));
+    }
 
     #[test]
     fn a_typed_folder_is_checked_before_a_space_starts_in_it() {

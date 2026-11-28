@@ -106,6 +106,26 @@ impl Terminal {
         }
     }
 
+    /// A sub-agent's word in the tree: it reports to its parent, not to the
+    /// person, so it is never done (`done` reads idle); an error needs you,
+    /// as a block does.
+    pub fn kid_word(&self) -> &'static str {
+        match self.state.as_str() {
+            "blocked" | "error" => "blocked",
+            "working" => "working",
+            _ => "idle",
+        }
+    }
+
+    /// A sub-agent's rank, from `kid_word`.
+    pub fn kid_priority(&self) -> u8 {
+        match self.kid_word() {
+            "blocked" => 4,
+            "working" => 2,
+            _ => 1,
+        }
+    }
+
     /// The priority the agents list sorts by: blocked > done > working > idle.
     pub fn priority(&self) -> u8 {
         match self.attention() {
@@ -307,20 +327,27 @@ impl Model {
         agents
     }
 
-    /// The live children of `address`, depth first.
-    pub fn children(&self, address: &str) -> Vec<&Terminal> {
-        let mut out = Vec::new();
-        let mut stack = vec![address.to_string()];
-        while let Some(parent) = stack.pop() {
+    /// The live children of `address`, depth first, each with its depth so a
+    /// tree draws them under their parent.
+    pub fn children(&self, address: &str) -> Vec<(&Terminal, usize)> {
+        fn walk<'a>(model: &'a Model, parent: &str, depth: usize, out: &mut Vec<(&'a Terminal, usize)>) {
             let mut kids: Vec<&Terminal> =
-                self.terminals.values().filter(|t| t.live && t.parent.as_deref() == Some(parent.as_str())).collect();
+                model.terminals.values().filter(|t| t.live && t.parent.as_deref() == Some(parent)).collect();
             kids.sort_by_key(|t| t.address.clone());
-            for kid in &kids {
-                out.push(*kid);
-                stack.push(kid.address.clone());
+            for kid in kids {
+                out.push((kid, depth));
+                walk(model, &kid.address, depth + 1, out);
             }
         }
+        let mut out = Vec::new();
+        walk(self, address, 1, &mut out);
         out
+    }
+
+    /// Whether an agent is shown under a parent in the sidebar: it has a
+    /// parent, and no pane of its own (`ws.pane_of` says none).
+    pub fn is_sub_agent(&self, ws: &Workspace, terminal: &Terminal) -> bool {
+        terminal.parent.is_some() && ws.pane_of(&terminal.address).is_none()
     }
 
     /// A machine's record, or this computer's when None.
@@ -535,7 +562,48 @@ mod tests {
         let mut m = Model::default();
         m.terminals.insert("t1".into(), terminal("t1", "working", 1));
         m.terminals.insert("t2".into(), kid);
-        assert_eq!(m.children("t1").iter().map(|t| t.address.as_str()).collect::<Vec<_>>(), ["t2"]);
+        assert_eq!(m.children("t1").iter().map(|(t, _)| t.address.as_str()).collect::<Vec<_>>(), ["t2"]);
+    }
+
+    #[test]
+    fn a_sub_agents_tree_is_depth_first_with_its_depth() {
+        let mut kid = terminal("t2", "working", 1);
+        kid.parent = Some("t1".into());
+        let mut grandchild = terminal("t3", "working", 1);
+        grandchild.parent = Some("t2".into());
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), terminal("t1", "working", 1));
+        m.terminals.insert("t2".into(), kid);
+        m.terminals.insert("t3".into(), grandchild);
+        let tree: Vec<(&str, usize)> = m.children("t1").iter().map(|(t, d)| (t.address.as_str(), *d)).collect();
+        assert_eq!(tree, [("t2", 1), ("t3", 2)], "a child, then its child, each one deeper");
+    }
+
+    #[test]
+    fn a_sub_agent_is_never_done() {
+        // It reports to its parent: a done reads idle in the tree, an error
+        // needs you as a block does.
+        let mut done = terminal("t2", "done", 1);
+        done.parent = Some("t1".into());
+        assert_eq!(done.attention(), "done", "on its own, a done is done");
+        assert_eq!(done.kid_word(), "idle", "under its parent, it isn't");
+        let mut error = terminal("t3", "error", 1);
+        error.parent = Some("t1".into());
+        assert_eq!(error.kid_word(), "blocked");
+        assert!(error.kid_priority() > done.kid_priority());
+    }
+
+    #[test]
+    fn a_sub_agent_with_a_pane_is_not_shown_under_its_parent() {
+        let mut kid = terminal("t2", "working", 1);
+        kid.parent = Some("t1".into());
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), terminal("t1", "working", 1));
+        m.terminals.insert("t2".into(), kid.clone());
+        let mut ws = ws_with(&["t1", "t2"]);
+        assert!(!m.is_sub_agent(&ws, &kid), "it has a pane of its own");
+        ws = ws_with(&["t1"]);
+        assert!(m.is_sub_agent(&ws, &kid), "with no pane, it shows under its parent");
     }
 
     #[test]

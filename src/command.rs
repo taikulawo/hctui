@@ -29,7 +29,10 @@ pub const COMMANDS: &[Command] = &[
         ("task", false, "A first message for that agent"),
         ("focus", false, "false keeps the shown space and tab"),
     ]),
-    cmd("space.close", "Close a space and end its terminals.", &[("id", false, "Default: the shown one")]),
+    cmd("space.close", "Close a space and end its terminals; asks first unless confirmed.", &[
+        ("id", false, "Default: the shown one"),
+        ("confirmed", false, "true skips the question"),
+    ]),
     cmd("space.rename", "Rename a space; empty goes back to its folder's name.", &[
         ("id", false, "Default: the shown one"),
         ("name", false, "The new name"),
@@ -254,6 +257,16 @@ impl Action {
             _ => Vec::new(),
         }
     }
+
+    /// The program with its first message as its last argument, as the app's
+    /// `task` does for an agent started from a dialog.
+    pub fn argv_task(&self) -> Vec<String> {
+        let mut argv = self.argv();
+        if let Some(task) = self.str("task").map(str::trim).filter(|t| !t.is_empty()) {
+            argv.push(task.to_string());
+        }
+        argv
+    }
 }
 
 /// The keys the window binds to commands, as the app's default `keys.json`
@@ -295,6 +308,20 @@ mod tests {
                 assert_ne!(c.name, other.name, "one command per name");
             }
         }
+    }
+
+    #[test]
+    fn a_task_rides_on_the_argv_as_its_last_argument() {
+        let action = Action::new("tab.new")
+            .with("argv", serde_json::json!(["claude"]))
+            .with("task", "review src/main.rs");
+        assert_eq!(action.argv_task(), ["claude", "review src/main.rs"]);
+        assert_eq!(Action::new("tab.new").argv_task(), Vec::<String>::new(), "no task, no argv");
+        assert_eq!(
+            Action::new("tab.new").with("argv", serde_json::json!(["codex"])).with("task", "  ").argv_task(),
+            ["codex"],
+            "a blank task adds nothing"
+        );
     }
 
     #[test]

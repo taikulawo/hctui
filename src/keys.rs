@@ -466,6 +466,12 @@ impl App {
                     _ => {}
                 }
             }
+            KeyCode::Char(' ') => {
+                // Space on an agent folds its sub-agents away or back.
+                if let Some(Hit::AgentRow(address)) = self.sidebar_cursor.clone() {
+                    self.toggle_folded_agent(&address);
+                }
+            }
             _ => {}
         }
         true
@@ -569,7 +575,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
             MouseEventKind::Up(MouseButton::Left) => self.drag_end(),
-            MouseEventKind::Down(MouseButton::Right) => self.right_click(ev.column, ev.row),
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(ev.column, ev.row, mods),
             MouseEventKind::Down(MouseButton::Middle) => self.paste_from_primary(),
             _ => false,
         }
@@ -725,6 +731,7 @@ impl App {
                 self.focus = Focus::Pane;
                 true
             }
+            Some(Hit::FoldAgent(address)) => self.toggle_folded_agent(&address),
             Some(Hit::AgentsTab) => {
                 let left = self.hit(Hit::AgentsTab, x, y).is_some_and(|r| x < r.x + 8);
                 self.focus = if left { Focus::Sidebar } else { Focus::Agents };
@@ -783,6 +790,14 @@ impl App {
         }
     }
 
+    /// Folds an agent's sub-agents away, or back.
+    pub(crate) fn toggle_folded_agent(&mut self, address: &str) -> bool {
+        if !self.folded_agents.remove(address) {
+            self.folded_agents.insert(address.into());
+        }
+        true
+    }
+
     fn toggle_machine(&mut self, machine: Option<String>) -> bool {
         let key = machine.unwrap_or_default();
         if !self.folded.remove(&key) {
@@ -793,12 +808,26 @@ impl App {
 
     /// A right-click: the pane header's menu, or the terminal's own menu when
     /// the program asked for the mouse (Shift+right-click is always ours).
-    fn right_click(&mut self, x: u16, y: u16) -> bool {
-        let shift = false;
-        let _ = shift;
+    fn right_click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        // A machine's header: reconnect, rename or forget it.
+        if let Some(Hit::MachineHeader(machine)) = self.at(x, y)
+            && let Some(name) = machine
+        {
+            let items = vec![
+                ("Connect now".to_string(), Action::new("machine.connect").with("machine", name.clone())),
+                ("Rename".to_string(), Action::new("machine.rename").with("machine", name.clone())),
+                ("Forget".to_string(), Action::new("machine.rm").with("machine", name.clone())),
+            ];
+            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            self.menu = Some(crate::app::Menu { title: name, items, pick: 0, at });
+            return true;
+        }
         if let Some(pane) = self.pane_at(x, y) {
             let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
-            let takes_mouse = address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
+            // Shift+right-click is always the window's, as the app says: the
+            // program's menu is for a plain right-click only.
+            let takes_mouse = !mods.shift
+                && address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
             if takes_mouse
                 && let (Some(address), Some(area)) = (
                     address.clone(),
@@ -820,18 +849,71 @@ impl App {
             self.open_pane_menu(&pane, x, y);
             return true;
         }
+        // A tab: rename, a new tab beside it, or close.
+        if let Some(Hit::Tab(id)) = self.at(x, y) {
+            let space = self.ws.space_of_tab(&id).map(|s| s.id.clone());
+            let items = vec![
+                ("Rename".to_string(), Action::new("tab.rename").with("id", id.clone())),
+                ("New tab".to_string(), Action::new("tab.new").with("space", space.unwrap_or_default())),
+                ("Close".to_string(), Action::new("tab.close").with("id", id)),
+            ];
+            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            self.menu = Some(crate::app::Menu { title: "Tab".into(), items, pick: 0, at });
+            return true;
+        }
+        // A space: rename, or close.
+        if let Some(Hit::Space(id)) = self.at(x, y) {
+            let items = vec![
+                ("Rename".to_string(), Action::new("space.rename").with("id", id.clone())),
+                ("Close".to_string(), Action::new("space.close").with("id", id)),
+            ];
+            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            self.menu = Some(crate::app::Menu { title: "Space".into(), items, pick: 0, at });
+            return true;
+        }
+        // A pane's header: the pane's own menu, as its body has.
+        if let Some(Hit::PaneHeader(pane)) = self.at(x, y) {
+            self.open_pane_menu(&pane, x, y);
+            return true;
+        }
+        // The window itself: a new space, the keys, a theme.
+        if self.at(x, y).is_none() {
+            let items = vec![
+                ("New space".to_string(), Action::new("space.new")),
+                ("Keybinds".to_string(), Action::new("app.help")),
+                ("Theme: graphite".to_string(), Action::new("app.theme").with("name", "graphite")),
+                ("Theme: ink".to_string(), Action::new("app.theme").with("name", "ink")),
+                ("Theme: moss".to_string(), Action::new("app.theme").with("name", "moss")),
+                ("Theme: atom one dark".to_string(), Action::new("app.theme").with("name", "atom-one-dark")),
+            ];
+            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 24, height: items.len() as u16 + 2 };
+            self.menu = Some(crate::app::Menu { title: "Herdr".into(), items, pick: 0, at });
+            return true;
+        }
         false
     }
 
     fn open_pane_menu(&mut self, pane: &str, x: u16, y: u16) {
-        let items = vec![
+        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(pane)).map(|p| p.terminal.clone());
+        let mut items = vec![
             ("Rename".to_string(), Action::new("pane.rename").with("pane", pane)),
             ("Split right".to_string(), Action::new("pane.split").with("direction", "right").with("pane", pane)),
             ("Split down".to_string(), Action::new("pane.split").with("direction", "down").with("pane", pane)),
             ("Zoom".to_string(), Action::new("pane.zoom").with("pane", pane)),
-            ("Close pane".to_string(), Action::new("pane.close").with("pane", pane)),
         ];
-        let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+        if let Some(term) = address.as_ref().and_then(|a| self.model.terminals.get(a)) {
+            // The app's menu switches where right-clicks go, and sends a kept
+            // sub-agent back under its parent, still running.
+            let to_program = term.labels.get("herdr.right-click").is_some_and(|v| v == "program");
+            let label = if to_program { "Use Herdr right-click menu" } else { "Send right-clicks to pane" };
+            let to = if to_program { "menu" } else { "program" };
+            items.push((label.to_string(), Action::new("terminal.right_click").with("terminal", term.address.clone()).with("to", to)));
+            if let Some(parent) = term.parent.as_ref().and_then(|p| self.model.terminals.get(p)) {
+                items.push((format!("Send back to {}", parent.display()), Action::new("terminal.park").with("terminal", term.address.clone())));
+            }
+        }
+        items.push(("Close pane".to_string(), Action::new("pane.close").with("pane", pane)));
+        let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 30, height: items.len() as u16 + 2 };
         self.menu = Some(crate::app::Menu { title: "Pane".into(), items, pick: 0, at });
     }
 

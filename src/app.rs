@@ -40,6 +40,8 @@ pub enum Hit {
     AgentRow(String),
     /// A sub-agent's row under its parent.
     SubRow(String),
+    /// An agent's fold chevron: folds its sub-agents away or back.
+    FoldAgent(String),
     Tab(String),
     /// A pane by its id.
     Pane(String),
@@ -182,6 +184,7 @@ pub enum Rename {
     Space(String),
     Tab(String),
     Pane(String),
+    Machine(String),
 }
 
 /// The dialog on screen: what it asks, the field, and why the last Enter
@@ -302,6 +305,8 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// The right-hand panel: none, Files or Changes.
     pub panel: Panel,
+    /// Agents whose sub-agents are folded away, by address.
+    pub folded_agents: std::collections::BTreeSet<String>,
     /// The terminal whose find bar is open, and its state.
     pub find: Option<(String, Find)>,
     /// The sidebar's rows as last drawn, top to bottom: what ↑↓ walk.
@@ -397,6 +402,7 @@ impl App {
             peek: None,
             confirm: None,
             panel: Panel::None,
+            folded_agents: std::collections::BTreeSet::new(),
             find: None,
             sidebar_rows: Vec::new(),
             help: false,
