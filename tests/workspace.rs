@@ -359,3 +359,56 @@ fn the_terminal_find_and_peek_do_not_reach_the_program() {
     assert_eq!(window.app.focus, Focus::Pane);
     let _ = json!(null);
 }
+
+#[test]
+fn a_space_row_marks_an_agent_that_needs_you() {
+    let session = Session::new();
+    // A program that reports a block: the space it lives in says so.
+    let address = session.run(&["sh", "-c", "printf '\\033]7501;state=blocked:app=claude\\033\\\\'; sleep 60"]);
+    common::wait_until("the block to report", || session.json(&["get", &address])["status"]["state"] == "blocked");
+    let mut window = Window::open(&session);
+    window.until("the block to reach the window", |w| {
+        w.app.model.terminals.get(&address).is_some_and(|t| t.attention() == "blocked")
+    });
+    window.draw();
+    let space = window.app.ws.spaces.first().expect("a space");
+    assert_eq!(window.app.model.space_status(space), Some("blocked"));
+    // The row draws its status dot at the right, not the agent's row only.
+    let row = window.row(0);
+    let _ = row;
+    let space_row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| r.y).expect("the space row");
+    assert!(window.row(space_row).trim_end().ends_with('●'), "the space row has its status mark: {:?}", window.row(space_row));
+}
+
+#[test]
+fn a_remote_agents_row_names_its_machine() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    // A terminal the model records as living on a machine: its agent row
+    // shows the machine's name where there is room.
+    let address = "vps/t7".to_string();
+    let t = herdr_tui::model::Terminal {
+        address: address.clone(),
+        agent: "claude".into(),
+        state: "working".into(),
+        live: true,
+        ..Default::default()
+    };
+    window.app.model.terminals.insert(address.clone(), t);
+    // A space on that machine, with the agent in it.
+    let pane = herdr_tui::layout::Pane { id: "p9".into(), terminal: address.clone(), size: Default::default(), name: String::new() };
+    let space = herdr_tui::workspace::Space::new("sp9", "remote", "/repo", Some("vps".into()), herdr_tui::workspace::Tab::new("tb9", "", pane));
+    window.app.ws.add_space(space);
+    let mut agents = herdr_tui::app::App::new();
+    agents.model = window.app.model.clone();
+    agents.ws = window.app.ws.clone();
+    agents.agents_view = true;
+    let backend = ratatui::backend::TestBackend::new(140, 40);
+    let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+    terminal.draw(|f| herdr_tui::ui::draw(f, &mut agents)).expect("draws");
+    let buffer = terminal.backend().buffer();
+    let screen: String = (0..40).map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    assert!(screen.contains("vps"), "the machine is named on the row: {screen}");
+}

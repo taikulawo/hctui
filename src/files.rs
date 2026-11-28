@@ -169,6 +169,89 @@ pub fn apply_numstat(changes: &mut [Change], stdout: &str) {
     }
 }
 
+/// One line of a diff as the panel shows it: the old and new line numbers in
+/// a gutter, then the line itself, and whether it is a hunk header, added,
+/// removed or context.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffLine {
+    /// The old file's line number, when this line is in it.
+    pub old: Option<u32>,
+    /// The new file's line number, when this line is in it.
+    pub new: Option<u32>,
+    /// The text after the gutter, with its `+`/`-`/` ` marker.
+    pub text: String,
+}
+
+impl DiffLine {
+    /// The row's kind, for its color.
+    pub fn kind(&self) -> &'static str {
+        if self.text.starts_with("@@") {
+            "hunk"
+        } else if self.text.starts_with("+++") || self.text.starts_with("---") {
+            "header"
+        } else if self.text.starts_with('+') {
+            "added"
+        } else if self.text.starts_with('-') {
+            "removed"
+        } else {
+            "context"
+        }
+    }
+
+    /// The gutter: `old new`, each right-aligned, blank where a side has no
+    /// line (an addition's old, a removal's new).
+    pub fn gutter(&self, width: usize) -> String {
+        let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        format!("{:>width$} {:>width$} ", num(self.old), num(self.new), width = width)
+    }
+}
+
+/// A unified diff's lines with their line numbers, as the Changes panel shows
+/// them: the file headers kept, each hunk's `@@ -a,b +c,d @@` starting its
+/// numbering, and every line after it counted on the side it is in.
+pub fn diff_lines(text: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    for line in text.lines() {
+        if line.starts_with("@@") {
+            let (o, n) = hunk_start(line);
+            old = o;
+            new = n;
+            out.push(DiffLine { old: None, new: None, text: line.to_string() });
+        } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
+            out.push(DiffLine { old: None, new: None, text: line.to_string() });
+        } else if line.starts_with('+') {
+            out.push(DiffLine { old: None, new: Some(new), text: line.to_string() });
+            new += 1;
+        } else if line.starts_with('-') {
+            out.push(DiffLine { old: Some(old), new: None, text: line.to_string() });
+            old += 1;
+        } else {
+            out.push(DiffLine { old: Some(old), new: Some(new), text: line.to_string() });
+            old += 1;
+            new += 1;
+        }
+    }
+    out
+}
+
+/// A hunk header's starting lines: `@@ -a,b +c,d @@` gives `(a, c)`.
+fn hunk_start(header: &str) -> (u32, u32) {
+    let mut old = 0;
+    let mut new = 0;
+    for part in header.split_whitespace() {
+        let (Some(start), Some(number)) = (part.chars().next(), part.get(1..)) else { continue };
+        let number = number.split(',').next().unwrap_or_default();
+        let n: u32 = number.parse().unwrap_or(0);
+        match start {
+            '-' => old = n,
+            '+' => new = n,
+            _ => {}
+        }
+    }
+    (old, new)
+}
+
 /// The `machine.exec` call that runs `git` in `folder`, on `machine`.
 pub fn git_call(args: &[&str], folder: &str, machine: Option<&str>) -> (&'static str, Value) {
     let mut argv = vec!["git".to_string()];
@@ -257,6 +340,27 @@ mod tests {
         // A name with a newline survives, since the fields are NUL-separated.
         let out = parse_listing("f\0a\nb\0");
         assert_eq!(out[0].name, "a\nb");
+    }
+
+    #[test]
+    fn a_diff_numbers_its_lines_by_hunk() {
+        let text = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,4 @@\n one\n-old\n+new\n+extra\n three\n";
+        let lines = diff_lines(text);
+        let numbered: Vec<(Option<u32>, Option<u32>, &str)> =
+            lines.iter().map(|l| (l.old, l.new, l.text.as_str())).collect();
+        assert_eq!(numbered[3], (None, None, "@@ -1,3 +1,4 @@"), "the hunk header starts the numbering");
+        assert_eq!(numbered[4], (Some(1), Some(1), " one"), "context counts on both sides");
+        assert_eq!(numbered[5], (Some(2), None, "-old"), "a removal has only the old line");
+        assert_eq!(numbered[6], (None, Some(2), "+new"), "an addition has only the new line");
+        assert_eq!(numbered[7], (None, Some(3), "+extra"));
+        assert_eq!(numbered[8], (Some(3), Some(4), " three"));
+        assert_eq!(lines[3].kind(), "hunk");
+        assert_eq!(lines[5].kind(), "removed");
+        assert_eq!(lines[6].kind(), "added");
+        assert_eq!(lines[4].kind(), "context");
+        // The gutter leaves a side blank when it has no line.
+        assert_eq!(lines[5].gutter(2), " 2    ");
+        assert_eq!(lines[6].gutter(2), "    2 ");
     }
 
     #[test]

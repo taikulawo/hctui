@@ -22,11 +22,11 @@ that needs the core to know something new is a core change, not one here.
 
 | # | command | app | this window |
 |---|---------|-----|-------------|
-| 1 | `space.new` | name, folder, tab, argv, task, machine, focus | **done**; add `focus:false` and the machine default (focused space's machine for keys/clicks, this computer for scripts) |
+| 1 | `space.new` | name, folder, tab, argv, task, machine, focus | **done**, `focus:false` included; the machine default (focused space's machine for keys/clicks, this computer for scripts) |
 | 2 | `space.close` | id, confirmed | **done** |
 | 3 | `space.rename` | id, name | **done** |
 | 4 | `space.move` | id, index | **done** |
-| 5 | `tab.new` | name, space, folder, argv, task, mod, props, focus | **done**; add `focus:false`; `mod`/`props` are **desktop** (mods) |
+| 5 | `tab.new` | name, space, folder, argv, task, mod, props, focus | **done**, `focus:false` included; `mod`/`props` are **desktop** (mods) |
 | 6 | `tab.close` | id, confirmed | **done**; add `confirmed` |
 | 7 | `tab.rename` | id, name | **done** |
 | 8 | `tab.move` | id, index, by | **done** |
@@ -53,9 +53,9 @@ that needs the core to know something new is a core change, not one here.
 | 29 | `pane.resize` | direction, pane, px | **done** (weights, not px) |
 | 30 | `pane.swap` | direction, pane, target | **done** |
 | 31 | `terminal.peek` | terminal | **done**; keep-space rule and "go to" |
-| 32 | `terminal.show` | terminal, pane | **done**; no terminal = back |
+| 32 | `terminal.show` | terminal, pane | **done**; no terminal = back to the pane's own |
 | 33 | `terminal.select_all` | terminal | **done** |
-| 34 | `terminal.select` | terminal, at, to, mode | **done**; `mode` word/line |
+| 34 | `terminal.select` | terminal, at, to, mode | **done**; `mode` cell/word/line |
 | 35 | `terminal.adjust_selection` | terminal, direction | **done** |
 | 36 | `terminal.clear_selection` | terminal | **done** |
 | 37 | `terminal.copy` | — | **done** |
@@ -173,16 +173,16 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 | double-click a tab | rename | **done** |
 | wheel over the tab bar | previous / next tab | **done** |
 | ctrl-click a terminal address | peek at it | **done** |
-| ctrl-click a URL / file path | open with the system | **done** (URLs; file paths **todo**) |
-| hover an agent row | pin / unpin button | **todo** |
+| ctrl-click a URL / file path | open with the system | **done** |
+| hover an agent row | pin / unpin button | **done** |
 | agents header sort button | pick priority / grouped | **done** |
-| picker rows, ctrl+d | go / close a tab | **todo** |
-| new-menu rows, 1..9 | start a terminal or agent | **todo** |
-| Files `←` | back from a preview | **todo** |
-| Changes file row, Commit | diff, commit | **todo** |
-| help: type to filter | filter the key list | **todo** |
+| picker rows, ctrl+d | go / close a tab | **done** |
+| new-menu rows, 1..9 | start an installed agent | **done** |
+| Files `←` | back from a preview | **done** |
+| Changes file row, Commit | diff, commit | **done** |
+| help: type to filter | filter the key list | **done** |
 | peek ↗ keep / go, ✕ | keep a tab / focus / close | **done** (keep, close); add go-to |
-| machine header click | fold; login guidance; reconnect a rebuilt machine | **done** (fold); add login/reconnect |
+| machine header click | fold; login guidance; reconnect a rebuilt machine | **done** (fold, login hint); reconnect **todo** |
 
 ---
 
@@ -199,7 +199,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 ### 4.2 Spaces (`spaces` mod)
 - One row per space: stable color avatar with the name's leading emoji or
   letter, name, and — only when unusual — repo · branch and ↑ahead ↓behind.
-  **todo**: stable colors, emoji avatar, git tail.
+  **done**: a stable color from the space's id, an emoji avatar; the git tail is **todo**.
 - Worktrees nest under their main checkout, moved with `space.move`.
   **todo** (the checkout itself is done, see 4.14; the nesting is not).
 - Grouped by machine once there is more than one: header with monitor/server
@@ -208,17 +208,17 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   machine whose programs stop at logout warns; a rebuilt/replaced machine
   offers Connect. **todo** (the group exists; the rest is todo).
 - Empty state: `+ New space` under the last space — **done**.
-- Drag to reorder — **todo**.
-- Space status shows only when something needs you (● blocked/done, · else)
-  in the rail — **todo** (a status glyph on the row).
+- Drag to reorder — **done**.
+- Space status shows only when something needs you (● blocked/done) —
+  **done** (a dot at the row's right).
 - Right-click: Rename, New/Open/Remove worktree (in git), Close — **done**.
 - The active space scrolls into view — **todo** (the TUI draws only what fits).
 
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
 - A row per agent: program icon, name, space (and detail when needed), the
   machine for a remote agent, age since the state changed, status mark.
-  **done** (glyph, name, age, status); **todo**: machine name, the
-  space · detail label, program icons beyond the glyph set.
+  **done** (glyph, name, age, status, a remote agent's machine); **todo**:
+  the space · detail label, program icons beyond the glyph set.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
 - Order: **Priority** (sections *Needs you*, *Done*, *Working*, *Idle*) or
@@ -232,15 +232,14 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   a kept child (one with a pane) shows once, in the tree, unless pinned —
   **done** (tree, fold count, urgency, never-done, kept-once).
 - Click a row: focus its pane, or peek a terminal with no pane — **done**.
-- Empty state: "No agent status yet…" — **todo**.
+- Empty state: "no agent status yet" — **done**.
 
 ### 4.4 Tabs (`tabs` mod)
 - A pill per tab: program icon, name, spinner/dot, `Z` when zoomed, `×` on
   the open one — **done** except the live name and the zoom marker.
-- An unnamed tab follows its lead agent's live title — **todo**.
-- A tab's status is its most urgent agent across its panes — **todo**
-  (currently the first terminal's).
-- Drag to reorder, double-click to rename, wheel switches tabs — **todo**.
+- An unnamed tab follows its lead agent's live title — **done**.
+- A tab's status is its most urgent agent across its panes — **done**.
+- Drag to reorder, double-click to rename, wheel switches tabs — **done**.
 - Right-click: Rename, New tab, Close — **done**.
 - `+` opens the new menu (see 4.5) — **done**.
 - Files / Changes buttons, remembered per space — **done** buttons; **todo**
@@ -255,8 +254,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 ### 4.6 Pane header (`pane` mod)
 - Program icon, name (pane name, else program, else title), folder (`~`
   shortened), status spinner / "Needs you" / done dot, and on hover the four
-  buttons (split right, split down, zoom/unzoom, close) — **done** (always
-  shown; folder is not `~`-shortened — **todo**).
+  buttons (split right, split down, zoom/unzoom, close) — **done** (the
+  buttons are always shown; the folder is `~`-shortened).
 
 ### 4.7 Picker (`picker` mod, go to)
 - A search field; spaces with something that needs you first (blocked
@@ -276,7 +275,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   Send back to <parent>, Close pane — **done**; add shortcut hints (**todo**).
 - Tab: Rename, New tab, Close — **done**.
 - Space: Rename, New worktree, Open worktree, Remove worktree, Close —
-  **todo** worktrees.
+  **done**.
 - Window: New space, Keybinds, Theme graphite / ink / moss / atom-one-dark —
   **done**.
 
@@ -284,7 +283,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - A lazy tree of the focused pane's folder, read on its machine; folders
   first; `.git` hidden; click a folder to expand, a file to preview; git
   status marks A/M/D/U on files. **done** (tree, preview, folders-first, git
-  marks); **todo**: a `←` back button, the binary check and the limit notice.
+  marks, a `←` back); **todo**: the binary check and the limit notice.
 
 ### 4.11 Changes panel (`changes` mod)
 - Header: "Changes", N files, +added / −deleted totals. **done**.
@@ -293,7 +292,8 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   horizontal scroll, "Select a file to view its changes", 1,000-file limit.
 - A commit message field and a Commit button (`git add -A` then
   `git commit -m`), with the failure shown. **done** (`panel.commit`, a
-  message prompt); **todo**: the line-number gutter and hunk headers.
+  message prompt and a Commit button); **done**: the line-number gutter and
+  hunk headers.
 
 ### 4.12 Help (`help` mod)
 - The keys from `keys.json`, each with its action spelled out; a filter;
@@ -306,7 +306,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   machine needs a password, a host key or herdr-core installed; polls until
   it appears; warns when its programs stop at logout (with the
   `loginctl enable-linger` command and Copy); notes a Mac's permission prompt.
-  **todo** (the TUI asks for a target only).
+  **done** as a target prompt; the ssh-config picker is **todo**.
 
 ### 4.14 Worktree (`worktree` mod)
 - New worktree: a branch name → `git worktree add` under
@@ -345,7 +345,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 - Look (theme, fonts, zoom), Alerts (sounds), Updates, Machines, Privacy
   (telemetry), plus a release-notes view. Here: a dialog with Look (theme),
   Alerts (sounds), Machines (the list with its actions) and Privacy (this
-  window sends nothing); fonts/zoom/updates are **desktop**. **todo**.
+  window sends nothing); fonts/zoom/updates are **desktop**. **done**.
 
 ### 4.20 Welcome / What's new / Feedback (`frame/*`)
 - First-run tour, release notes, a feedback composer. **desktop** (vendor
@@ -366,18 +366,18 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 | seen: looking writes `herdr.seen=<turn>`, raise-only, once per turn | yes | **done** |
 | pinned: `herdr.pinned=1`, shared, ends with the terminal | yes | **done** |
 | sub-agent parent/child from the core | yes | **done** |
-| a space's/tab's status is its most urgent agent | yes | **done** (tabs); a space's row status is **todo** |
+| a space's/tab's status is its most urgent agent | yes | **done** |
 | closing the last tab closes the space | yes | **done** |
 | a program exiting closes its pane | core | **done** (adoption/reconcile) |
 | kept panes come back in their last folders after a restart | core | **done** (core's keep) |
 | OSC 7577 resume | core | **done** (core) |
 | OSC 52 copy | yes | **done** |
-| ctrl-click address → peek; URL/file → system open | yes | **todo** |
+| ctrl-click address → peek; URL/file → system open | yes | **done** |
 | recent spaces (closed ones, to reopen) | yes | **todo** |
 | agent navigation order published by the list | yes | **done** (same order the sidebar uses) |
 | pin migration for terminals started elsewhere | yes | n/a (no local pin store) |
-| `herdr-app ls` / `status` / `commands` / `do` / `shot` / `check` | CLI | **todo** `commands`; the rest are **desktop** (a window's pixels, a mod's check) or need a running window (`do`) |
-| escape hatch `ctrl-alt-shift-escape` → `app.reset` | yes | **todo** |
+| `herdr-app commands` (list every command) | CLI | **done** (`--commands`); `ls`/`status`/`do`/`shot`/`check` are **desktop** or need a running window |
+| escape hatch `ctrl-alt-shift-escape` → `app.reset` | yes | **done** |
 | a broken `keys.json`/`settings.json` keeps the last good one and says why | yes | **done** |
 | telemetry | opt-out | **desktop** (this window sends nothing) |
 

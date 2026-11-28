@@ -106,6 +106,12 @@ pub enum Hit {
     FileEntry(String, bool),
     /// A row of the Changes panel.
     ChangeEntry(String),
+    /// The Changes panel's commit message field.
+    CommitField,
+    /// The Changes panel's Commit button.
+    CommitButton,
+    /// The Files panel's `←` back from an open folder or a preview.
+    FilesBack,
     /// A click on the peek's "keep" button.
     PeekKeep,
     PeekClose,
@@ -191,10 +197,10 @@ pub(crate) enum Pending {
 /// Where a terminal being started goes once the core names it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Place {
-    /// A new space, then a new tab in it.
-    NewSpace { name: String, folder: String, machine: Option<String> },
-    /// A new tab in this space.
-    NewTab { space: String, name: String },
+    /// A new space, then a new tab in it. `focus` false keeps the shown one.
+    NewSpace { name: String, folder: String, machine: Option<String>, focus: bool },
+    /// A new tab in this space. `focus` false adds it last without showing it.
+    NewTab { space: String, name: String, focus: bool },
     /// Beside this pane in its tab.
     Split { pane: String, axis: Axis },
     /// A tab in the space on the terminal's machine: a kept sub-agent.
@@ -476,6 +482,9 @@ pub struct App {
     /// A selection a command made (not a drag), with its anchor and moving
     /// end in grid coordinates, so it can be walked with `terminal.adjust_selection`.
     pub selection_grid: Option<((i32, u16), (i32, u16))>,
+    /// The mode the command-made selection was marked in: `cell`, `word` or
+    /// `line`, kept so `terminal.adjust_selection` re-marks it the same way.
+    pub selection_mode: String,
     /// The divider being dragged: (tab, index), and the pixel it started at.
     pub divider_drag: Option<(String, usize, u16)>,
     /// A pane being dragged by its header, and the point it was picked up at:
@@ -496,6 +505,9 @@ pub struct App {
     pub tab_drag: Option<String>,
     /// A space picked up by a press, to reorder within its machine.
     pub space_drag: Option<String>,
+    /// A pane shown another terminal by `terminal.show`: the one it had, to
+    /// go back to.
+    pub showing: HashMap<String, String>,
     /// A document write is in flight, per machine: an edit made meanwhile
     /// waits for its answer rather than racing it.
     writing: BTreeMap<Option<String>, bool>,
@@ -585,6 +597,7 @@ impl App {
             drag: None,
             selection: None,
             selection_grid: None,
+            selection_mode: "cell".to_string(),
             divider_drag: None,
             pane_drag: None,
             seen_owed: HashMap::new(),
@@ -594,6 +607,7 @@ impl App {
             last_press: None,
             tab_drag: None,
             space_drag: None,
+            showing: HashMap::new(),
             writing: BTreeMap::new(),
             write_again: BTreeMap::new(),
             theme: "graphite".into(),
@@ -1101,7 +1115,15 @@ impl App {
                         self.model.terminals.insert(address.clone(), t);
                         self.place_new(&address, &place);
                         self.attach(&address);
-                        self.ws.focus_address(&address);
+                        // A place made without focus is shown when a person
+                        // asks for it; taking the window would be a surprise.
+                        let focus = match &place {
+                            Place::NewSpace { focus, .. } | Place::NewTab { focus, .. } => *focus,
+                            Place::Split { .. } | Place::Keep { .. } => true,
+                        };
+                        if focus {
+                            self.ws.focus_address(&address);
+                        }
                     }
                     true
                 }
@@ -1311,7 +1333,7 @@ impl App {
                 }
                 // The `worktree add` finished: open a space there.
                 if result["code"].as_i64() == Some(0) {
-                    let place = Place::NewSpace { name: String::new(), folder: path.clone(), machine: machine.clone() };
+                    let place = Place::NewSpace { name: String::new(), folder: path.clone(), machine: machine.clone(), focus: true };
                     let _ = self.spawn_terminal(Vec::new(), None, path, machine, place);
                 } else {
                     self.notice = Some(format!("worktree add failed: {}", crate::files::exec_text(&result).trim()));
@@ -1535,20 +1557,25 @@ impl App {
         let cwd = self.model.terminals.get(address).map(|t| t.cwd.clone()).unwrap_or_default();
         let pane = Pane { id: crate::model::fresh_id("p"), terminal: address.into(), size: Default::default(), name: String::new() };
         match place.clone() {
-            Place::NewSpace { name, folder, machine: on } => {
+            Place::NewSpace { name, folder, machine: on, focus } => {
                 let folder = if cwd.is_empty() { folder } else { cwd };
                 let tab = Tab::new(&crate::model::fresh_id("tb"), "", pane);
                 let space = Space::new(&crate::model::fresh_id("sp"), &name, &folder, on.clone(), tab);
+                let id = space.id.clone();
                 self.ws.add_space(space);
-                self.ws.active = self.ws.spaces.last().map(|s| s.id.clone());
+                if focus {
+                    self.ws.active = Some(id);
+                }
                 self.save_document(on.or(machine));
             }
-            Place::NewTab { space, name } => {
+            Place::NewTab { space, name, focus } => {
                 let tab = Tab::new(&crate::model::fresh_id("tb"), &name, pane);
                 let tab_id = tab.id.clone();
                 if let Some(space) = self.ws.space_by_id_mut(&space) {
                     space.tabs.push(tab);
-                    space.active = Some(tab_id);
+                    if focus {
+                        space.active = Some(tab_id);
+                    }
                 }
                 self.save_document(machine);
             }

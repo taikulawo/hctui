@@ -520,22 +520,22 @@ impl Terminal {
     /// Marks a selection between two grid points, and returns the screen-cell
     /// range it is drawn as now (None when it is scrolled out of view).
     pub fn select_grid(&mut self, anchor: (i32, u16), end: (i32, u16)) -> Option<((u16, u16), (u16, u16))> {
+        self.select_grid_mode(anchor, end, "cell")
+    }
+
+    /// Marks a selection between two grid points with a mode: `cell` (the
+    /// default), `word` (a whole word either side) or `line` (whole rows).
+    pub fn select_grid_mode(&mut self, anchor: (i32, u16), end: (i32, u16), mode: &str) -> Option<((u16, u16), (u16, u16))> {
+        self.term.selection = Some(self.marked(anchor, end, mode));
         let offset = self.term.grid().display_offset() as i32;
         let to_cell = |(line, col): (i32, u16)| (col, (line + offset) as u16);
         let (start, stop) = if anchor <= end { (anchor, end) } else { (end, anchor) };
-        let point = |(line, col): (i32, u16)| GridPoint::new(Line(line - offset), Column(col as usize));
-        let mut selection = Selection::new(SelectionType::Simple, point(start), Side::Left);
-        selection.update(point(stop), Side::Right);
-        self.term.selection = Some(selection);
         Some((to_cell(start), to_cell(stop)))
     }
 
-    /// The text between two grid points.
+    /// The text between two grid points, as a `cell` selection covers it.
     pub fn text_grid(&self, anchor: (i32, u16), end: (i32, u16)) -> String {
-        let offset = self.term.grid().display_offset() as i32;
-        let to_cell = |(line, col): (i32, u16)| (col, (line + offset) as u16);
-        let (start, stop) = if anchor <= end { (anchor, end) } else { (end, anchor) };
-        self.selection_text(to_cell(start), to_cell(stop))
+        self.text_grid_mode(anchor, end, "cell")
     }
 
     /// The row and column of a point in the viewport, in grid coordinates.
@@ -565,6 +565,32 @@ impl Terminal {
     /// of text, trailing blanks are trimmed, and rows are newline-separated.
     pub fn selection_text(&self, start: (u16, u16), end: (u16, u16)) -> String {
         let Some(selection) = self.selection(start, end) else { return String::new() };
+        self.text_of(selection)
+    }
+
+    /// The text between two grid points as a `mode` selection covers it:
+    /// `cell` exactly the range, `word` the whole words either side, `line`
+    /// the whole rows.
+    pub fn text_grid_mode(&self, anchor: (i32, u16), end: (i32, u16), mode: &str) -> String {
+        self.text_of(self.marked(anchor, end, mode))
+    }
+
+    /// The selection `mode` makes between two grid points.
+    fn marked(&self, anchor: (i32, u16), end: (i32, u16), mode: &str) -> Selection {
+        let kind = match mode {
+            "word" => SelectionType::Semantic,
+            "line" => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        let offset = self.term.grid().display_offset() as i32;
+        let (start, stop) = if anchor <= end { (anchor, end) } else { (end, anchor) };
+        let point = |(line, col): (i32, u16)| GridPoint::new(Line(line - offset), Column(col as usize));
+        let mut selection = Selection::new(kind, point(start), Side::Left);
+        selection.update(point(stop), Side::Right);
+        selection
+    }
+
+    fn text_of(&self, selection: Selection) -> String {
         let Some(range) = selection.to_range(&self.term) else { return String::new() };
         let grid = self.term.grid();
         let cols = self.term.columns();

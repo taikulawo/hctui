@@ -389,6 +389,26 @@ impl Model {
             })
     }
 
+    /// A space's status: its most urgent agent across its tabs, or None when
+    /// nothing in it is worth a mark. As the app's sidebar shows it, only
+    /// what needs you is drawn, so a working or idle space has no mark.
+    pub fn space_status(&self, space: &crate::workspace::Space) -> Option<&'static str> {
+        let word = space
+            .tabs
+            .iter()
+            .filter_map(|tab| self.tab_status(tab))
+            .max_by_key(|w| match *w {
+                "blocked" => 4,
+                "done" => 3,
+                "working" => 2,
+                _ => 1,
+            })?;
+        match word {
+            "blocked" | "done" => Some(word),
+            _ => None,
+        }
+    }
+
     /// What a tab is called: a name the person gave stays; an unnamed tab
     /// follows its lead agent's live title, as the app's tab bar does.
     pub fn tab_display(&self, tab: &crate::workspace::Tab, space: &crate::workspace::Space) -> String {
@@ -583,6 +603,24 @@ mod tests {
         assert_eq!(m.tab_status(&tab), Some("working"));
         tab.root.split("p1", crate::layout::Axis::Row, crate::layout::Node::pane("p2", "t2"), "s1");
         assert_eq!(m.tab_status(&tab), Some("blocked"), "the most urgent of its panes wins");
+    }
+
+    #[test]
+    fn a_space_says_it_needs_you_only_when_something_does() {
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), terminal("t1", "working", 1));
+        let ws = ws_with(&["t1"]);
+        let space = &ws.spaces[0];
+        assert_eq!(m.space_status(space), None, "working is not a mark");
+        // A done the person has not seen needs you; once seen, it doesn't.
+        m.terminals.insert("t1".into(), terminal("t1", "done", 2));
+        assert_eq!(m.space_status(space), Some("done"));
+        m.terminals.get_mut("t1").unwrap().labels.insert("herdr.seen".into(), "2".into());
+        assert_eq!(m.space_status(space), None, "seen, so it is quiet");
+        // A blocked agent wins over anything quieter in the same space.
+        m.terminals.insert("t2".into(), terminal("t2", "blocked", 1));
+        let ws = ws_with(&["t1", "t2"]);
+        assert_eq!(m.space_status(&ws.spaces[0]), Some("blocked"));
     }
 
     #[test]

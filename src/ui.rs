@@ -249,6 +249,15 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                 let age_w = age.width() as u16;
                 f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
                 f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
+                // A remote agent names its machine, as the app's row does,
+                // where there is room left after the name.
+                if let Some(machine) = crate::model::machine_of(address) {
+                    let at = name_at + name.width() as u16 + 1;
+                    let room = area.right().saturating_sub(age_w + 5).saturating_sub(at);
+                    if room > machine.len() as u16 + 1 {
+                        f.buffer_mut().set_string(at, y, truncate(machine, room as usize), Style::default().fg(t.dim).bg(bg));
+                    }
+                }
                 hits.push((Hit::AgentRow(address.clone()), row));
                 // The pin button, drawn while the pointer is over this row.
                 if app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12 {
@@ -261,6 +270,12 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
             }
         }
     }
+}
+
+/// A space's own chip index, from its id: stable across reordering, so a
+/// space keeps its color as the app's avatar does.
+fn chip_of(id: &str) -> usize {
+    id.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize))
 }
 
 /// This computer first, then each machine by name.
@@ -360,8 +375,12 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
     if selected {
         f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.selected));
     }
-    let chip = CHIPS[i % CHIPS.len()];
-    let letter = space.label().chars().next().unwrap_or('?').to_uppercase().to_string();
+    // The avatar's chip is the space's own, from its id, so it stays the same
+    // when spaces are reordered or another one closes. A name's leading emoji
+    // is the avatar, as the app's rows show one.
+    let chip = CHIPS[chip_of(&space.id) % CHIPS.len()];
+    let label = space.label();
+    let letter = label.chars().next().filter(|c| !c.is_ascii()).map(|c| c.to_string()).unwrap_or_else(|| label.chars().next().unwrap_or('?').to_uppercase().to_string());
     f.buffer_mut().set_string(area.x + 1, y, &letter, Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD));
     let name = truncate(&space.label(), 15);
     f.buffer_mut().set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
@@ -370,6 +389,11 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
     let room = (area.right() as usize).saturating_sub(at as usize + 1);
     if !tail.is_empty() && room > 3 {
         f.buffer_mut().set_string(at, y, truncate(&tail, room), Style::default().fg(t.dim).bg(bg));
+    }
+    // A space that needs you says so at the row's right: ● blocked, done.
+    if let Some(status) = app.model.space_status(space) {
+        let color = if status == "blocked" { t.blocked } else { t.done };
+        f.buffer_mut().set_string(area.right().saturating_sub(2), y, "●", Style::default().fg(color).bg(bg));
     }
     hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
     y += 1;
@@ -1370,24 +1394,57 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
     if let Some((path, text)) = preview {
         f.buffer_mut().set_style(Rect { x: area.x, y: rows[2].y.saturating_sub(1), width: area.width, height: 1 }, Style::default().bg(t.border));
         let _ = path;
-        let lines: Vec<Line> = text
-            .lines()
-            .take(200)
-            .map(|line| {
-                let style = if line.starts_with('+') && !line.starts_with("+++") {
-                    Style::default().fg(t.done)
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    Style::default().fg(t.blocked)
-                } else {
-                    Style::default().fg(t.muted)
-                };
-                Line::from(Span::styled(line.to_string(), style))
-            })
-            .collect();
+        let lines: Vec<Line> = match &app.panel {
+            // A diff is drawn with its line-number gutter, as the app shows it.
+            crate::app::Panel::Changes(_) => diff_lines(&text, list.width as usize, t),
+            _ => text.lines().take(200).map(|line| Line::from(Span::styled(line.to_string(), Style::default().fg(t.muted)))).collect(),
+        };
         let top = rows[1].y + (rows[1].height / 2).max(2).min(rows[1].height.saturating_sub(1));
         let rect = Rect { x: list.x, y: top, width: list.width, height: list.bottom().saturating_sub(top) };
         f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.canvas)), rect);
     }
+    // The footer: a Files `←` back, or the Changes commit field and button.
+    let footer = rows[2];
+    f.buffer_mut().set_style(footer, Style::default().bg(t.chrome));
+    match &app.panel {
+        crate::app::Panel::Files(panel) => {
+            let back = Rect { x: area.x + 1, y: footer.y, width: 2, height: 1 };
+            f.buffer_mut().set_string(back.x, back.y, "←", Style::default().fg(if panel.open.is_empty() && panel.preview.is_none() { t.dim } else { t.accent }).bg(t.chrome));
+            hits.push((Hit::FilesBack, back));
+            let what = panel.preview.as_ref().map(|(path, _)| format!(" {path}")).unwrap_or_default();
+            f.buffer_mut().set_string(area.x + 4, footer.y, truncate(&what, area.width as usize - 6), Style::default().fg(t.dim).bg(t.chrome));
+        }
+        crate::app::Panel::Changes(panel) => {
+            let field = Rect { x: area.x + 1, y: footer.y, width: area.width.saturating_sub(10), height: 1 };
+            f.buffer_mut().set_string(field.x, field.y, truncate("▸ A commit message", field.width as usize), Style::default().fg(t.dim).bg(t.chrome));
+            hits.push((Hit::CommitField, field));
+            let button = Rect { x: area.right().saturating_sub(8), y: footer.y, width: 8, height: 1 };
+            let on = !panel.changes.is_empty();
+            f.buffer_mut().set_string(button.x, button.y, " Commit ", Style::default().fg(if on { t.solid_foreground } else { t.dim }).bg(if on { t.solid } else { t.chrome }));
+            if on {
+                hits.push((Hit::CommitButton, button));
+            }
+        }
+        crate::app::Panel::None => {}
+    }
+}
+
+/// A diff's lines for the panel: the gutter and the text, colored by kind.
+fn diff_lines(text: &str, width: usize, t: &Theme) -> Vec<Line<'static>> {
+    crate::files::diff_lines(text)
+        .into_iter()
+        .take(200)
+        .map(|line| {
+            let color = match line.kind() {
+                "hunk" | "header" => t.accent,
+                "added" => t.done,
+                "removed" => t.blocked,
+                _ => t.muted,
+            };
+            let row = format!("{}{}", line.gutter(4), line.text);
+            Line::from(Span::styled(truncate(&row, width), Style::default().fg(color)))
+        })
+        .collect()
 }
 
 /// A confirm dialog: the question, what it ends, and the two buttons.

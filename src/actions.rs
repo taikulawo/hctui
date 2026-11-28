@@ -36,7 +36,8 @@ impl App {
                     self.ask(Ask::NewSpace(machine), action.clone());
                     return Ok(true);
                 }
-                let place = Place::NewSpace { name, folder: folder.clone(), machine: machine.clone() };
+                let focus = action.bool("focus").unwrap_or(true);
+                let place = Place::NewSpace { name, folder: folder.clone(), machine: machine.clone(), focus };
                 self.spawn_terminal(action.argv_task(), None, folder, machine, place)
             }
             "space.close" => {
@@ -113,7 +114,8 @@ impl App {
                     return Ok(true);
                 }
                 let machine = self.ws.space_by_id(&space).and_then(|s| s.machine.clone());
-                self.spawn_terminal(action.argv_task(), None, folder, machine, Place::NewTab { space, name })
+                let focus = action.bool("focus").unwrap_or(true);
+                self.spawn_terminal(action.argv_task(), None, folder, machine, Place::NewTab { space, name, focus })
             }
             "tab.close" => {
                 let id = self.target_tab(action.str("id"))?;
@@ -362,7 +364,7 @@ impl App {
                     }
                     _ => {
                         let space = self.target_space(None)?;
-                        self.spawn_terminal(action.argv(), None, folder, machine, Place::NewTab { space, name: String::new() })
+                        self.spawn_terminal(action.argv(), None, folder, machine, Place::NewTab { space, name: action.str("name").unwrap_or_default().to_string(), focus: true })
                     }
                 }
             }
@@ -431,17 +433,32 @@ impl App {
             }
             "terminal.show" => {
                 // Show a terminal in the focused pane for now: the pane's
-                // terminal changes, its place doesn't.
-                let Some(address) = action.str("terminal").map(str::to_owned) else { return Ok(false) };
+                // terminal changes, its place doesn't. With no terminal, the
+                // pane goes back to its own.
                 let pane = match action.str("pane") {
                     Some(p) => p.to_string(),
                     None => self.ws.focused().map(|p| p.id.clone()).ok_or("no pane")?,
+                };
+                let own = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+                let address = match action.str("terminal") {
+                    Some(address) => {
+                        // Remember what the pane showed, the first time it is swapped.
+                        if let Some(own) = own.clone()
+                            && !own.is_empty()
+                        {
+                            self.showing.entry(pane.clone()).or_insert(own);
+                        }
+                        address.to_string()
+                    }
+                    None => self.showing.remove(&pane).unwrap_or_default(),
                 };
                 let machine = self.ws.space_of_pane(&pane).and_then(|s| s.machine.clone());
                 if let Some(p) = self.ws.spaces.iter_mut().find_map(|s| s.tabs.iter_mut().find_map(|t| t.root.get_pane_mut(&pane))) {
                     p.terminal = address.clone();
                 }
-                self.attach(&address);
+                if !address.is_empty() {
+                    self.attach(&address);
+                }
                 self.save_document(machine);
                 Ok(true)
             }
@@ -495,8 +512,10 @@ impl App {
                 };
                 let anchor = action.args.get("at").and_then(cell).unwrap_or_else(|| view.screen.cursor_grid());
                 let end = action.args.get("to").and_then(cell).unwrap_or(anchor);
-                let drawn = view.screen.select_grid(anchor, end);
+                let mode = action.str("mode").unwrap_or("cell").to_string();
+                let drawn = view.screen.select_grid_mode(anchor, end, &mode);
                 self.selection_grid = Some((anchor, end));
+                self.selection_mode = mode;
                 self.selection = drawn;
                 Ok(true)
             }
@@ -507,6 +526,7 @@ impl App {
                 }
                 self.selection = None;
                 self.selection_grid = None;
+                self.selection_mode = "cell".to_string();
                 Ok(true)
             }
             "terminal.adjust_selection" => {
@@ -530,7 +550,7 @@ impl App {
                 }
                 let Some(view) = self.views.get_mut(&address) else { return Ok(false) };
                 view.scroll_to_line(end.0);
-                let drawn = view.screen.select_grid(anchor, end);
+                let drawn = view.screen.select_grid_mode(anchor, end, &self.selection_mode);
                 self.selection = drawn;
                 self.selection_grid = Some((anchor, end));
                 Ok(true)
@@ -1059,7 +1079,7 @@ impl App {
         let space_id = action.str("space").ok_or("no space")?.to_string();
         let name = action.str("name").unwrap_or_default().to_string();
         let machine = self.ws.space_by_id(&space_id).and_then(|s| s.machine.clone());
-        self.spawn_terminal(action.argv(), None, String::new(), machine, Place::NewTab { space: space_id, name })
+        self.spawn_terminal(action.argv(), None, String::new(), machine, Place::NewTab { space: space_id, name, focus: true })
     }
 
     /// Starts a terminal and records where it goes. A typed command line runs
@@ -1286,6 +1306,18 @@ impl App {
         self.core().call(tag, method, params);
     }
 
+    /// The Files panel's `←`: a preview closes first, then the deepest folder
+    /// opened, as the app's tree walks back.
+    pub(crate) fn files_back(&mut self) -> bool {
+        let crate::app::Panel::Files(panel) = &mut self.panel else { return false };
+        if panel.preview.take().is_some() {
+            return true;
+        }
+        let Some(deepest) = panel.open.keys().max_by_key(|p| p.len()).cloned() else { return false };
+        panel.open.remove(&deepest);
+        true
+    }
+
     pub(crate) fn refresh_files(&mut self) {
         let folder = match &self.panel {
             crate::app::Panel::Files(panel) => panel.folder.clone(),
@@ -1427,6 +1459,7 @@ impl App {
                     name: String::new(),
                     folder: folder.clone(),
                     machine: machine.clone(),
+                    focus: true,
                 };
                 self.spawn_terminal(Vec::new(), None, folder, machine.clone(), place).map(|_| ())
             }
@@ -1436,6 +1469,7 @@ impl App {
                     Ask::NewTab => Place::NewTab {
                         space: self.ws.active.clone().unwrap_or_default(),
                         name: String::new(),
+                        focus: true,
                     },
                     Ask::Split(axis) => match self.ws.focused() {
                         Some(pane) => Place::Split { pane: pane.id.clone(), axis: *axis },
@@ -1486,7 +1520,7 @@ impl App {
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());
                 let space = self.ws.active.clone().unwrap_or_default();
-                self.spawn_terminal(Vec::new(), Some(line.clone()), String::new(), machine, Place::NewTab { space, name: String::new() }).map(|_| ())
+                self.spawn_terminal(Vec::new(), Some(line.clone()), String::new(), machine, Place::NewTab { space, name: String::new(), focus: true }).map(|_| ())
             }
             Ask::Command(name) => {
                 let mut action = Action::new(name);
@@ -1511,7 +1545,7 @@ impl App {
         let address = self.focused_address().ok_or("no terminal")?;
         let Some(view) = self.views.get(&address) else { return Ok(false) };
         let text = match (self.selection_grid, self.selection) {
-            (Some((anchor, end)), _) => view.screen.text_grid(anchor, end),
+            (Some((anchor, end)), _) => view.screen.text_grid_mode(anchor, end, &self.selection_mode),
             (None, Some(range)) => view.selection_text(range),
             _ => return Ok(false),
         };

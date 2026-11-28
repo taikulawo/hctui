@@ -45,6 +45,45 @@ pub fn url(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
     Some(start..start + trimmed.len())
 }
 
+/// The file path at byte `at`: a run with a `/` or a known extension, so a
+/// plain word isn't taken for one. `src/main.rs`, `./notes.md`, `/etc/hosts`
+/// and `a/b` all qualify. None otherwise.
+pub fn path(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    const EXTENSIONS: &[&str] = &[
+        "rs", "md", "toml", "json", "yaml", "yml", "js", "ts", "tsx", "jsx", "py", "go", "c", "h", "cc", "cpp", "hpp", "sh",
+        "fish", "zsh", "bash", "html", "css", "scss", "sql", "lock", "txt", "log", "conf", "ini", "cfg", "env", "gitignore",
+        "png", "jpg", "jpeg", "gif", "svg", "pdf", "zip", "tar", "gz",
+    ];
+    let is_path = |c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '<' | '>');
+    if !text.get(at..)?.chars().next().is_some_and(is_path) {
+        return None;
+    }
+    let start = text[..at].char_indices().rev().find(|(_, c)| !is_path(*c)).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = text[at..].char_indices().find(|(_, c)| !is_path(*c)).map_or(text.len(), |(i, _)| at + i);
+    // A URL is not a path, even though it has slashes and dots: its run
+    // starts after the scheme's `:` with `//`.
+    let run = &text[start..end];
+    if run.starts_with("//") || run.contains("://") {
+        return None;
+    }
+    // Trailing punctuation a sentence leaves on a path, and a `:12` line suffix.
+    let mut raw = &text[start..end];
+    raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    if let Some((before, after)) = raw.rsplit_once(':')
+        && after.chars().all(|c| c.is_ascii_digit())
+        && !after.is_empty()
+    {
+        raw = before;
+    }
+    let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let extension = trimmed.rsplit_once('.').map(|(_, e)| e).filter(|e| EXTENSIONS.contains(e));
+    let has_slash = trimmed.contains('/');
+    if trimmed.is_empty() || !(has_slash || extension.is_some()) {
+        return None;
+    }
+    Some(start..start + trimmed.len())
+}
+
 /// A bare address resolves against the terminal it was clicked in: `t7` on
 /// `vps` is `vps/t7`, while `vps/t7` stays itself. Returns the address when a
 /// live terminal has it.
@@ -85,6 +124,24 @@ mod tests {
         assert_eq!(&text[url(text, at).unwrap()], "https://example.com/x");
         assert_eq!(url("not a url", 0), None);
         assert_eq!(url("https://", 0), None, "a scheme with no host is not a URL");
+    }
+
+    #[test]
+    fn a_file_path_is_found_by_its_slash_or_its_extension() {
+        let text = "opened src/main.rs and notes.md, see /etc/hosts";
+        let at = text.find("main").unwrap();
+        assert_eq!(&text[path(text, at).unwrap()], "src/main.rs");
+        let at = text.find("notes").unwrap();
+        assert_eq!(&text[path(text, at).unwrap()], "notes.md");
+        let at = text.find("etc").unwrap();
+        assert_eq!(&text[path(text, at).unwrap()], "/etc/hosts");
+        // A plain word, a sentence's punctuation, and a line suffix.
+        assert_eq!(path("hello world", 0), None);
+        assert_eq!(&text[path(text, text.find("notes").unwrap()).unwrap()], "notes.md", "the comma is trimmed");
+        let line = "at src/lib.rs:42 there";
+        let at = line.find("lib").unwrap();
+        assert_eq!(&line[path(line, at).unwrap()], "src/lib.rs", "a :line suffix is left off");
+        assert_eq!(path("https://example.com", 8), None, "a URL is not a path");
     }
 
     #[test]

@@ -24,3 +24,14 @@ fn version_names_the_crate() {
     assert!(version.starts_with("herdr-tui "), "got {version:?}");
     assert!(version.contains(env!("CARGO_PKG_VERSION")), "the package version");
 }
+
+#[test]
+fn commands_lists_every_command_with_its_arguments() {
+    let out = Command::new(BIN).arg("--commands").output().expect("the binary runs");
+    assert!(out.status.success());
+    let list = String::from_utf8_lossy(&out.stdout);
+    assert!(list.contains("space.new"), "a command is listed: {list}");
+    assert!(list.contains("terminal.select"), "the selection command is listed");
+    assert!(list.contains("mode: cell, word or line"), "its argument is explained");
+    assert!(list.contains("[ctrl-shift-n]"), "and its key, where it has one");
+}

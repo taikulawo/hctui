@@ -233,6 +233,26 @@ fn a_selection_reads_back_its_text() {
 }
 
 #[test]
+fn a_word_selection_takes_whole_words_and_a_line_selection_whole_rows() {
+    let mut t = screen(20, 3);
+    plain(&mut t, "alpha beta gamma\r\nsecond line here");
+    // A cell inside "beta" (column 8 is its "t"): the whole word either side.
+    assert_eq!(t.text_grid_mode((0, 8), (0, 8), "word"), "beta");
+    assert_eq!(t.text_grid((0, 8), (0, 8)), "t", "a cell selection is just that cell");
+    // A line selection takes the row from its first to its last non-blank.
+    assert_eq!(t.text_grid_mode((0, 8), (0, 8), "line"), "alpha beta gamma");
+    // Across two rows, both rows whole.
+    assert_eq!(t.text_grid_mode((0, 8), (1, 3), "line"), "alpha beta gamma\nsecond line here");
+    // An unknown mode is a plain cell selection.
+    assert_eq!(t.text_grid_mode((0, 0), (0, 4), "block"), "alpha");
+    // The mode marks the selection the frame draws, too.
+    t.select_grid_mode((0, 8), (0, 8), "word");
+    let frame = t.frame();
+    assert!(frame.cell(6, 0).unwrap().inverse, "the word starts at its first letter");
+    assert!(!frame.cell(5, 0).unwrap().inverse, "and not at the blank before it");
+}
+
+#[test]
 fn a_selection_marks_the_cells_it_covers() {
     let mut t = screen(10, 2);
     plain(&mut t, "abcde");

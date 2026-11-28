@@ -1006,6 +1006,12 @@ impl App {
                 true
             }
             Some(Hit::DialogField) => true,
+            Some(Hit::FilesBack) => {
+                self.files_back();
+                true
+            }
+            Some(Hit::CommitField) => self.run_action(Action::new("panel.commit")),
+            Some(Hit::CommitButton) => self.run_action(Action::new("panel.commit")),
             Some(Hit::Divider(..)) => true,
             None => false,
         }
@@ -1042,6 +1048,16 @@ impl App {
         }
         if let Some(range) = crate::links::url(&row, at.min(row.len())) {
             open_url(&row[range]);
+            return true;
+        }
+        // A file path opens in the system's editor, from the terminal's own
+        // folder so a relative path means what it means to the program.
+        if let Some(range) = crate::links::path(&row, at.min(row.len())) {
+            let path = row[range].to_string();
+            let cwd = self.model.terminals.get(source).map(|t| t.cwd.clone()).unwrap_or_default();
+            let full = if path.starts_with('/') || cwd.is_empty() { path } else { format!("{}/{path}", cwd.trim_end_matches('/')) };
+            self.notice = Some(format!("opening {full}"));
+            open_path(&full);
             return true;
         }
         false
@@ -1375,6 +1391,19 @@ pub(crate) fn bell() {
 /// Opens a URL with the system's handler: `xdg-open` on Linux, `open` on
 /// macOS, `cmd /c start` on Windows. Off the UI thread; a failure is silent,
 /// since there is nothing the person can do about it here.
+/// Opens a file with the system's default program for it.
+pub(crate) fn open_path(path: &str) {
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "cmd" } else { "xdg-open" };
+        let mut command = std::process::Command::new(program);
+        if cfg!(windows) {
+            command.args(["/c", "start", ""]);
+        }
+        let _ = command.arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    });
+}
+
 pub(crate) fn open_url(url: &str) {
     let url = url.to_owned();
     std::thread::spawn(move || {

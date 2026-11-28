@@ -127,3 +127,83 @@ fn the_changes_panel_commits_its_folder() {
         matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if p.changes.is_empty())
     });
 }
+
+#[test]
+fn a_diff_is_drawn_with_its_line_numbers_and_hunk_headers() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = session.command("git").args(args).current_dir(&folder).output().expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+    std::fs::write(folder.join("a.txt"), "one\ntwo\n").unwrap();
+    let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("ready"));
+    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.until("the change", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if !p.changes.is_empty())
+    });
+    window.draw();
+    let row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::ChangeEntry(_))).map(|(_, r)| *r).expect("the change row");
+    window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row.x + 1, row.y);
+    window.until("the diff", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if p.preview.is_some())
+    });
+    window.resize(160, 40);
+    let screen = window.screen();
+    assert!(screen.contains("@@"), "the hunk header is drawn: {screen}");
+    assert!(screen.contains("+two"), "the added line is drawn");
+}
+
+#[test]
+fn the_changes_commit_button_and_the_files_back_work() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("repo");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = session.command("git").args(args).current_dir(&folder).output().expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+    std::fs::write(folder.join("a.txt"), "one\ntwo\n").unwrap();
+    let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
+    session.wait_text(&address, "ready");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("ready"));
+    // Files: opening a folder, then `←` closes it again.
+    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.until("the listing", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "src"))
+    });
+    let src = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::FileEntry(_, true))).map(|(_, r)| *r).unwrap();
+    window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), src.x + 1, src.y);
+    window.until("the folder open", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if !p.open.is_empty())
+    });
+    window.draw();
+    let back = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::FilesBack).map(|(_, r)| *r).expect("the back button");
+    window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), back.x, back.y);
+    assert!(matches!(&window.app.panel, herdr_tui::app::Panel::Files(p) if p.open.is_empty()), "the folder closed");
+    // Changes: the Commit button opens the message prompt.
+    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.until("the change", |w| {
+        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if !p.changes.is_empty())
+    });
+    window.draw();
+    let commit = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::CommitButton).map(|(_, r)| *r).expect("the Commit button");
+    window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), commit.x, commit.y);
+    assert!(window.app.prompt.is_some(), "the message prompt opened");
+    window.type_text("second");
+    window.press(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    window.until("the commit", |w| w.app.notice.as_deref() == Some("committed"));
+}

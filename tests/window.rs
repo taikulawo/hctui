@@ -355,7 +355,9 @@ fn a_program_that_takes_the_mouse_gets_the_click() {
 #[test]
 fn a_terminal_that_ends_is_shown_as_ended() {
     let session = Session::new();
-    let address = session.run(&["sh", "-c", "printf 'bye now\\n'; sleep 0.2"]);
+    // The program outlives the window's start, so the stream is open when it
+    // ends; a short sleep would race the connect under parallel load.
+    let address = session.run(&["sh", "-c", "printf 'bye now\\n'; sleep 2"]);
     let mut window = Window::open(&session);
     window.until("the screen", |w| w.screen().contains("bye now"));
     window.until("the stream to close", |w| w.app.views[&address].ended.is_some());
@@ -751,4 +753,109 @@ fn a_ctrl_click_on_a_terminal_address_peeks_it() {
     window.mouse_with(MouseEventKind::Down(MouseButton::Left), pane.x + col + 1, pane.y + row_at, KeyModifiers::CONTROL);
     assert!(window.app.peek.is_some(), "the address's terminal is peeked");
     assert_eq!(window.app.peek.as_ref().map(|p| p.address.clone()), Some(child));
+}
+
+#[test]
+fn a_word_selection_takes_the_whole_word() {
+    let session = Session::new();
+    let address = session.run_showing(&["sh", "-c", "printf 'alpha beta gamma\\n'; sleep 60"], "alpha beta gamma");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.get_mut(&address).is_some_and(|v| v.frame().line(0).contains("beta")));
+    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", address.clone()));
+    window.app.run_action(
+        herdr_tui::command::Action::new("terminal.select")
+            .with("terminal", address.clone())
+            .with("at", serde_json::json!({"row": 0, "col": 8}))
+            .with("mode", "word"),
+    );
+    assert_eq!(window.app.selection_mode, "word", "the mode is remembered");
+    // The selection's text is the whole word, which is what a copy gives.
+    let view = window.app.views.get_mut(&address).unwrap();
+    let (anchor, end) = window.app.selection_grid.expect("a selection");
+    assert_eq!(view.screen.text_grid_mode(anchor, end, "word"), "beta");
+    window.app.run_action(herdr_tui::command::Action::new("terminal.copy"));
+    assert_eq!(window.app.notice.as_deref(), Some("copied 4 characters"), "the whole word is copied");
+}
+
+#[test]
+fn a_tab_made_without_focus_is_added_but_not_shown() {
+    let session = Session::new();
+    let _one = session.run_showing(&["sh", "-c", &marker("first screen")], "first screen");
+    let mut window = Window::open(&session);
+    window.until("the first tab", |w| w.screen().contains("first screen"));
+    let active = window.app.ws.space().and_then(|s| s.active.clone());
+    window.app.run_action(
+        herdr_tui::command::Action::new("tab.new")
+            .with("argv", serde_json::json!(["sh", "-c", &marker("quiet screen")]))
+            .with("focus", false),
+    );
+    window.until("the tab", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+    assert_eq!(window.app.ws.space().and_then(|s| s.active.clone()), active, "the shown tab did not change");
+    window.draw();
+    assert!(window.screen().contains("first screen"));
+    assert!(!window.screen().contains("quiet screen"), "the new tab is not drawn");
+}
+
+#[test]
+fn a_space_made_without_focus_does_not_take_the_window() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("first screen")], "first screen");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("first screen"));
+    let active = window.app.ws.active.clone();
+    window.app.run_action(
+        herdr_tui::command::Action::new("space.new")
+            .with("folder", "/tmp")
+            .with("argv", serde_json::json!(["sh", "-c", &marker("background space")]))
+            .with("focus", false),
+    );
+    window.until("the second space", |w| w.app.ws.spaces.len() == 2);
+    assert_eq!(window.app.ws.active, active, "the shown space did not change");
+    window.draw();
+    assert!(window.screen().contains("first screen"), "the first space is still shown");
+}
+
+#[test]
+fn a_terminal_can_be_shown_in_a_pane_and_the_pane_goes_back() {
+    let session = Session::new();
+    let (_one, two) = two_tabs(&session);
+    let mut window = Window::open(&session);
+    window.until("the first tab", |w| w.screen().contains("first screen"));
+    let pane = window
+        .app
+        .ws
+        .space()
+        .and_then(|s| s.tabs.first())
+        .and_then(|t| t.root.panes().first().map(|p| p.id.clone()))
+        .expect("a pane");
+    window.app.run_action(herdr_tui::command::Action::new("terminal.show").with("terminal", two.clone()).with("pane", pane.clone()));
+    window.until("the other terminal's screen", |w| w.screen().contains("second screen"));
+    // No terminal named: the pane goes back to the one it had.
+    window.app.run_action(herdr_tui::command::Action::new("terminal.show").with("pane", pane.clone()));
+    window.until("the first terminal again", |w| w.screen().contains("first screen"));
+    assert!(!window.screen().contains("second screen"));
+}
+
+#[test]
+fn a_ctrl_click_on_a_file_path_opens_it() {
+    let session = Session::new();
+    // The screen names a file path; a ctrl-click on it opens it through the
+    // system, and the window says so.
+    let line = "printf 'wrote src/main.rs today\\n'; cat";
+    let address = session.run(&["sh", "-c", line]);
+    session.wait_text(&address, "wrote src/main.rs today");
+    let mut window = Window::open(&session);
+    window.until("the path", |w| w.app.views.get_mut(&address).is_some_and(|v| v.frame().line(0).contains("src/main.rs")));
+    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", address.clone()));
+    window.pump();
+    window.draw();
+    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+    let (row_at, col) = {
+        let view = window.app.views.get_mut(&address).unwrap();
+        let frame = view.frame();
+        let y = (0..frame.rows).find(|y| frame.line(*y).contains("src/main.rs")).expect("the path is on screen");
+        (y, frame.line(y).find("main").expect("its column"))
+    };
+    window.mouse_with(MouseEventKind::Down(MouseButton::Left), pane.x + col as u16 + 1, pane.y + row_at, KeyModifiers::CONTROL);
+    assert!(window.app.notice.as_deref().is_some_and(|n| n.contains("src/main.rs")), "the path is opened: {:?}", window.app.notice);
 }

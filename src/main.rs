@@ -15,6 +15,18 @@ fn main() {
             println!("herdr-tui {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Some("--commands") => {
+            // Every command this window runs, with its arguments and its key,
+            // as `herdr-app commands` lists the app's.
+            for cmd in herdr_tui::command::COMMANDS {
+                let key = herdr_tui::command::key_for(cmd.name).map(|k| format!("  [{k}]")).unwrap_or_default();
+                println!("{}{key}\n    {}", cmd.name, cmd.about);
+                for (name, required, what) in cmd.args {
+                    println!("    {}{name}: {what}", if *required { "*" } else { " " });
+                }
+            }
+            return;
+        }
         _ => {}
     }
     if let Err(e) = run() {
@@ -26,7 +38,9 @@ fn main() {
 const HELP: &str = "\
 herdr-tui: a terminal window on herdr-core.
 
-Usage: herdr-tui
+Usage: herdr-tui [--commands | --version | --help]
+
+  --commands  every command the window runs, with its arguments and key
 
 The window arranges nothing; the core runs everything. Spaces, tabs and
 splits are shared with every Herdr client through the core's document.
