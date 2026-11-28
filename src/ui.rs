@@ -3,6 +3,7 @@
 //! status line. Nothing here talks to the core.
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -76,6 +77,11 @@ impl App {
 
 /// The sidebar: a title band, the two tabs, then one block per machine — its
 /// spaces, each with its agents numbered under it.
+///
+/// The list below the band is drawn into its own buffer, as tall as it needs
+/// to be, and the rows around the open space are copied into the window, so a
+/// short window still shows the space that is open (the app scrolls it into
+/// view the same way).
 fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     if area.width < 8 || area.height < 4 {
         return;
@@ -92,12 +98,10 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     y += 1;
     // The two tabs of the sidebar, the one open picked out.
     if y < area.bottom() {
-        let spaces_on = !app.agents_view;
-        let agents_on = app.agents_view;
-        let (spaces, agents) = if spaces_on {
-            (Style::default().fg(t.foreground).add_modifier(Modifier::BOLD), Style::default().fg(t.dim))
-        } else {
+        let (spaces, agents) = if app.agents_view {
             (Style::default().fg(t.dim), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))
+        } else {
+            (Style::default().fg(t.foreground).add_modifier(Modifier::BOLD), Style::default().fg(t.dim))
         };
         let row = Rect { x: area.x, y, width: area.width, height: 1 };
         f.buffer_mut().set_style(row, Style::default().bg(t.surface));
@@ -108,7 +112,6 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         let right = Rect { x: area.x + 9, y, width: area.width.saturating_sub(9), height: 1 };
         hits.push((Hit::SpacesTab, left));
         hits.push((Hit::AgentsTab, right));
-        let _ = (spaces_on, agents_on);
         y += 1;
     }
     // A hairline under the band.
@@ -116,21 +119,46 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.border));
         y += 1;
     }
-    if app.agents_view {
-        let first = hits.len();
-        draw_agents_list(f, app, t, Rect { y, height: area.bottom().saturating_sub(y), ..area }, hits);
-        app.agents_rows = hits[first..].iter().map(|(h, _)| h.clone()).collect();
+    let visible = area.bottom().saturating_sub(y);
+    if visible == 0 {
         return;
     }
-    let first = hits.len();
+    if app.agents_view {
+        let mut buffer = Buffer::empty(Rect { x: area.x, y: 0, width: area.width, height: visible });
+        let band = buffer.area;
+        let mut local = Vec::new();
+        draw_agents_list(&mut buffer, app, t, band, &mut local);
+        for dy in 0..visible {
+            for x in area.x..area.right() {
+                f.buffer_mut()[(x, y + dy)] = buffer[(x, dy)].clone();
+            }
+        }
+        app.agents_rows = local
+            .into_iter()
+            .filter(|(_, r)| r.height > 0)
+            .map(|(h, r)| {
+                hits.push((h.clone(), Rect { x: r.x, y: y + r.y, width: r.width, height: r.height }));
+                h
+            })
+            .collect();
+        return;
+    }
+    // The spaces list, scrolled so the open space is in view.
+    let scroll = follow_open_space(app, visible);
+    app.sidebar_scroll = scroll;
+    let height = visible.saturating_add(scroll);
+    let mut buffer = Buffer::empty(Rect { x: area.x, y: 0, width: area.width, height });
+    let band = buffer.area;
+    let mut local: Vec<(Hit, Rect)> = Vec::new();
+    let mut y = 0u16;
     // One block per machine, this computer first, then each machine by name.
     // The app always names the computer a space is on, even when there is one.
     for machine in machine_order(app) {
-        if y >= area.bottom() {
+        if y >= band.bottom() {
             break;
         }
         let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
-        y = draw_machine(f, app, t, area, y, machine.as_deref(), folded, hits);
+        y = draw_machine(&mut buffer, app, t, band, y, machine.as_deref(), folded, &mut local);
         if folded {
             continue;
         }
@@ -138,7 +166,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         if let Some(name) = machine.as_deref()
             && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
         {
-            y = draw_login_hint(f, app, t, area, y, name, hits);
+            y = draw_login_hint(&mut buffer, app, t, band, y, name, &mut local);
         }
         let spaces: Vec<usize> = app
             .ws
@@ -149,40 +177,85 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
             .map(|(i, _)| i)
             .collect();
         for i in spaces {
-            if y >= area.bottom() {
+            if y >= band.bottom() {
                 break;
             }
-            y = draw_space(f, app, t, area, y, i, hits);
+            y = draw_space(&mut buffer, app, t, band, y, i, &mut local);
         }
     }
-    if app.ws.spaces.is_empty() && y < area.bottom() {
-        f.buffer_mut().set_string(area.x + 1, y, "no spaces yet", Style::default().fg(t.dim).bg(t.chrome));
+    if app.ws.spaces.is_empty() && y < band.bottom() {
+        buffer.set_string(band.x + 1, y, "no spaces yet", Style::default().fg(t.dim).bg(t.chrome));
         y += 1;
     }
     // Under the last space: a space here, and a machine to add.
-    if y < area.bottom() {
-        let row = Rect { x: area.x, y, width: area.width, height: 1 };
-        hits.push((Hit::NewSpace, row));
-        f.buffer_mut().set_string(area.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(t.chrome));
+    if y < band.bottom() {
+        local.push((Hit::NewSpace, Rect { x: band.x, y, width: band.width, height: 1 }));
+        buffer.set_string(band.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(t.chrome));
         y += 1;
     }
-    if y < area.bottom() {
+    if y < band.bottom() {
         // The footer: the settings sheet on the left, a machine to add right.
-        let settings = Rect { x: area.x + 1, y, width: 10, height: 1 };
-        f.buffer_mut().set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
-        hits.push((Hit::Settings, settings));
-        let add = Rect { x: area.x + 12, y, width: area.width.saturating_sub(12), height: 1 };
-        hits.push((Hit::AddMachine, add));
-        f.buffer_mut().set_string(area.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
+        let settings = Rect { x: band.x + 1, y, width: 10, height: 1 };
+        buffer.set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
+        local.push((Hit::Settings, settings));
+        let add = Rect { x: band.x + 12, y, width: band.width.saturating_sub(12), height: 1 };
+        local.push((Hit::AddMachine, add));
+        buffer.set_string(band.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
     }
-    // What ↑↓ walk: the rows in the order they are drawn.
-    app.sidebar_rows = hits[first..].iter().map(|(h, _)| h.clone()).collect();
+    // Copy the visible rows, and the hits on them, into the window.
+    for dy in 0..visible {
+        let from = scroll + dy;
+        if from >= band.height {
+            break;
+        }
+        for x in area.x..area.right() {
+            f.buffer_mut()[(x, y_row(area, visible, dy))] = buffer[(x, from)].clone();
+        }
+    }
+    let top = area.bottom() - visible;
+    for (hit, rect) in local {
+        if rect.height > 0 && rect.y >= scroll && rect.y - scroll < visible {
+            hits.push((hit, Rect { x: rect.x, y: top + (rect.y - scroll), width: rect.width, height: rect.height }));
+        }
+    }
+}
+
+/// The window row a visible list row lands on.
+fn y_row(area: Rect, visible: u16, dy: u16) -> u16 {
+    area.bottom() - visible + dy
+}
+
+/// The scroll (in rows) that keeps the open space's row inside a list of
+/// `visible` rows, or 0 when it already is.
+fn follow_open_space(app: &App, visible: u16) -> u16 {
+    let mut row = 0u16;
+    for machine in machine_order(app) {
+        let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
+        row += 1;
+        if folded {
+            continue;
+        }
+        if let Some(name) = machine.as_deref()
+            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
+        {
+            row += 1;
+        }
+        for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
+            let lines = 1 + app.agents_in(space).len() as u16;
+            if app.ws.active.as_deref() == Some(space.id.as_str()) {
+                let below = (row + lines).saturating_sub(visible);
+                return below.min(row);
+            }
+            row += lines;
+        }
+    }
+    0
 }
 
 /// The Agents tab: every agent with a pane, across every space, grouped the
 /// way the app's agents mod groups them (sections by what they need, or by
 /// space), each parent with its sub-agents under it.
-fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+fn draw_agents_list(f: &mut Buffer, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     if area.height == 0 || area.width < 8 {
         return;
     }
@@ -191,17 +264,17 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
     let mut y = area.y;
     let sort = app.agents_sort.name();
     let header = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
-    f.buffer_mut().set_string(area.x + 1, y, "Agents", Style::default().fg(t.dim).bg(t.chrome));
+    f.set_style(header, Style::default().bg(t.chrome));
+    f.set_string(area.x + 1, y, "Agents", Style::default().fg(t.dim).bg(t.chrome));
     let label = format!("⇅ {sort} ");
     let at = area.right().saturating_sub(label.width() as u16 + 1);
     if at > area.x + 8 {
-        f.buffer_mut().set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
         hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
     }
     y += 1;
     if list.order.is_empty() && y < area.bottom() {
-        f.buffer_mut().set_string(area.x + 1, y, "no agent status yet", Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(area.x + 1, y, "no agent status yet", Style::default().fg(t.dim).bg(t.chrome));
         return;
     }
     let now = crate::app::now_ms();
@@ -212,7 +285,7 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
         match line {
             crate::agents::Line::Header { key, label, count, status, folded } => {
                 let row = Rect { x: area.x, y, width: area.width, height: 1 };
-                f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
+                f.set_style(row, Style::default().bg(t.chrome));
                 let color = match status {
                     Some("blocked") => t.blocked,
                     Some("done") => t.done,
@@ -220,11 +293,11 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                     _ => t.dim,
                 };
                 let chevron = if *folded { "▸" } else { "▾" };
-                f.buffer_mut().set_string(area.x + 1, y, chevron, Style::default().fg(t.dim).bg(t.chrome));
-                f.buffer_mut().set_string(area.x + 3, y, label, Style::default().fg(color).bg(t.chrome).add_modifier(Modifier::BOLD));
+                f.set_string(area.x + 1, y, chevron, Style::default().fg(t.dim).bg(t.chrome));
+                f.set_string(area.x + 3, y, label, Style::default().fg(color).bg(t.chrome).add_modifier(Modifier::BOLD));
                 let count = count.to_string();
                 let at = area.right().saturating_sub(count.width() as u16 + 2);
-                f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(t.chrome));
+                f.set_string(at, y, &count, Style::default().fg(t.dim).bg(t.chrome));
                 // The chevron folds; the rest of the row does nothing.
                 let chev = Rect { x: area.x + 1, y, width: 2, height: 1 };
                 hits.push((Hit::FoldGroup(key.clone()), chev));
@@ -237,22 +310,22 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                 let picked = app.focus == Focus::Agents
                     && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::AgentRow(address.clone()));
                 let bg = if shown || picked { t.selected } else { t.chrome };
-                f.buffer_mut().set_style(row, Style::default().bg(bg));
+                f.set_style(row, Style::default().bg(bg));
                 // The tree line for a sub-agent, indented by its depth.
                 let indent = area.x + 1 + (depth * 2) as u16;
                 if *depth > 0 {
-                    f.buffer_mut().set_string(indent, y, if *last { "└" } else { "├" }, Style::default().fg(t.dim).bg(bg));
+                    f.set_string(indent, y, if *last { "└" } else { "├" }, Style::default().fg(t.dim).bg(bg));
                 }
                 let glyph_at = indent + if *depth > 0 { 2 } else { 0 };
-                f.buffer_mut().set_string(glyph_at, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
+                f.set_string(glyph_at, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
                 let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 14));
                 let name_at = glyph_at + 2;
-                f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
+                f.set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
                 // The age, then the status mark, at the right.
                 let age = agent.since(now);
                 let age_w = age.width() as u16;
-                f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
-                f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
+                f.set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
+                f.set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
                 // The space it lives in, and a remote agent's machine, after
                 // the name where there is room, as the app's rows show them.
                 let mut tail = app.ws.space_of_address(address).map(|s| s.label().to_string()).unwrap_or_default();
@@ -263,7 +336,7 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                     let at = name_at + name.width() as u16 + 1;
                     let room = area.right().saturating_sub(age_w + 5).saturating_sub(at);
                     if room > tail.width() as u16 + 1 {
-                        f.buffer_mut().set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
+                        f.set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
                     }
                 }
                 hits.push((Hit::AgentRow(address.clone()), row));
@@ -271,7 +344,7 @@ fn draw_agents_list(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut 
                 if app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12 {
                     let pin = if agent.pinned() { "⊝" } else { "⊕" };
                     let at = area.right().saturating_sub(age_w + 5);
-                    f.buffer_mut().set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
+                    f.set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
                     hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
                 }
                 y += 1;
@@ -301,7 +374,7 @@ fn machine_order(app: &App) -> Vec<Option<String>> {
 /// there. Returns the row after it.
 #[allow(clippy::too_many_arguments)]
 fn draw_machine(
-    f: &mut Frame,
+    f: &mut Buffer,
     app: &App,
     t: &Theme,
     area: Rect,
@@ -314,8 +387,8 @@ fn draw_machine(
         None => ("▤", "This computer".to_string()),
         Some(name) => ("⛁", truncate(name, 14)),
     };
-    f.buffer_mut().set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(t.chrome));
-    f.buffer_mut().set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(t.chrome));
+    f.set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(t.chrome));
+    f.set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(t.chrome));
     let x = area.x + 4 + name.width() as u16;
     let record = machine.and_then(|m| app.model.machines.get(m));
     let (dot, note) = match record {
@@ -326,10 +399,10 @@ fn draw_machine(
         Some(m) if m.state == "needs_login" => (t.blocked, "needs login"),
         Some(m) => (t.blocked, m.note()),
     };
-    f.buffer_mut().set_string(x, y, "●", Style::default().fg(dot).bg(t.chrome));
+    f.set_string(x, y, "●", Style::default().fg(dot).bg(t.chrome));
     let mut end = x + 2;
     if !note.is_empty() && (x + 2 + note.len() as u16) < area.right().saturating_sub(12) {
-        f.buffer_mut().set_string(x + 2, y, note, Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(x + 2, y, note, Style::default().fg(t.dim).bg(t.chrome));
         end = x + 2 + note.width() as u16;
     }
     // A machine whose programs stop when the person disconnects warns, and the
@@ -338,18 +411,18 @@ fn draw_machine(
         && m.keeps_running_after_logout == Some(false)
         && end + 3 < area.right().saturating_sub(12)
     {
-        f.buffer_mut().set_string(end + 1, y, "⚠", Style::default().fg(t.blocked).bg(t.chrome));
+        f.set_string(end + 1, y, "⚠", Style::default().fg(t.blocked).bg(t.chrome));
         hits.push((Hit::MachineLogout(name.to_string()), Rect { x: end + 1, y, width: 1, height: 1 }));
         end += 2;
     }
     // A folded group says so; a machine's `+` makes a space there.
     if folded {
-        f.buffer_mut().set_string(x + 1, y, "▸", Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(x + 1, y, "▸", Style::default().fg(t.dim).bg(t.chrome));
     }
     let label = "+";
     let at = area.right().saturating_sub(2);
     if at > end + 1 {
-        f.buffer_mut().set_string(at, y, label, Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(at, y, label, Style::default().fg(t.dim).bg(t.chrome));
         hits.push((Hit::NewSpaceOn(machine.map(Into::into)), Rect { x: at, y, width: 2, height: 1 }));
     }
     // A machine whose line is down offers to dial again, as the app's header
@@ -359,7 +432,7 @@ fn draw_machine(
         && at > end + 5
     {
         let reconnect = Rect { x: at.saturating_sub(4), y, width: 3, height: 1 };
-        f.buffer_mut().set_string(reconnect.x, y, "↻", Style::default().fg(t.accent).bg(t.chrome));
+        f.set_string(reconnect.x, y, "↻", Style::default().fg(t.accent).bg(t.chrome));
         hits.push((Hit::MachineConnect(name.to_string()), reconnect));
     }
     hits.push((Hit::MachineHeader(machine.map(Into::into)), Rect { x: area.x, y, width: area.width, height: 1 }));
@@ -367,15 +440,15 @@ fn draw_machine(
 }
 
 /// The line under a machine that needs a login: the command, with its copy.
-fn draw_login_hint(f: &mut Frame, app: &App, t: &Theme, area: Rect, y: u16, machine: &str, hits: &mut Vec<(Hit, Rect)>) -> u16 {
+fn draw_login_hint(f: &mut Buffer, app: &App, t: &Theme, area: Rect, y: u16, machine: &str, hits: &mut Vec<(Hit, Rect)>) -> u16 {
     if y >= area.bottom() {
         return y;
     }
     let command = format!("hc machine login {machine}");
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
+    f.set_style(row, Style::default().bg(t.chrome));
     let text = format!("  run: {command}");
-    f.buffer_mut().set_string(area.x, y, truncate(&text, area.width as usize - 1), Style::default().fg(t.blocked).bg(t.chrome));
+    f.set_string(area.x, y, truncate(&text, area.width as usize - 1), Style::default().fg(t.blocked).bg(t.chrome));
     // The whole line copies the command, so a narrow sidebar still offers it.
     hits.push((Hit::MachineLogin(machine.to_string()), row));
     let _ = app;
@@ -383,7 +456,7 @@ fn draw_login_hint(f: &mut Frame, app: &App, t: &Theme, area: Rect, y: u16, mach
 }
 
 /// One space: a chip with its first letter and its name, then its agents.
-fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: usize, hits: &mut Vec<(Hit, Rect)>) -> u16 {
+fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: usize, hits: &mut Vec<(Hit, Rect)>) -> u16 {
     let Some(space) = app.ws.spaces.get(i) else { return y };
     if y >= area.bottom() {
         return y;
@@ -391,7 +464,7 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
     let selected = app.ws.active.as_deref() == Some(space.id.as_str());
     let bg = if selected { t.selected } else { t.chrome };
     if selected {
-        f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.selected));
+        f.set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.selected));
     }
     // The avatar's chip is the space's own, from its id, so it stays the same
     // when spaces are reordered or another one closes. A name's leading emoji
@@ -399,19 +472,19 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
     let chip = CHIPS[chip_of(&space.id) % CHIPS.len()];
     let label = space.label();
     let letter = label.chars().next().filter(|c| !c.is_ascii()).map(|c| c.to_string()).unwrap_or_else(|| label.chars().next().unwrap_or('?').to_uppercase().to_string());
-    f.buffer_mut().set_string(area.x + 1, y, &letter, Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD));
+    f.set_string(area.x + 1, y, &letter, Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD));
     let name = truncate(&space.label(), 15);
-    f.buffer_mut().set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
+    f.set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
     let tail = space.folder.replace(' ', "");
     let at = area.x + 4 + name.width() as u16;
     let room = (area.right() as usize).saturating_sub(at as usize + 1);
     if !tail.is_empty() && room > 3 {
-        f.buffer_mut().set_string(at, y, truncate(&tail, room), Style::default().fg(t.dim).bg(bg));
+        f.set_string(at, y, truncate(&tail, room), Style::default().fg(t.dim).bg(bg));
     }
     // A space that needs you says so at the row's right: ● blocked, done.
     if let Some(status) = app.model.space_status(space) {
         let color = if status == "blocked" { t.blocked } else { t.done };
-        f.buffer_mut().set_string(area.right().saturating_sub(2), y, "●", Style::default().fg(color).bg(bg));
+        f.set_string(area.right().saturating_sub(2), y, "●", Style::default().fg(color).bg(bg));
     }
     hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
     y += 1;
@@ -462,7 +535,7 @@ fn draw_space(f: &mut Frame, app: &App, t: &Theme, area: Rect, mut y: u16, i: us
 /// A sub-agent's row under its parent, indented by its depth in the tree.
 #[allow(clippy::too_many_arguments)]
 fn draw_sub_agent(
-    f: &mut Frame,
+    f: &mut Buffer,
     app: &App,
     t: &Theme,
     area: Rect,
@@ -483,18 +556,18 @@ fn draw_sub_agent(
         t.chrome
     };
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(row, Style::default().bg(bg));
+    f.set_style(row, Style::default().bg(bg));
     let indent = area.x + 3 + (depth as u16) * 2;
-    f.buffer_mut().set_string(indent.saturating_sub(2), y, "└", Style::default().fg(t.dim).bg(bg));
-    f.buffer_mut().set_string(indent, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
+    f.set_string(indent.saturating_sub(2), y, "└", Style::default().fg(t.dim).bg(bg));
+    f.set_string(indent, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
     let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 12));
-    f.buffer_mut().set_string(indent + 2, y, &name, Style::default().fg(t.muted).bg(bg));
+    f.set_string(indent + 2, y, &name, Style::default().fg(t.muted).bg(bg));
     let (glyph, color) = match agent.kid_word() {
         "working" => ("◐", t.working),
         "blocked" => ("◉", t.blocked),
         _ => ("○", t.idle),
     };
-    f.buffer_mut().set_string(area.right().saturating_sub(3), y, glyph, Style::default().fg(color).bg(bg));
+    f.set_string(area.right().saturating_sub(3), y, glyph, Style::default().fg(color).bg(bg));
     hits.push((Hit::SubRow(agent.address.clone()), row));
     y + 1
 }
@@ -503,7 +576,7 @@ fn draw_sub_agent(
 /// age. The open one is raised, with a shadow under it.
 #[allow(clippy::too_many_arguments)]
 fn draw_agent(
-    f: &mut Frame,
+    f: &mut Buffer,
     app: &App,
     t: &Theme,
     area: Rect,
@@ -525,12 +598,12 @@ fn draw_agent(
         t.chrome
     };
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(row, Style::default().bg(bg));
-    f.buffer_mut().set_string(area.x + 1, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
+    f.set_style(row, Style::default().bg(bg));
+    f.set_string(area.x + 1, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
     let num = format!("{n} ");
-    f.buffer_mut().set_string(area.x + 3, y, &num, Style::default().fg(t.dim).bg(bg));
+    f.set_string(area.x + 3, y, &num, Style::default().fg(t.dim).bg(bg));
     let name = truncate(agent.label(), (area.width as usize).saturating_sub(14));
-    f.buffer_mut().set_string(area.x + 3 + num.width() as u16, y, &name, Style::default().fg(t.foreground).bg(bg));
+    f.set_string(area.x + 3 + num.width() as u16, y, &name, Style::default().fg(t.foreground).bg(bg));
     let age = agent.since(crate::app::now_ms());
     let age_w = age.width() as u16;
     // A fold chevron when it has sub-agents: ▾ open, ▸ folded with the count,
@@ -551,11 +624,11 @@ fn draw_agent(
             t.dim
         };
         let at = area.right().saturating_sub(age_w + 6);
-        f.buffer_mut().set_string(at, y, &mark, Style::default().fg(color).bg(bg));
+        f.set_string(at, y, &mark, Style::default().fg(color).bg(bg));
         fold = Some(Rect { x: at, y, width: mark.width() as u16, height: 1 });
     }
-    f.buffer_mut().set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
-    f.buffer_mut().set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
+    f.set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
+    f.set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
     hits.push((Hit::AgentRow(agent.address.clone()), row));
     // After the row: a click on the chevron folds, not opens.
     if let Some(fold) = fold {
@@ -563,7 +636,7 @@ fn draw_agent(
     }
     if raised && y + 1 < area.bottom() {
         let bar = Rect { x: area.x + 1, y: y + 1, width: area.width.saturating_sub(2), height: 1 };
-        f.buffer_mut().set_style(bar, Style::default().bg(t.shadow));
+        f.set_style(bar, Style::default().bg(t.shadow));
         return y + 2;
     }
     y + 1

@@ -546,6 +546,9 @@ pub struct App {
     /// The sidebar's rows in the agents view as last drawn, top to bottom:
     /// what ↑↓ walk.
     pub agents_rows: Vec<Hit>,
+    /// How far the spaces list is scrolled down, in rows, so the open space
+    /// stays in view on a short window (the app scrolls it into view).
+    pub sidebar_scroll: u16,
     /// Where each pane was last drawn, from the last frame: the dividers'
     /// hit areas and the peek's.
     pub pane_rects: Vec<(String, Rect)>,
@@ -634,6 +637,7 @@ impl App {
             folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
             agents_rows: Vec::new(),
+            sidebar_scroll: 0,
             pane_rects: Vec::new(),
         }
     }
@@ -924,6 +928,39 @@ impl App {
     }
 
     /// The agents list as it is drawn: the sort, the folded groups, the trees.
+    /// The agents shown under a space's row, as the sidebar numbers them: a
+    /// kept sub-agent shows under its parent, unless pinned.
+    pub fn agents_in(&self, space: &crate::workspace::Space) -> Vec<&Terminal> {
+        if !self.agents_open {
+            return Vec::new();
+        }
+        let listed: Vec<&Terminal> = space
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.addresses())
+            .filter_map(|a| self.model.terminals.get(&a))
+            .filter(|t| t.is_agent())
+            .collect();
+        let nested: std::collections::BTreeSet<String> = listed
+            .iter()
+            .flat_map(|a| self.model.children(&a.address).into_iter().map(|(k, _)| k.address.clone()))
+            .collect();
+        let mut agents: Vec<&Terminal> = listed.into_iter().filter(|t| t.pinned() || !nested.contains(&t.address)).collect();
+        let urgency = |a: &Terminal| {
+            self.model.children(&a.address).iter().map(|(k, _)| k.kid_priority()).fold(a.priority(), u8::max)
+        };
+        agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(urgency(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
+        // Each parent's sub-agents are rows of their own under it, unless
+        // the parent is folded.
+        let mut rows = Vec::new();
+        for agent in agents {
+            let kids = if self.folded_agents.contains(&agent.address) { Vec::new() } else { self.model.children(&agent.address) };
+            rows.push(agent);
+            rows.extend(kids.into_iter().map(|(k, _)| k));
+        }
+        rows
+    }
+
     pub fn agents_list(&self) -> crate::agents::List {
         crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list)
     }

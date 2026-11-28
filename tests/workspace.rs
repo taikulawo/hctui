@@ -510,3 +510,30 @@ fn a_machine_that_is_down_offers_to_reconnect() {
     let button = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
     assert!(button.is_some(), "the reconnect button is drawn: {}", window.screen());
 }
+
+#[test]
+fn the_open_space_stays_in_view_on_a_short_sidebar() {
+    let session = Session::new();
+    // Many spaces, each with a shell: the last is opened.
+    let mut addresses = Vec::new();
+    for n in 0..8 {
+        let folder = session.root.join("home").join(format!("space{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        addresses.push(session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker(&format!("marker{n}"))], &format!("marker{n}")));
+    }
+    let mut window = Window::open(&session);
+    window.until("the spaces", |w| w.app.ws.spaces.len() == 8);
+    // A short window: only a few sidebar rows fit.
+    window.resize(110, 14);
+    // Open the last space: its row must come into view.
+    let last = window.app.ws.spaces.last().map(|s| s.id.clone()).expect("a space");
+    window.app.run_action(herdr_tui::command::Action::new("space.select").with("id", last.clone()));
+    window.draw();
+    let row = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Space(last.clone())).map(|(_, r)| *r);
+    let hits: Vec<String> = window.app.hits.iter().map(|(h, _)| format!("{h:?}")).collect();
+    let row = row.unwrap_or_else(|| panic!("the open space is drawn; hits: {hits:?}\nscroll {}\n{}", window.app.sidebar_scroll, window.screen()));
+    assert!(row.y < 14, "its row is inside the window: {row:?}");
+    assert!(row.height > 0, "and it is not scrolled away");
+    assert!(window.app.sidebar_scroll > 0, "the list scrolled to it: {}", window.screen());
+    let _ = addresses;
+}

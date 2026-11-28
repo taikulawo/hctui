@@ -212,7 +212,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 - Space status shows only when something needs you (● blocked/done) —
   **done** (a dot at the row's right).
 - Right-click: Rename, New/Open/Remove worktree (in git), Close — **done**.
-- The active space scrolls into view — **todo** (the TUI draws only what fits).
+- The active space scrolls into view — **done**.
 
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
 - A row per agent: program icon, name, space (and detail when needed), the
