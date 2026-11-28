@@ -1451,17 +1451,25 @@ impl App {
         self.core().call(tag, method, params);
     }
 
-    /// Asks the shown space's folder for its branch, for the status line.
+    /// Asks for a branch, in turn: the shown space first, then each other
+    /// space's, so every row's git tail fills in without a burst of calls.
     pub fn poll_branch(&mut self) {
-        let Some(space) = self.ws.space() else { return };
+        let spaces = &self.ws.spaces;
+        if spaces.is_empty() {
+            return;
+        }
+        let shown = self.ws.active.as_ref().and_then(|id| spaces.iter().position(|s| &s.id == id));
+        let at = shown.unwrap_or(self.branch_turn % spaces.len());
+        self.branch_turn = at + 1;
+        let space = &spaces[at];
         let folder = space.folder.clone();
         if folder.is_empty() {
             return;
         }
-        let machine = space.machine.clone();
+        let (id, machine) = (space.id.clone(), space.machine.clone());
         let (method, params) = crate::files::branch_call(&folder, machine.as_deref());
         let tag = self.core().new_tag();
-        self.pending.insert(tag, Pending::Branch);
+        self.pending.insert(tag, Pending::Branch { space: id });
         self.core().call(tag, method, params);
     }
 

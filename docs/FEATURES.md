@@ -199,7 +199,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 ### 4.2 Spaces (`spaces` mod)
 - One row per space: stable color avatar with the name's leading emoji or
   letter, name, and — only when unusual — repo · branch and ↑ahead ↓behind.
-  **done**: a stable color from the space's id, an emoji avatar; the git tail is **todo**.
+  **done** (a stable color from the space's id, an emoji avatar, and the
+  folder's `⎇ branch` once it is read).
 - Worktrees nest under their main checkout, moved with `space.move`.
   **todo** (the checkout itself is done, see 4.14; the nesting is not).
 - Grouped by machine once there is more than one: header with monitor/server

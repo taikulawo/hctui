@@ -475,7 +475,12 @@ fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: u
     f.set_string(area.x + 1, y, &letter, Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD));
     let name = truncate(&space.label(), 15);
     f.set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
-    let tail = space.folder.replace(' ', "");
+    // In a repo, the branch says more than the folder (the name already is
+    // the folder's); otherwise the folder does.
+    let mut tail = space.folder.replace(' ', "");
+    if let Some(branch) = app.space_branches.get(&space.id) {
+        tail = format!("⎇ {branch}");
+    }
     let at = area.x + 4 + name.width() as u16;
     let room = (area.right() as usize).saturating_sub(at as usize + 1);
     if !tail.is_empty() && room > 3 {

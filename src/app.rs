@@ -165,8 +165,10 @@ pub(crate) enum Pending {
     Changes,
     /// The Changes panel's numstat.
     Numstat,
-    /// The shown space's folder's branch, for the status line.
-    Branch,
+    /// A space's folder's branch, for the status line and the space's row.
+    Branch {
+        space: String,
+    },
     /// The Changes panel's diff, for a file.
     Diff {
         path: String,
@@ -472,6 +474,10 @@ pub struct App {
     pub notice: Option<String>,
     /// The shown space's folder's git branch, when it is in a repo.
     pub branch: Option<String>,
+    /// Each space's folder's branch, by space id, for the row's tail.
+    pub space_branches: std::collections::BTreeMap<String, String>,
+    /// The space whose branch is asked for next, in turn.
+    pub(crate) branch_turn: usize,
     last_branch: Instant,
     pub(crate) pending: HashMap<u64, Pending>,
     chats: HashMap<String, Transcript>,
@@ -607,6 +613,8 @@ impl App {
             sides: HashMap::new(),
             notice: None,
             branch: None,
+            space_branches: std::collections::BTreeMap::new(),
+            branch_turn: 0,
             last_branch: Instant::now(),
             pending: HashMap::new(),
             chats: HashMap::new(),
@@ -1460,12 +1468,23 @@ impl App {
                 }
                 true
             }
-            Some(Pending::Branch) => {
+            Some(Pending::Branch { space }) => {
                 // A folder that isn't in a repo has no branch; nothing is said.
-                self.branch = result
+                let branch = result
                     .ok()
                     .map(|v| crate::files::exec_text(&v).trim().to_string())
                     .filter(|b| !b.is_empty() && b != "HEAD");
+                match branch {
+                    Some(branch) => {
+                        self.space_branches.insert(space.clone(), branch);
+                    }
+                    None => {
+                        self.space_branches.remove(&space);
+                    }
+                }
+                if self.ws.active.as_deref() == Some(space.as_str()) {
+                    self.branch = self.space_branches.get(&space).cloned();
+                }
                 true
             }
             Some(Pending::Other) => {
@@ -1828,7 +1847,7 @@ impl App {
         }
         // The branch changes rarely and costs a `git` run: once in a while,
         // and never while an earlier answer is still coming.
-        if self.last_branch.elapsed() > Duration::from_secs(10) && !self.pending.values().any(|p| matches!(p, Pending::Branch)) {
+        if self.last_branch.elapsed() > Duration::from_secs(10) && !self.pending.values().any(|p| matches!(p, Pending::Branch { .. })) {
             self.last_branch = Instant::now();
             self.poll_branch();
         }

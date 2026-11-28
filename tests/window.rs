@@ -881,6 +881,7 @@ fn the_status_line_names_the_branch() {
     window.until("the branch", |w| w.app.branch.as_deref() == Some("topic"));
     window.draw();
     assert!(window.screen().contains("· topic"), "the status line names it: {}", window.screen());
+    assert!(window.screen().contains("⎇ topic"), "and the space's row does: {}", window.screen());
 }
 
 #[test]
