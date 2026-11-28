@@ -50,7 +50,34 @@ impl App {
             return self.prompt_key(key);
         }
         if self.help {
-            self.help = false;
+            // The key sheet: Esc closes, typing narrows it, Enter closes.
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.help = false;
+                    self.help_filter.clear();
+                }
+                KeyCode::Backspace => {
+                    self.help_filter.pop();
+                }
+                KeyCode::Char(c) if !ctrl && !alt => self.help_filter.push(c),
+                _ => {}
+            }
+            return true;
+        }
+        if self.settings_open {
+            // The settings sheet: ←/→ switch sections, Esc closes.
+            const SECTIONS: &[&str] = &["look", "alerts", "machines"];
+            let at = SECTIONS.iter().position(|s| *s == self.settings_section).unwrap_or(0);
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.settings_open = false,
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.settings_section = SECTIONS[(at + SECTIONS.len() - 1) % SECTIONS.len()].into();
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                    self.settings_section = SECTIONS[(at + 1) % SECTIONS.len()].into();
+                }
+                _ => {}
+            }
             return true;
         }
         // A peek takes Esc (close) and Enter (keep), and every other key goes

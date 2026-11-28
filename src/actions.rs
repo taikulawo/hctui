@@ -703,8 +703,9 @@ impl App {
                 Ok(true)
             }
             "app.settings" => {
-                let where_ = crate::config::home().map(|p| p.display().to_string()).unwrap_or_else(|| "~/.config/herdr-tui".into());
-                self.notice = Some(format!("settings: {where_}/settings.json and keys.json"));
+                // The settings sheet: look, alerts and machines, in the window.
+                self.settings_section = action.str("section").unwrap_or("look").to_string();
+                self.settings_open = true;
                 Ok(true)
             }
             "app.theme" => {

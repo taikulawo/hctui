@@ -331,6 +331,12 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("ctrl-alt-shift-escape", "app.reset"),
 ];
 
+/// The key the window binds to a command by default, as `ctrl-shift-t`, for
+/// the palette and the help sheet. None when no default key names it.
+pub fn key_for(name: &str) -> Option<&'static str> {
+    BINDINGS.iter().find(|(_, action)| Action::parse(action).name == name).map(|(key, _)| *key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +396,15 @@ mod tests {
         let mut line = Action::new("terminal.open");
         line.args.insert("argv".into(), Value::String("make test".into()));
         assert_eq!(line.argv(), ["make", "test"]);
+    }
+
+    #[test]
+    fn a_command_finds_its_default_key() {
+        assert_eq!(key_for("tab.new"), Some("ctrl-shift-t"));
+        assert_eq!(key_for("app.reset"), Some("ctrl-alt-shift-escape"));
+        assert_eq!(key_for("pane.split"), Some("ctrl-shift-o"), "the first binding that names it");
+        assert_eq!(key_for("space.new"), Some("ctrl-shift-n"));
+        assert_eq!(key_for("no.such.command"), None);
     }
 
     #[test]

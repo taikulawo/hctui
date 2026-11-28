@@ -85,7 +85,7 @@ that needs the core to know something new is a core change, not one here.
 | 61 | `app.whats_new` | — | **desktop** (release notes after an update) |
 | 62 | `app.feedback` | message, from | **desktop** (sends to the vendor) |
 | 63 | `app.palette` | — | **done**; show each command's key |
-| 64 | `app.settings` | section | **todo**: a settings dialog (look, alerts, machines, privacy) |
+| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here) |
 | 65 | `app.check_updates` | — | **desktop** |
 | 66 | `app.update_core` | — | **desktop** (the core's own `hc update`) |
 | 67 | `app.reset` | — | **done**; add the reserved escape hatch |
@@ -116,12 +116,12 @@ Commands this window adds because a terminal needs them (not in the app):
 |-----|-----------|-------------|
 | alt-1..9 | `space.select:N` | **done** |
 | alt-h/j/k/l, alt-←/→ | `pane.go` | **done** |
-| alt-shift-h/j/k/l | `pane.swap` | **todo** |
+| alt-shift-h/j/k/l | `pane.swap` | **done** |
 | ctrl-+, ctrl-= / ctrl-- / ctrl-0 | `app.zoom_*` | **desktop** |
-| ctrl-1..9 | `tab.select:N` | **todo** |
+| ctrl-1..9 | `tab.select:N` | **done** |
 | ctrl-pagedown / ctrl-pageup | `tab.next` / `tab.prev` | **done** |
 | ctrl-tab / ctrl-shift-tab | `tab.next` / `tab.prev` | **done** |
-| alt-] / alt-[ | `tab.next` / `tab.prev` | **todo** |
+| alt-] / alt-[ | `tab.next` / `tab.prev` | **done** |
 | ctrl-shift-pagedown / pageup | `space.next` / `space.prev` | **done** |
 | alt-down / alt-up | `agent.next` / `agent.prev` | **done** |
 | ctrl-?, ctrl-shift-/, ctrl-shift-? | `app.help` | **done** (ctrl-?); add the shifted spellings |
@@ -130,20 +130,20 @@ Commands this window adds because a terminal needs them (not in the app):
 | ctrl-shift-t | `tab.new` | **done** |
 | ctrl-shift-k | `mod.open:picker` | **done** as ^K (`app.picker`) |
 | ctrl-shift-p | `app.palette` | **done** (^P too) |
-| ctrl-, | `app.settings` | **todo** |
+| ctrl-, | `app.settings` | **done** |
 | ctrl-shift-o / ctrl-shift-e | `pane.split:right` / `:down` | **done** |
 | ctrl-shift-w | `tab.close` | **done** |
 | ctrl-shift-x | `pane.close` | **done** |
 | ctrl-shift-z | `pane.zoom` | **done** |
 | ctrl-shift-l | `layout.switch` | **desktop** |
 | f2 / shift-f2 | `tab.rename` / `space.rename` | **done** |
-| ctrl-backspace | `send:^W` | **todo** |
-| ctrl-left / ctrl-right | `send:ESC b` / `send:ESC f` | **todo** |
-| ctrl-shift-c / ctrl-shift-v | `terminal.copy` / `terminal.paste` | **todo** (TUI binds them in its default file only) |
+| ctrl-backspace | `send:^W` | **done** |
+| ctrl-left / ctrl-right | `send:ESC b` / `send:ESC f` | **done** |
+| ctrl-shift-c / ctrl-shift-v | `terminal.copy` / `terminal.paste` | **done** |
 | ctrl-shift-f | `terminal.search` | **done** |
 | ctrl-v | `terminal.paste_image` | **desktop** |
-| ctrl-insert / shift-insert | copy / paste | **todo** |
-| ctrl-alt-shift-escape | reserved `app.reset` | **todo** |
+| ctrl-insert / shift-insert | copy / paste | **done** |
+| ctrl-alt-shift-escape | reserved `app.reset` | **done** |
 
 The app's key file also supports object bindings (`{"command":..,"args":{..}}`),
 `send:<text>`, `<mod>.<command>` and `terminal` (unbind). This window reads
@@ -298,9 +298,9 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
   **todo**: totals, gutter, hunks, commit, limits.
 
 ### 4.12 Help (`help` mod)
-- The keys from `keys.json`, grouped by command prefix, each with its action
-  spelled out; a filter field; Esc closes. **todo** (the TUI's `?` is a fixed
-  sheet; it must list the person's keys and filter).
+- The keys from `keys.json`, each with its action spelled out; a filter;
+  Esc closes. **done** (the window's fixed gestures first, then the person's
+  keys; typing narrows).
 
 ### 4.13 Machine add (`machine-add` mod)
 - Reads `~/.ssh/config` (with `Include`), lists its hosts, adds one with a
@@ -341,7 +341,7 @@ strings and the `name:first-arg` shorthand; objects are **todo**; mods are
 
 ### 4.18 Command palette (`frame/palette`)
 - Every command by name, its key, type to filter, Enter runs (asking for
-  required arguments). **done**; **todo**: show the key.
+  required arguments). **done**.
 
 ### 4.19 Settings (`frame/settings`)
 - Look (theme, fonts, zoom), Alerts (sounds), Updates, Machines, Privacy

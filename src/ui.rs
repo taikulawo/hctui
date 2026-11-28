@@ -43,7 +43,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, &t, rows[1], &mut hits);
     // Overlays sit on top and take every click.
     if app.help {
-        draw_keys(f, &t, area);
+        draw_keys(f, app, &t, area);
+        hits.clear();
+    } else if app.settings_open {
+        draw_settings(f, app, &t, area);
         hits.clear();
     } else if app.prompt.is_some() {
         draw_prompt(f, app, &t, area, &mut hits);
@@ -1428,7 +1431,11 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
     let rows: Vec<(String, String)> = if palette.commands {
         crate::find::commands(&palette.query)
             .iter()
-            .map(|cmd| (cmd.name.to_string(), cmd.about.to_string()))
+            .map(|cmd| {
+                // The command's key, then what it does, as the app's palette shows.
+                let key = crate::command::key_for(cmd.name).unwrap_or("");
+                (cmd.name.to_string(), if key.is_empty() { cmd.about.to_string() } else { format!("{key}  ·  {}", cmd.about) })
+            })
             .collect()
     } else {
         crate::find::picker(&app.model, &app.ws, &palette.query, palette.show_earlier)
@@ -1587,33 +1594,36 @@ fn draw_find(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
 }
 
 /// `?`: every key and every mouse gesture, over the window.
-fn draw_keys(f: &mut Frame, t: &Theme, area: Rect) {
-    const KEYS: &[(&str, &str)] = &[
-        ("^P / ^K", "every command by name"),
-        ("^T", "the terminal or the chat of the pane"),
-        ("^E", "the chat, then its tool calls"),
-        ("^B", "the sidebar: ↑↓ pick, Enter open"),
-        ("^N", "split the pane: right (⇧^E down, ⇧^O right)"),
-        ("⇧^T", "a new tab"),
-        ("⇧^W", "close the tab"),
-        ("⇧^X", "close the pane"),
-        ("⇧^Z", "zoom the pane"),
-        ("⇧^N", "a new space"),
-        ("alt+1..9", "show a space"),
-        ("alt+hjkl", "move between panes"),
-        ("alt+↑↓", "the previous / next agent"),
-        ("^PgUp/Dn", "the previous / next tab"),
-        ("⇧^PgUp/Dn", "the previous / next space"),
-        ("^Q", "quit; every program keeps running"),
-        ("Enter", "in the composer: send (Alt+Enter: new line)"),
+fn draw_keys(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
+    // The person's own keys, from keys.json, each with what it does; the
+    // window's fixed gestures after them. A filter narrows by key or action.
+    let filter = app.help_filter.to_lowercase();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    // The window's fixed gestures first, so they are always in view.
+    const GESTURES: &[(&str, &str)] = &[
         ("click", "a space, agent or tab opens it; a pane takes keys"),
         ("drag", "over a pane: select text (copied on release)"),
         ("wheel", "the program's if it takes the mouse, else history"),
         ("⇧wheel", "always the history; middle click pastes"),
         ("right-click", "a pane's menu, or the program's if it takes the mouse"),
     ];
+    for (key, what) in GESTURES {
+        if filter.is_empty() || key.to_lowercase().contains(&filter) || what.to_lowercase().contains(&filter) {
+            rows.push(((*key).to_string(), (*what).to_string()));
+        }
+    }
+    // Then the person's own keys, from keys.json.
+    for (key, action) in app.keys.bindings() {
+        let what = match action.strip_prefix("send:") {
+            Some(sent) => format!("type {sent}"),
+            None => action.clone(),
+        };
+        if filter.is_empty() || key.to_lowercase().contains(&filter) || what.to_lowercase().contains(&filter) {
+            rows.push((key, what));
+        }
+    }
     let width = 78.min(area.width.saturating_sub(4)).max(24);
-    let height = (KEYS.len() as u16 + 4).min(area.height);
+    let height = (rows.len() as u16 + 5).min(area.height);
     let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     f.render_widget(Clear, pop);
     let block = Block::default()
@@ -1624,14 +1634,19 @@ fn draw_keys(f: &mut Frame, t: &Theme, area: Rect) {
     let inner = block.inner(pop);
     f.render_widget(block, pop);
     let mut lines = vec![Line::from("")];
-    for (key, what) in KEYS {
+    // The filter line.
+    let shown = if filter.is_empty() { "type to filter…".to_string() } else { app.help_filter.clone() };
+    let style = if filter.is_empty() { Style::default().fg(t.dim) } else { Style::default().fg(t.foreground) };
+    lines.push(Line::from(Span::styled(format!(" {shown}"), style)));
+    let room = inner.height.saturating_sub(4) as usize;
+    for (key, what) in rows.iter().take(room) {
         lines.push(Line::from(vec![
-            Span::styled(format!(" {key:<12}"), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-            Span::styled((*what).to_string(), Style::default().fg(t.foreground)),
+            Span::styled(format!(" {key:<18}"), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(what.clone(), Style::default().fg(t.foreground)),
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(" any key closes this", Style::default().fg(t.dim))));
+    lines.push(Line::from(Span::styled(" type to filter · Esc closes ", Style::default().fg(t.dim))));
     f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
 }
 
@@ -1674,6 +1689,80 @@ fn tilde(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+/// The settings sheet: look, alerts and machines, in the window, with where
+/// the files live. ←/→ switch sections; Esc closes.
+fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
+    let width = 64.min(area.width.saturating_sub(4)).max(30);
+    let height = 16.min(area.height);
+    let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
+    f.render_widget(Clear, pop);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.surface))
+        .title(Span::styled(" Settings ", Style::default().fg(t.dim)));
+    let inner = block.inner(pop);
+    f.render_widget(block, pop);
+    let mut lines: Vec<Line> = vec![Line::from("")];
+    // The section tabs, the open one picked out.
+    let mut tabs: Vec<Span> = Vec::new();
+    for (i, (id, label)) in [("look", "Look"), ("alerts", "Alerts"), ("machines", "Machines")].iter().enumerate() {
+        let on = app.settings_section == *id;
+        let style = if on { Style::default().fg(t.foreground).add_modifier(Modifier::BOLD) } else { Style::default().fg(t.dim) };
+        if i > 0 {
+            tabs.push(Span::styled("   ", Style::default().fg(t.dim)));
+        }
+        tabs.push(Span::styled(format!(" {label} "), style));
+    }
+    lines.push(Line::from(tabs));
+    lines.push(Line::from(""));
+    let files = crate::config::home().map(|p| p.display().to_string()).unwrap_or_else(|| "~/.config/herdr-tui".into());
+    match app.settings_section.as_str() {
+        "alerts" => {
+            lines.push(Line::from(Span::styled(
+                format!(" sounds (the terminal bell): {}", if app.sounds { "on" } else { "off" }),
+                Style::default().fg(t.foreground),
+            )));
+            lines.push(Line::from(Span::styled("   an agent needing you or finishing rings it", Style::default().fg(t.dim))));
+            lines.push(Line::from(Span::styled(format!("   set \"sounds\" in {files}/settings.json"), Style::default().fg(t.dim))));
+        }
+        "machines" => {
+            if app.model.machines.is_empty() {
+                lines.push(Line::from(Span::styled(" no other machines; add one with + Add machine", Style::default().fg(t.dim))));
+            }
+            for machine in app.model.machines.values().filter(|m| !m.temporary) {
+                let word = if machine.connected() { "connected".to_string() } else { machine.note().to_string() };
+                lines.push(Line::from(Span::styled(
+                    format!(" ● {}   {word}", machine.name),
+                    Style::default().fg(if machine.connected() { t.done } else { t.blocked }),
+                )));
+            }
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(" theme", Style::default().fg(t.dim))));
+            let mut row: Vec<Span> = Vec::new();
+            for (name, _) in crate::theme::THEMES {
+                let on = app.theme == *name;
+                let style = if on {
+                    Style::default().fg(t.solid_foreground).bg(t.accent)
+                } else {
+                    Style::default().fg(t.foreground)
+                };
+                row.push(Span::styled(format!(" {name} "), style));
+                row.push(Span::raw(" "));
+            }
+            lines.push(Line::from(row));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(format!(" sidebar: {}", if app.sidebar_open { "shown" } else { "hidden" }), Style::default().fg(t.foreground))));
+            lines.push(Line::from(Span::styled(format!(" agents list: {}", if app.agents_open { "shown" } else { "hidden" }), Style::default().fg(t.foreground))));
+            lines.push(Line::from(Span::styled(format!(" settings.json, keys.json: {files}"), Style::default().fg(t.dim))));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(" ←/→ section · Esc close ", Style::default().fg(t.dim))));
+    f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
 }
 
 /// The axis a split goes along, for the header's label.

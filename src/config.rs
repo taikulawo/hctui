@@ -162,6 +162,7 @@ pub const DEFAULT_KEYS: &str = r#"{
     "ctrl-shift-b": "layout.toggle:sidebar",
     "ctrl-shift-f": "terminal.search",
     "ctrl-shift-p": "app.palette",
+    "ctrl-,": "app.settings",
     "ctrl-pageup": "tab.prev",
     "ctrl-pagedown": "tab.next",
     "ctrl-shift-pageup": "space.prev",

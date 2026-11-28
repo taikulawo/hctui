@@ -430,6 +430,12 @@ pub struct App {
     pub sidebar_rows: Vec<Hit>,
     /// `?`: the keys and the mouse, over everything.
     pub help: bool,
+    /// The help sheet's filter: type to narrow the key list.
+    pub help_filter: String,
+    /// The settings sheet: what the window shows and how it sounds.
+    pub settings_open: bool,
+    /// The settings sheet's section: look, alerts, machines.
+    pub settings_section: String,
     /// `^E` in the chat: each tool call on its own row instead of a count.
     pub show_tools: bool,
     /// The Chat / Terminal side per terminal, so a peek keeps its choice.
@@ -541,6 +547,9 @@ impl App {
             find: None,
             sidebar_rows: Vec::new(),
             help: false,
+            help_filter: String::new(),
+            settings_open: false,
+            settings_section: "look".into(),
             show_tools: false,
             sides: HashMap::new(),
             notice: None,

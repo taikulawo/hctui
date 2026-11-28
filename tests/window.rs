@@ -113,10 +113,16 @@ fn the_help_sheet_lists_the_keys() {
     window.chord(KeyCode::Char('?'), NONE);
     let screen = window.screen();
     assert!(screen.contains("Keys"), "the sheet's title");
-    assert!(screen.contains("^Q"), "quit is on it");
-    assert!(screen.contains("wheel"), "and the mouse");
-    window.chord(KeyCode::Char('x'), NONE);
-    assert!(!window.screen().contains("any key closes this"), "any key closes it");
+    assert!(screen.contains("wheel"), "the mouse gestures are on it");
+    assert!(screen.contains("type to filter"), "and it says how to narrow it");
+    // Typing narrows the list; Esc closes it.
+    window.type_text("wheel");
+    window.draw();
+    assert_eq!(window.app.help_filter, "wheel");
+    assert!(window.screen().contains("wheel"), "the match stays");
+    window.press(KeyCode::Esc, NONE);
+    assert!(!window.app.help, "Esc closes the sheet");
+    assert!(window.app.help_filter.is_empty(), "and clears the filter");
 }
 
 #[test]
@@ -639,4 +645,29 @@ fn the_escape_hatch_always_resets_the_screen() {
     window.press(esc, CTRL | KeyModifiers::ALT | KeyModifiers::SHIFT);
     assert!(window.app.sidebar_open, "the sidebar is back");
     assert_eq!(window.app.theme, "graphite", "the theme is back");
+}
+
+#[test]
+fn the_settings_sheet_shows_look_alerts_and_machines() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    window.app.run_action(herdr_tui::command::Action::new("app.settings"));
+    window.draw();
+    assert!(window.app.settings_open, "the settings sheet is open");
+    let screen = window.screen();
+    assert!(screen.contains("Settings"), "its title: {screen}");
+    assert!(screen.contains("Look"), "the look section");
+    assert!(screen.contains("graphite"), "the theme is offered");
+    // ←/→ switch sections.
+    window.press(KeyCode::Right, NONE);
+    assert_eq!(window.app.settings_section, "alerts");
+    window.draw();
+    assert!(window.screen().contains("sounds"), "the alerts section");
+    window.press(KeyCode::Right, NONE);
+    assert_eq!(window.app.settings_section, "machines");
+    // Esc closes it.
+    window.press(KeyCode::Esc, NONE);
+    assert!(!window.app.settings_open);
 }
