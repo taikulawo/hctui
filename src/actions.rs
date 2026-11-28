@@ -40,6 +40,21 @@ impl App {
                 let place = Place::NewSpace { name, folder: folder.clone(), machine: machine.clone(), focus };
                 self.spawn_terminal(action.argv_task(), None, folder, machine, place)
             }
+            "space.reopen" => {
+                // A closed space's folder, opened again as a new space.
+                let folder = match action.str("folder") {
+                    Some(folder) => folder.to_string(),
+                    None => {
+                        let Some((_, folder, _)) = self.recent_spaces.first().cloned() else {
+                            return Err("no closed space to reopen".into());
+                        };
+                        folder
+                    }
+                };
+                let machine = action.str("machine").map(str::to_owned).or_else(|| self.recent_spaces.first().and_then(|(_, _, m)| m.clone()));
+                let place = Place::NewSpace { name: String::new(), folder: folder.clone(), machine: machine.clone(), focus: true };
+                self.spawn_terminal(Vec::new(), None, folder, machine, place)
+            }
             "space.close" => {
                 let id = self.target_space(action.str("id"))?;
                 if action.bool("confirmed") != Some(true) {
@@ -1024,6 +1039,13 @@ impl App {
 
     fn close_space(&mut self, id: &str) -> Result<bool, String> {
         let machine = self.ws.space_by_id(id).and_then(|s| s.machine.clone());
+        // Remember it so it can be reopened, newest first, as the app does.
+        if let Some(space) = self.ws.space_by_id(id) {
+            let (label, folder) = (space.label(), space.folder.clone());
+            self.recent_spaces.retain(|(l, _, m)| !(l == &label && m == &machine));
+            self.recent_spaces.insert(0, (label, folder, machine.clone()));
+            self.recent_spaces.truncate(10);
+        }
         let tabs: Vec<String> = self.ws.space_by_id(id).map(|s| s.tabs.iter().map(|t| t.id.clone()).collect()).unwrap_or_default();
         for tab in &tabs {
             if let Some(tab) = self.ws.tab(tab) {

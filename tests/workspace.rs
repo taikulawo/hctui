@@ -556,3 +556,22 @@ fn adding_a_machine_offers_the_ssh_configs_hosts() {
     assert!(menu.items.iter().any(|(label, _)| label.contains("box")));
     assert!(!menu.items.iter().any(|(label, _)| label.contains('*')), "a pattern is not");
 }
+
+#[test]
+fn a_closed_space_can_be_reopened() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let address = session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")], "ready");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("ready"));
+    let id = window.app.ws.space().map(|s| s.id.clone()).expect("a space");
+    window.app.run_action(herdr_tui::command::Action::new("space.close").with("id", id).with("confirmed", true));
+    window.until("it closed", |w| w.app.ws.spaces.is_empty());
+    assert_eq!(window.app.recent_spaces.len(), 1, "it is remembered");
+    window.app.run_action(herdr_tui::command::Action::new("space.reopen"));
+    window.until("it opened again", |w| w.app.ws.spaces.len() == 1);
+    let space = window.app.ws.space().expect("a space");
+    assert_eq!(space.folder, folder.to_str().unwrap(), "in the same folder");
+    let _ = address;
+}

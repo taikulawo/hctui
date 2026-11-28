@@ -551,6 +551,9 @@ pub struct App {
     pub sidebar_scroll: u16,
     /// The ssh config the machine-add menu reads; None: `~/.ssh/config`.
     pub ssh_config: Option<std::path::PathBuf>,
+    /// Spaces closed this session, newest first, with the folder to reopen
+    /// them in: the app's "recent spaces".
+    pub recent_spaces: Vec<(String, String, Option<String>)>,
     /// Where each pane was last drawn, from the last frame: the dividers'
     /// hit areas and the peek's.
     pub pane_rects: Vec<(String, Rect)>,
@@ -641,6 +644,7 @@ impl App {
             agents_rows: Vec::new(),
             sidebar_scroll: 0,
             ssh_config: None,
+            recent_spaces: Vec::new(),
             pane_rects: Vec::new(),
         }
     }

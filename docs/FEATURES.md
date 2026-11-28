@@ -18,7 +18,7 @@ that needs the core to know something new is a core change, not one here.
 
 ---
 
-## 1. Commands (79 in the app, `herdr-app commands`)
+## 1. Commands (79 in the app, `herdr-app commands`; 80 here, with `space.reopen`)
 
 | # | command | app | this window |
 |---|---------|-----|-------------|
@@ -374,7 +374,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | OSC 7577 resume | core | **done** (core) |
 | OSC 52 copy | yes | **done** |
 | ctrl-click address → peek; URL/file → system open | yes | **done** |
-| recent spaces (closed ones, to reopen) | yes | **todo** |
+| recent spaces (closed ones, to reopen) | yes | **done** (`space.reopen`, the newest 10) |
 | agent navigation order published by the list | yes | **done** (same order the sidebar uses) |
 | pin migration for terminals started elsewhere | yes | n/a (no local pin store) |
 | `herdr-app commands` (list every command) | CLI | **done** (`--commands`); `ls`/`status`/`do`/`shot`/`check` are **desktop** or need a running window |

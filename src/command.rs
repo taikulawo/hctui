@@ -33,6 +33,10 @@ pub const COMMANDS: &[Command] = &[
         ("id", false, "Default: the shown one"),
         ("confirmed", false, "true skips the question"),
     ]),
+    cmd("space.reopen", "Open a space closed this session again.", &[
+        ("folder", false, "Default: the newest one closed"),
+        ("machine", false, ""),
+    ]),
     cmd("space.rename", "Rename a space; empty goes back to its folder's name.", &[
         ("id", false, "Default: the shown one"),
         ("name", false, "The new name"),
