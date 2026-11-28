@@ -489,6 +489,19 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     // The conversation is a column in the middle of the pane, as the app has it.
     let width = ((area.width as usize) * 2 / 5).clamp(24, 110);
     let left = area.x + ((area.width as usize).saturating_sub(width) / 2) as u16;
+    // Nothing to show: say why, instead of a blank pane that looks broken.
+    if blocks.is_empty()
+        && let Some(missing) = app.chat_missing(&address)
+    {
+        let say = wrap(&missing.say(), width);
+        let top = area.y + (area.height.saturating_sub(say.len() as u16) / 2);
+        let lines: Vec<Line> = say.into_iter().map(|l| Line::from(Span::styled(l, Style::default().fg(DIM)))).collect();
+        f.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(BG)),
+            Rect { x: left, y: top, width: width as u16, height: area.height.saturating_sub(top - area.y) },
+        );
+        return;
+    }
     let mut lines: Vec<Line> = vec![Line::from("")];
     for block in &blocks {
         match block {
@@ -695,19 +708,31 @@ fn draw_composer(f: &mut Frame, app: &mut App, area: Rect) {
         .title(Span::styled(format!(" {label} "), Style::default().fg(DIM)));
     let inner = block.inner(box_);
     f.render_widget(block, box_);
-    let (text, cursor) = app.composer_lines(inner.width);
-    if text.is_empty() {
+    let (text, _) = app.composer_lines(inner.width);
+    // Where the text starts: the box's first line when there is any, and the
+    // hint's line when there isn't (the hint is what you type over).
+    let hint_row = inner.height.saturating_sub(1);
+    let (start, shown) = if text.is_empty() {
         // The hint sits on the last line of the box, as the app has it.
-        let at = inner.y + inner.height.saturating_sub(1);
-        f.buffer_mut().set_string(inner.x, at, "+  Enter send · Alt+Enter newline", Style::default().fg(FAINT).bg(BG));
+        f.buffer_mut().set_string(
+            inner.x,
+            inner.y + hint_row,
+            "+  Enter send · Alt+Enter newline",
+            Style::default().fg(FAINT).bg(BG),
+        );
+        (hint_row, String::new())
     } else {
-        let paragraph = Paragraph::new(text).style(Style::default().fg(FG)).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(text.clone()).style(Style::default().fg(FG)).wrap(Wrap { trim: false });
         f.render_widget(paragraph, inner);
-        if app.focus == Focus::Composer {
-            let (x, y) = cursor;
-            if x < inner.width && y < inner.height {
-                f.set_cursor_position((inner.x + x, inner.y + y));
-            }
+        (0, text)
+    };
+    // The cursor is drawn whenever the composer has the keys, empty or not:
+    // an empty field with no cursor looks like it can't be typed in.
+    if app.focus == Focus::Composer {
+        let (x, y) = crate::app::cursor_in(&shown, app.composer_at.min(shown.len()), inner.width);
+        let (x, y) = (x, y.saturating_add(start));
+        if x < inner.width && y < inner.height {
+            f.set_cursor_position((inner.x + x, inner.y + y));
         }
     }
     // The model and its effort, at the right of the hint line.

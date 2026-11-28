@@ -63,8 +63,12 @@ impl Frame {
         (x < self.cols && y < self.rows).then(|| &self.cells[y as usize * self.cols as usize + x as usize])
     }
 
+    /// Every row's text, trailing blanks trimmed.
+    pub fn lines(&self) -> Vec<String> {
+        (0..self.rows).map(|y| self.line(y)).collect()
+    }
+
     /// The text of a row, trailing blanks trimmed: what a test reads back.
-    #[cfg(test)]
     pub fn line(&self, y: u16) -> String {
         (0..self.cols).filter_map(|x| self.cell(x, y)).map(|c| c.text.as_str()).collect::<String>().trim_end().into()
     }

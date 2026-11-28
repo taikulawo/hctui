@@ -10,6 +10,56 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// The last thing a program wrote on its screen that reads as an error, for a
+/// chat that would otherwise show nothing: an agent that fails to start says
+/// so on its terminal, and the chat must not be silently blank about it.
+pub fn failure(screen: &str) -> Option<String> {
+    // The newest line first: a crash prints below the prompt.
+    let line = screen.lines().rev().map(str::trim).find(|l| !l.is_empty() && looks_like_error(l))?;
+    Some(line.to_string())
+}
+
+fn looks_like_error(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("error")
+        || l.contains("missing environment variable")
+        || l.contains("not found")
+        || l.contains("no such file")
+        || l.contains("cannot start")
+        || l.contains("permission denied")
+        || l.contains("panicked at")
+        || l.contains("fatal")
+        || l.contains("unable to")
+}
+
+/// Why a chat has nothing to show, said in its place instead of a blank pane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Missing {
+    /// This program keeps no transcript this client can read.
+    NoTranscript { agent: String },
+    /// A known agent, but no session file for this folder yet.
+    NoSession { agent: String, cwd: String },
+    /// The file is there and empty: the agent hasn't written its first turn.
+    Empty,
+    /// The program failed on its screen before saying anything a chat can read.
+    Failed { what: String },
+}
+
+impl Missing {
+    pub fn say(&self) -> String {
+        match self {
+            Missing::NoTranscript { agent } => {
+                format!("{agent} keeps no transcript this window can read; ^T shows its terminal")
+            }
+            Missing::NoSession { agent, cwd } => {
+                format!("no {agent} session for {cwd} yet; ^T shows its terminal")
+            }
+            Missing::Empty => "the agent hasn't written anything yet".into(),
+            Missing::Failed { what } => what.clone(),
+        }
+    }
+}
+
 /// One line of the conversation as the chat draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
@@ -45,14 +95,39 @@ impl Transcript {
 
     /// `find`, with the home folder given: what the tests use.
     pub fn find_with(agent: &str, cwd: &str, home: &Path) -> Option<Transcript> {
-        let path = match agent {
+        let path = Transcript::session(agent, cwd, home)?;
+        Some(Transcript { path, read: 0, blocks: Vec::new(), model: None })
+    }
+
+    /// The session file `find` would read, without reading it.
+    fn session(agent: &str, cwd: &str, home: &Path) -> Option<PathBuf> {
+        match agent {
             a if a.contains("claude") => newest(&home.join(".claude/projects"), |dir| {
                 dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(&slug(cwd)))
             }),
             a if a.contains("codex") => newest_codex(&home.join(".codex/sessions"), cwd),
             _ => None,
-        }?;
-        Some(Transcript { path, read: 0, blocks: Vec::new(), model: None })
+        }
+    }
+
+    /// Why there is no transcript to read: so the chat can say so, rather
+    /// than draw nothing at all.
+    pub fn missing(agent: &str, cwd: &str) -> Missing {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        Transcript::missing_with(agent, cwd, &home)
+    }
+
+    /// `missing`, with the home folder given.
+    pub fn missing_with(agent: &str, cwd: &str, home: &Path) -> Missing {
+        if Transcript::session(agent, cwd, home).is_some() {
+            // The file is there; an empty one is the agent's first turn still
+            // being written.
+            Missing::Empty
+        } else if agent.contains("claude") || agent.contains("codex") {
+            Missing::NoSession { agent: agent.into(), cwd: cwd.into() }
+        } else {
+            Missing::NoTranscript { agent: if agent.is_empty() { "this program".into() } else { agent.into() } }
+        }
     }
 
     /// Finds the agent's session again, for a chat that is showing one the
@@ -364,6 +439,32 @@ mod tests {
         assert_eq!(parse(call), Some(Block::Tool { what: "Bash".into(), detail: "cargo test".into() }));
         let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/app.rs"}}]}}"#;
         assert_eq!(parse(read), Some(Block::Tool { what: "Read".into(), detail: "src/app.rs".into() }));
+    }
+
+    #[test]
+    fn a_program_that_failed_on_its_screen_is_what_an_empty_chat_says() {
+        let screen = "\n$ codex\n\n■ Missing environment variable: `SUPER_RELAY_KEY`.\n\n$ ";
+        assert_eq!(
+            failure(screen).as_deref(),
+            Some("■ Missing environment variable: `SUPER_RELAY_KEY`."),
+            "the newest error line, not the prompt below it"
+        );
+        // A working program's screen has nothing to report.
+        assert_eq!(failure("$ ls\nREADME.md  src\n$ "), None);
+        assert_eq!(failure(""), None);
+        // The newest failure wins over an older one still on screen.
+        assert_eq!(failure("error: one\nok\nfatal: two\n"), Some("fatal: two".into()));
+    }
+
+    #[test]
+    fn a_chat_with_no_session_says_why() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Transcript::missing_with("claude", "/repo", &dir);
+        assert_eq!(m, Missing::NoSession { agent: "claude".into(), cwd: "/repo".into() });
+        assert!(m.say().contains("^T"), "it says how to see the terminal instead");
+        assert_eq!(Transcript::missing_with("vim", "/repo", &dir), Missing::NoTranscript { agent: "vim".into() });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

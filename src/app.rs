@@ -347,6 +347,30 @@ impl App {
         view
     }
 
+    /// Why the chat has nothing to draw, when it has nothing: None once there
+    /// is a transcript with a turn in it. A program that failed on its screen
+    /// is what the chat says, since that is the news.
+    pub fn chat_missing(&mut self, address: &str) -> Option<chat::Missing> {
+        let (agent, cwd) = {
+            let t = self.model.terminals.get(address)?;
+            (t.agent.clone(), t.cwd.clone())
+        };
+        if let Some(transcript) = self.chats.get(address)
+            && !transcript.blocks.is_empty()
+        {
+            return None;
+        }
+        // What the program printed that reads as an error: the reason a chat
+        // is empty is usually on the terminal, not in a file.
+        if let Some(view) = self.views.get_mut(address) {
+            let screen = view.frame().lines().join("\n");
+            if let Some(failure) = chat::failure(&screen) {
+                return Some(chat::Missing::Failed { what: failure });
+            }
+        }
+        Some(chat::Transcript::missing(&agent, &cwd))
+    }
+
     pub fn chat_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
         let Some(t) = self.model.terminals.get(address) else {
             return Vec::new();
@@ -391,6 +415,12 @@ impl App {
 
     pub fn composer_lines(&self, width: u16) -> (String, (u16, u16)) {
         (self.composer.clone(), cursor_in(&self.composer, self.composer_at, width))
+    }
+
+    /// Whether the composer draws the terminal's cursor: whenever it has the
+    /// keys, so an empty field still looks like it takes typing.
+    pub fn composer_has_cursor(&self) -> bool {
+        self.focus == Focus::Composer
     }
 
     // ---- core messages ---------------------------------------------------

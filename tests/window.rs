@@ -143,6 +143,21 @@ fn the_quit_button_and_ctrl_q_both_leave_with_the_programs_running() {
 }
 
 #[test]
+fn the_composer_shows_a_cursor_even_when_it_is_empty() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the terminal", |w| w.screen().contains("x"));
+    // In the pane, the terminal's own cursor is the one that shows.
+    window.chord(KeyCode::Char('e'), CTRL);
+    assert!(window.app.composer_has_cursor(), "the chat composer took the keys");
+    assert!(window.app.composer.is_empty());
+    // A typed message keeps the cursor after it.
+    window.type_text("hi");
+    assert_eq!(window.app.composer_lines(40).1, (2, 0));
+}
+
+#[test]
 fn ctrl_q_quits_from_the_composer_too() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("x")], "x");
