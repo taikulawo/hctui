@@ -478,3 +478,35 @@ fn keeping_a_sub_agent_lands_it_in_its_parents_space() {
     window.until("the child kept", |w| w.app.ws.pane_of(&child).is_some());
     assert_eq!(window.app.ws.space_of_address(&child).map(|s| s.id.clone()), Some(space), "in its parent's space");
 }
+
+#[test]
+fn a_machine_that_is_down_offers_to_reconnect() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    // A machine the core reports as unreachable: its header draws `↻`.
+    window.app.model.machines.insert(
+        "vps".into(),
+        herdr_tui::model::Machine {
+            name: "vps".into(),
+            state: "unreachable".into(),
+            host: "vps.example".into(),
+            version: String::new(),
+            target: "vps".into(),
+            temporary: false,
+            keeps_running_after_logout: None,
+            why: Some("connection refused".into()),
+        },
+    );
+    window.app.ws.add_space(herdr_tui::workspace::Space::new(
+        "sp9",
+        "remote",
+        "/repo",
+        Some("vps".into()),
+        herdr_tui::workspace::Tab::new("tb9", "", herdr_tui::layout::Pane { id: "p9".into(), terminal: String::new(), size: Default::default(), name: String::new() }),
+    ));
+    window.draw();
+    let button = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
+    assert!(button.is_some(), "the reconnect button is drawn: {}", window.screen());
+}

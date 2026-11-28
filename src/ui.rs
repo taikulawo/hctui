@@ -352,6 +352,16 @@ fn draw_machine(
         f.buffer_mut().set_string(at, y, label, Style::default().fg(t.dim).bg(t.chrome));
         hits.push((Hit::NewSpaceOn(machine.map(Into::into)), Rect { x: at, y, width: 2, height: 1 }));
     }
+    // A machine whose line is down offers to dial again, as the app's header
+    // does; the click is `machine.connect`.
+    if let Some(name) = machine
+        && record.is_some_and(|m| !m.connected())
+        && at > end + 5
+    {
+        let reconnect = Rect { x: at.saturating_sub(4), y, width: 3, height: 1 };
+        f.buffer_mut().set_string(reconnect.x, y, "↻", Style::default().fg(t.accent).bg(t.chrome));
+        hits.push((Hit::MachineConnect(name.to_string()), reconnect));
+    }
     hits.push((Hit::MachineHeader(machine.map(Into::into)), Rect { x: area.x, y, width: area.width, height: 1 }));
     y + 1
 }

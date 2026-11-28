@@ -182,7 +182,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | Changes file row, Commit | diff, commit | **done** |
 | help: type to filter | filter the key list | **done** |
 | peek ↗ keep / go, ✕ | keep a tab / focus / close | **done** (keep, close); add go-to |
-| machine header click | fold; login guidance; reconnect a rebuilt machine | **done** (fold, login hint); reconnect **todo** |
+| machine header click | fold; login guidance; reconnect a rebuilt machine | **done** (fold, login hint, `↻` reconnect) |
 
 ---
 
@@ -205,8 +205,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 - Grouped by machine once there is more than one: header with monitor/server
   icon, connection dot, state word, fold chevron, `+` (new space there);
   `needs_login` shows the exact `hc machine login` with a Copy button; a
-  machine whose programs stop at logout warns; a rebuilt/replaced machine
-  offers Connect. **todo** (the group exists; the rest is todo).
+  machine whose programs stop at logout warns; a machine that is down
+  offers `↻` to reconnect. **done**.
 - Empty state: `+ New space` under the last space — **done**.
 - Drag to reorder — **done**.
 - Space status shows only when something needs you (● blocked/done) —

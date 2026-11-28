@@ -99,6 +99,8 @@ pub enum Hit {
     DialogCancel,
     /// The sidebar's footer: open the settings sheet.
     Settings,
+    /// A machine's "reconnect" on its header: dial it again.
+    MachineConnect(String),
     /// The tab bar's panel buttons.
     PanelFiles,
     PanelChanges,
