@@ -145,8 +145,10 @@ impl App {
             "tab.select" => {
                 let id = match action.num("index") {
                     Some(n) => {
+                        // By position among the tabs the lists show: settled
+                        // ones are put away.
                         let space = self.space().ok_or("no space shown")?;
-                        space.tabs.get((n.max(1) as usize) - 1).map(|t| t.id.clone())
+                        space.tabs.iter().filter(|t| t.settled.is_none()).nth((n.max(1) as usize) - 1).map(|t| t.id.clone())
                     }
                     None => action.str("id").map(str::to_owned).or_else(|| self.tab().map(|t| t.id.clone())),
                 };
@@ -658,6 +660,57 @@ impl App {
                     None => return Err("layout.toggle needs id".into()),
                 }
                 Ok(true)
+            }
+            // The app's tabs mod opens the right-hand panel with these: the
+            // stack `panel-body` holds `files` and `changes`, and `panel` is
+            // the panel itself. They map onto the one panel this window has.
+            "layout.show" => match action.str("id") {
+                Some("panel") => {
+                    if matches!(self.panel, crate::app::Panel::None) {
+                        self.open_files();
+                    }
+                    Ok(true)
+                }
+                Some("sidebar") => {
+                    self.sidebar_open = true;
+                    Ok(true)
+                }
+                Some(other) => Err(format!("no part called {other}")),
+                None => Err("layout.show needs id".into()),
+            },
+            "layout.hide" => match action.str("id") {
+                Some("panel") => {
+                    self.panel = crate::app::Panel::None;
+                    Ok(true)
+                }
+                Some("sidebar") => {
+                    self.sidebar_open = false;
+                    Ok(true)
+                }
+                Some(other) => Err(format!("no part called {other}")),
+                None => Err("layout.hide needs id".into()),
+            },
+            "layout.select" => {
+                if action.str("stack") != Some("panel-body") {
+                    return Err("the only stack is panel-body".into());
+                }
+                match action.str("child") {
+                    // Selecting shows it; it never closes the one asked for.
+                    Some("files") => {
+                        if !matches!(self.panel, crate::app::Panel::Files(_)) {
+                            self.open_files();
+                        }
+                        Ok(true)
+                    }
+                    Some("changes") => {
+                        if !matches!(self.panel, crate::app::Panel::Changes(_)) {
+                            self.open_changes();
+                        }
+                        Ok(true)
+                    }
+                    Some(other) => Err(format!("no panel called {other}")),
+                    None => Err("layout.select needs child".into()),
+                }
             }
             "layout.resize" => {
                 if action.str("id") != Some("sidebar") {
@@ -1305,6 +1358,24 @@ pub(crate) fn read_clipboard() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panels_layout_commands_show_the_one_panel_this_window_has() {
+        // No pane to read, so the panel stays closed; the commands still
+        // accept the app's names and say nothing false.
+        let mut app = App::new();
+        app.run_action(Action::new("layout.hide").with("id", "panel"));
+        assert!(matches!(app.panel, crate::app::Panel::None));
+        app.run_action(Action::new("layout.select").with("stack", "panel-body").with("child", "nope"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("no panel called nope")), "{:?}", app.notice);
+        let mut app = App::new();
+        app.run_action(Action::new("layout.hide").with("id", "sidebar"));
+        assert!(!app.sidebar_open, "the sidebar hides");
+        app.run_action(Action::new("layout.show").with("id", "sidebar"));
+        assert!(app.sidebar_open, "and shows");
+        app.run_action(Action::new("layout.show").with("id", "nope"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("no part called nope")), "an unknown part is reported");
+    }
 
     #[test]
     fn forgetting_a_machine_asks_first_and_a_rename_asks_for_a_name() {

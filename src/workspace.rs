@@ -680,6 +680,20 @@ mod tests {
     }
 
     #[test]
+    fn settling_the_shown_tab_hands_over_to_the_next_open_one() {
+        let mut ws = Workspace { spaces: vec![space()], active: Some("sp1".into()) };
+        ws.spaces[0].active = Some("tb1".into());
+        assert!(ws.settle("tb1", 1));
+        assert_eq!(ws.space().and_then(|s| s.active.as_deref()), Some("tb2"), "the next open tab is shown");
+        // The last open one stays shown, settled, as the app leaves it.
+        assert!(ws.settle("tb2", 2));
+        assert_eq!(ws.space().and_then(|s| s.active.as_deref()), Some("tb2"));
+        // Showing a settled tab brings it back.
+        assert!(ws.select_tab("tb1"));
+        assert_eq!(ws.tab("tb1").and_then(|t| t.settled), None);
+    }
+
+    #[test]
     fn closing_the_last_tab_closes_the_space() {
         let mut ws = Workspace { spaces: vec![space()], active: Some("sp1".into()) };
         assert_eq!(ws.remove_tab("tb2"), None);

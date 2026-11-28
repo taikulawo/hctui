@@ -64,7 +64,8 @@ with a default `keys.json` and `settings.json`, both editable.
   started elsewhere) over the tab; Enter keeps it as a tab.
 - **Files** and **Changes** panels read the focused pane's folder through the
   core, so a remote folder reads there; Changes shows `git status` and a
-  file's diff.
+  file's diff. The app's `layout.select`/`show`/`hide` for its `panel` and
+  `panel-body` stack open the same panel here.
 - **Find** (^F) searches the terminal's screen and history.
 - **Copy mode**: select with the mouse, or `terminal.select` / `select_all`
   and `terminal.adjust_selection` from the palette; the selection copies to the

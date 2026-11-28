@@ -171,6 +171,12 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.zoom_out", "Make everything smaller.", &[]),
     cmd("app.zoom_reset", "Back to the normal size.", &[]),
     cmd("layout.toggle", "Hide or show a part of the window: sidebar, agents.", &[("id", true, "sidebar or agents")]),
+    cmd("layout.show", "Show a part of the window: panel, sidebar.", &[("id", true, "panel or sidebar")]),
+    cmd("layout.hide", "Hide a part of the window: panel, sidebar.", &[("id", true, "panel or sidebar")]),
+    cmd("layout.select", "Show a child of a stack: panel-body's files or changes.", &[
+        ("stack", true, "panel-body"),
+        ("child", true, "files or changes"),
+    ]),
     cmd("layout.resize", "Size a part of the window.", &[
         ("id", true, "sidebar or agents"),
         ("px", false, ""),
