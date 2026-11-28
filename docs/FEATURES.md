@@ -27,22 +27,22 @@ that needs the core to know something new is a core change, not one here.
 | 3 | `space.rename` | id, name | **done** |
 | 4 | `space.move` | id, index | **done** |
 | 5 | `tab.new` | name, space, folder, argv, task, mod, props, focus | **done**, `focus:false` included; `mod`/`props` are **desktop** (mods) |
-| 6 | `tab.close` | id, confirmed | **done**; add `confirmed` |
+| 6 | `tab.close` | id, confirmed | **done**, `confirmed` included |
 | 7 | `tab.rename` | id, name | **done** |
 | 8 | `tab.move` | id, index, by | **done** |
 | 9 | `pane.split` | direction, pane, argv, mod, props | **done**; `mod`/`props` **desktop** |
 | 10 | `pane.close` | pane | **done** |
-| 11 | `terminal.open` | argv, folder, place, name | **done**; use `name` |
+| 11 | `terminal.open` | argv, folder, place, name | **done**, `name` included |
 | 12 | `terminal.keep` | terminal, place | **done** |
 | 13 | `terminal.park` | terminal | **done** |
 | 14 | `terminal.right_click` | to, terminal | **done** |
-| 15 | `terminal.pin` | terminal, pinned | **done**; add the row's pin button |
+| 15 | `terminal.pin` | terminal, pinned | **done**, and the row's hover pin button |
 | 16 | `terminal.kill` | terminal | **done** |
 | 17 | `space.select` | index, id | **done** |
 | 18 | `space.next` | — | **done** |
 | 19 | `space.prev` | — | **done** |
 | 20 | `tab.select` | index, id | **done** |
-| 21 | `tab.settle` | id | **done**; a blocked agent must bring it back |
+| 21 | `tab.settle` | id | **done**, and a blocked agent brings it back |
 | 22 | `tab.unsettle` | id | **done** |
 | 23 | `tab.next` | — | **done** |
 | 24 | `tab.prev` | — | **done** |
@@ -52,7 +52,7 @@ that needs the core to know something new is a core change, not one here.
 | 28 | `pane.go` | direction | **done** |
 | 29 | `pane.resize` | direction, pane, px | **done** (weights, not px) |
 | 30 | `pane.swap` | direction, pane, target | **done** |
-| 31 | `terminal.peek` | terminal | **done**; keep-space rule and "go to" |
+| 31 | `terminal.peek` | terminal | **done**, the keep-space rule and "go to" |
 | 32 | `terminal.show` | terminal, pane | **done**; no terminal = back to the pane's own |
 | 33 | `terminal.select_all` | terminal | **done** |
 | 34 | `terminal.select` | terminal, at, to, mode | **done**; `mode` cell/word/line |
@@ -80,15 +80,15 @@ that needs the core to know something new is a core change, not one here.
 | 56 | `layout.reset` | name | **desktop** |
 | 57 | `mod.open` | name | **desktop** (mods) |
 | 58 | `overlay.close` | id | **done** |
-| 59 | `app.help` | — | **done**; filterable, from `keys.json` |
+| 59 | `app.help` | — | **done**, filterable, from `keys.json` |
 | 60 | `app.welcome` | — | **desktop** (first-run frame; this window's help sheet covers it) |
 | 61 | `app.whats_new` | — | **desktop** (release notes after an update) |
 | 62 | `app.feedback` | message, from | **desktop** (sends to the vendor) |
-| 63 | `app.palette` | — | **done**; show each command's key |
-| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here) |
+| 63 | `app.palette` | — | **done**, each command's key shown |
+| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the sidebar's footer too |
 | 65 | `app.check_updates` | — | **desktop** |
 | 66 | `app.update_core` | — | **desktop** (the core's own `hc update`) |
-| 67 | `app.reset` | — | **done**; add the reserved escape hatch |
+| 67 | `app.reset` | — | **done**, with the reserved `ctrl-alt-shift-escape` |
 | 68 | `app.theme` | name | **done** |
 | 69 | `app.zoom_in` | — | **desktop** (text scale; the terminal's) |
 | 70 | `app.zoom_out` | — | **desktop** |
@@ -124,7 +124,7 @@ Commands this window adds because a terminal needs them (not in the app):
 | alt-] / alt-[ | `tab.next` / `tab.prev` | **done** |
 | ctrl-shift-pagedown / pageup | `space.next` / `space.prev` | **done** |
 | alt-down / alt-up | `agent.next` / `agent.prev` | **done** |
-| ctrl-?, ctrl-shift-/, ctrl-shift-? | `app.help` | **done** (ctrl-?); add the shifted spellings |
+| ctrl-?, ctrl-shift-/, ctrl-shift-? | `app.help` | **done** (`?`, F1; ctrl-? and the shifted spellings arrive as the same key) |
 | ctrl-shift-b | `layout.toggle:sidebar` | **done** |
 | ctrl-shift-n | `space.new` | **done** |
 | ctrl-shift-t | `tab.new` | **done** |
@@ -164,7 +164,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | drag a pane header | swap panes | **done** |
 | header buttons | split right/down, zoom, close | **done** |
 | tab bar Files / Changes | open the panel | **done** |
-| right-click pane/tab/space/machine/window | menu | **done** (space menu lacks worktree items) |
+| right-click pane/tab/space/machine/window | menu | **done** (the space menu's worktree items included, each row's key shown) |
 | wheel | program, else history | **done** |
 | shift+wheel | history | **done** |
 | middle click | paste primary | **done** |
@@ -181,7 +181,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | Files `←` | back from a preview | **done** |
 | Changes file row, Commit | diff, commit | **done** |
 | help: type to filter | filter the key list | **done** |
-| peek ↗ keep / go, ✕ | keep a tab / focus / close | **done** (keep, close); add go-to |
+| peek ↗ keep / go, ✕ | keep a tab / focus / close | **done** (keep, go to, close) |
 | machine header click | fold; login guidance; reconnect a rebuilt machine | **done** (fold, login hint, `↻` reconnect) |
 
 ---
@@ -220,7 +220,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 - A row per agent: program icon, name, space (and detail when needed), the
   machine for a remote agent, age since the state changed, status mark.
   **done** (glyph, name, age, status, the space · machine label where it
-  fits); **todo**: program icons beyond the glyph set.
+  fits). The app's per-program SVG icons are **desktop** (image assets); a
+  glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
 - Order: **Priority** (sections *Needs you*, *Done*, *Working*, *Idle*) or
