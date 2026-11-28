@@ -147,8 +147,8 @@ Commands this window adds because a terminal needs them (not in the app):
 
 The app's key file also supports object bindings (`{"command":..,"args":{..}}`),
 `send:<text>`, `<mod>.<command>` and `terminal` (unbind). This window reads
-strings and the `name:first-arg` shorthand; objects are **todo**; mods are
-**desktop**.
+strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
+(mods) is **desktop**.
 
 ---
 

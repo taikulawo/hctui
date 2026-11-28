@@ -27,34 +27,63 @@ pub fn home() -> Option<PathBuf> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Keys {
-    pub global: BTreeMap<String, String>,
-    pub terminal: BTreeMap<String, String>,
+    pub global: BTreeMap<String, Binding>,
+    pub terminal: BTreeMap<String, Binding>,
+}
+
+/// What a key does: a string (`"pane.split:right"`, `"send:hi"`), or the
+/// app's object form `{"command": "pane.split", "args": {"direction": "right"}}`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Binding {
+    Text(String),
+    Object { command: String, #[serde(default)] args: BTreeMap<String, serde_json::Value> },
 }
 
 impl Keys {
     /// The action a key runs, looking in the section that wins: the terminal's
     /// when it has the keys, then the global one.
     pub fn action(&self, key: &str, in_terminal: bool) -> Option<Action> {
-        let text = self.raw(key, in_terminal)?;
-        // `send:<text>` types into the program, as the app's key file does;
-        // it is not a command, so it never parses as one.
-        if let Some(sent) = text.strip_prefix("send:") {
-            return Some(Action::new("__send").with("text", sent));
+        match self.raw(key, in_terminal)? {
+            Binding::Object { command, args } => {
+                // `__send` takes `text`; every other command takes its args as
+                // named, as the app's object bindings write them.
+                let mut action = Action::new(command);
+                action.args = args.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Some(action)
+            }
+            Binding::Text(text) => {
+                // `send:<text>` types into the program, as the app's key file
+                // does; it is not a command, so it never parses as one.
+                if let Some(sent) = text.strip_prefix("send:") {
+                    return Some(Action::new("__send").with("text", sent));
+                }
+                Some(Action::parse(text))
+            }
         }
-        Some(Action::parse(text))
     }
 
-    /// The action text a key is bound to in the section that wins, if any.
-    fn raw(&self, key: &str, in_terminal: bool) -> Option<&str> {
-        let text = if in_terminal { self.terminal.get(key).or_else(|| self.global.get(key)) } else { self.global.get(key) };
-        text.map(String::as_str)
+    /// The binding a key has in the section that wins, if any.
+    fn raw(&self, key: &str, in_terminal: bool) -> Option<&Binding> {
+        if in_terminal { self.terminal.get(key).or_else(|| self.global.get(key)) } else { self.global.get(key) }
     }
 
     /// A key the person bound, as `ctrl-shift-p`, for the help sheet.
     pub fn bindings(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self.global.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (k, v) in &self.terminal {
-            out.push((format!("{k} (terminal)"), v.clone()));
+        let text = |b: &Binding| match b {
+            Binding::Text(text) => text.clone(),
+            Binding::Object { command, args } => {
+                let mut out = command.clone();
+                for (k, v) in args {
+                    let v = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                    out.push_str(&format!(" {k}={v}"));
+                }
+                out
+            }
+        };
+        let mut out: Vec<(String, String)> = self.global.iter().map(|(k, b)| (k.clone(), text(b))).collect();
+        for (k, b) in &self.terminal {
+            out.push((format!("{k} (terminal)"), text(b)));
         }
         out
     }
@@ -243,6 +272,27 @@ mod tests {
     }
 
     #[test]
+    fn an_object_binding_names_the_command_and_its_args() {
+        let dir = temp("objects");
+        std::fs::write(
+            dir.join("keys.json"),
+            r#"{"global":{"ctrl-shift-l":{"command":"pane.split","args":{"direction":"right"}},"ctrl-shift-m":{"command":"__send","args":{"text":"hi there"}}}}"#,
+        )
+        .unwrap();
+        let config = Config::load_from(&dir);
+        assert!(config.errors.is_empty(), "{:?}", config.errors);
+        let action = config.keys.action("ctrl-shift-l", false).expect("bound");
+        assert_eq!(action.name, "pane.split");
+        assert_eq!(action.str("direction"), Some("right"));
+        let send = config.keys.action("ctrl-shift-m", false).expect("bound");
+        assert_eq!(send.name, "__send");
+        assert_eq!(send.str("text"), Some("hi there"));
+        // The help sheet shows it in words.
+        assert!(config.keys.bindings().iter().any(|(k, v)| k == "ctrl-shift-l" && v.contains("direction=right")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_broken_file_is_reported_and_the_defaults_stay() {
         let dir = temp("broken");
         std::fs::write(dir.join("settings.json"), "{not json").unwrap();
@@ -271,7 +321,10 @@ mod tests {
     #[test]
     fn every_default_binding_names_a_command_the_window_has() {
         let keys: Keys = serde_json::from_str(DEFAULT_KEYS).unwrap();
-        for (key, action) in keys.global.iter().chain(keys.terminal.iter()) {
+        for (key, binding) in keys.global.iter().chain(keys.terminal.iter()) {
+            let Binding::Text(action) = binding else {
+                panic!("{key} is an object binding; the shipped file uses strings");
+            };
             // `send:<text>` types into the program, not a command.
             if let Some(sent) = action.strip_prefix("send:") {
                 assert!(crate::keys::encode_named(sent).is_some(), "{key} sends a key it can encode");

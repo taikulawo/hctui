@@ -882,3 +882,21 @@ fn the_status_line_names_the_branch() {
     window.draw();
     assert!(window.screen().contains("· topic"), "the status line names it: {}", window.screen());
 }
+
+#[test]
+fn a_keys_file_object_binding_runs_its_command() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    // The app's object form binds a command with its args by name.
+    window.app.keys.global.insert(
+        "ctrl-shift-g".into(),
+        herdr_tui::config::Binding::Object {
+            command: "space.rename".into(),
+            args: [("name".to_string(), serde_json::json!("from the key"))].into_iter().collect(),
+        },
+    );
+    window.chord(KeyCode::Char('g'), CTRL | KeyModifiers::SHIFT);
+    window.until("the rename", |w| w.app.ws.space().map(|s| s.name.clone()) == Some("from the key".into()));
+}
