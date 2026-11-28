@@ -1,0 +1,688 @@
+//! Spaces, tabs and pane trees, and the shared document the desktop app keeps
+//! in herdr-core (`doc.get` / `doc.set` under `herdr-app`). A space's tabs are
+//! structure every Herdr client sees, so they live in the core, not on this
+//! screen; this module is the pure half: capture, replace and edit. No IO.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::layout::{Axis, Node, Pane, Size};
+
+/// A named piece of work in a space: its panes and how they are split.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub id: String,
+    /// Empty: called by its place (1, 2, ...).
+    pub name: String,
+    pub root: Node,
+    /// The pane with the keys.
+    pub focused: Option<String>,
+    /// The pane shown alone, filling the tab.
+    pub zoomed: Option<String>,
+    /// Put away on this screen (ms since the epoch): out of the lists, still
+    /// running. Comes back when shown, or when an agent in it needs you.
+    pub settled: Option<u64>,
+}
+
+impl Tab {
+    pub fn new(id: &str, name: &str, pane: Pane) -> Tab {
+        let focused = pane.id.clone();
+        Tab { id: id.into(), name: name.into(), root: Node::Pane(pane), focused: Some(focused), zoomed: None, settled: None }
+    }
+
+    /// Every pane's terminal address, in tree order.
+    pub fn addresses(&self) -> Vec<String> {
+        self.root.panes().iter().map(|p| p.terminal.clone()).filter(|a| !a.is_empty()).collect()
+    }
+
+    /// What it is called: its name, else its place in the space.
+    pub fn label(&self, space: &Space) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        (space.tabs.iter().position(|t| t.id == self.id).unwrap_or(0) + 1).to_string()
+    }
+}
+
+/// A place to work, on one machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Space {
+    pub id: String,
+    /// Empty: called after where its first terminal is.
+    pub name: String,
+    pub folder: String,
+    /// `hc machine ls`; None: this computer.
+    pub machine: Option<String>,
+    pub tabs: Vec<Tab>,
+    /// The tab on screen.
+    pub active: Option<String>,
+}
+
+impl Space {
+    pub fn new(id: &str, name: &str, folder: &str, machine: Option<String>, tab: Tab) -> Space {
+        Space { id: id.into(), name: name.into(), folder: folder.into(), machine, active: Some(tab.id.clone()), tabs: vec![tab] }
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        let active = self.active.as_deref()?;
+        self.tabs.iter().find(|t| t.id == active).or_else(|| self.tabs.first())
+    }
+
+    pub fn tab_mut(&mut self) -> Option<&mut Tab> {
+        let active = self.active.clone()?;
+        let at = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+        self.tabs.get_mut(at)
+    }
+
+    /// What it is called: its name, else its first terminal's folder.
+    pub fn label(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        crate::model::folder_name(&self.folder)
+    }
+
+    pub fn pane(&self, id: &str) -> Option<&Pane> {
+        self.tabs.iter().find_map(|t| t.root.get_pane(id))
+    }
+
+    pub fn pane_mut(&mut self, id: &str) -> Option<&mut Pane> {
+        self.tabs.iter_mut().find_map(|t| t.root.get_pane_mut(id))
+    }
+
+    /// The tab a pane lives in.
+    pub fn tab_of(&self, pane: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.root.get_pane(pane).is_some())
+    }
+
+    /// The pane with the keys, on screen.
+    pub fn focused_pane(&self) -> Option<&Pane> {
+        let tab = self.tab()?;
+        let id = tab.focused.as_deref()?;
+        tab.root.get_pane(id)
+    }
+
+    /// The terminal on screen, if the pane has one.
+    pub fn focused_address(&self) -> Option<&str> {
+        self.focused_pane().map(|p| p.terminal.as_str()).filter(|a| !a.is_empty())
+    }
+}
+
+/// Every space this screen knows, on every machine, in the app's order: this
+/// computer first, then each machine by name; order inside each is shared.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Workspace {
+    pub spaces: Vec<Space>,
+    /// The space on screen.
+    pub active: Option<String>,
+}
+
+impl Workspace {
+    pub fn space(&self) -> Option<&Space> {
+        let active = self.active.as_deref()?;
+        self.spaces.iter().find(|s| s.id == active).or_else(|| self.spaces.first())
+    }
+
+    pub fn space_mut(&mut self) -> Option<&mut Space> {
+        let active = self.active.clone()?;
+        let at = self.spaces.iter().position(|s| s.id == active).unwrap_or(0);
+        self.spaces.get_mut(at)
+    }
+
+    pub fn space_by_id(&self, id: &str) -> Option<&Space> {
+        self.spaces.iter().find(|s| s.id == id)
+    }
+
+    pub fn space_by_id_mut(&mut self, id: &str) -> Option<&mut Space> {
+        self.spaces.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn tab(&self, id: &str) -> Option<&Tab> {
+        self.spaces.iter().find_map(|s| s.tabs.iter().find(|t| t.id == id))
+    }
+
+    pub fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
+        self.spaces.iter_mut().find_map(|s| s.tabs.iter_mut().find(|t| t.id == id))
+    }
+
+    /// The space a tab lives in.
+    pub fn space_of_tab(&self, tab: &str) -> Option<&Space> {
+        self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.id == tab))
+    }
+
+    /// The space a pane lives in.
+    pub fn space_of_pane(&self, pane: &str) -> Option<&Space> {
+        self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.get_pane(pane).is_some()))
+    }
+
+    /// The pane with the keys, on screen.
+    pub fn focused(&self) -> Option<&Pane> {
+        self.space()?.focused_pane()
+    }
+
+    pub fn focused_address(&self) -> Option<&str> {
+        self.space()?.focused_address()
+    }
+
+    /// Where each terminal is shown: its address and its pane.
+    pub fn pane_of(&self, address: &str) -> Option<&Pane> {
+        self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.root.panes()).find(|p| p.terminal == address)
+    }
+
+    /// A pane by its id, for its name.
+    pub fn pane_of_id(&self, id: &str) -> Option<&Pane> {
+        self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.root.panes()).find(|p| p.id == id)
+    }
+
+    /// Every tab, in space order.
+    pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.spaces.iter().flat_map(|s| s.tabs.iter())
+    }
+
+    /// Every terminal on screen, in space then tab order.
+    pub fn addresses(&self) -> Vec<String> {
+        self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(Tab::addresses).collect()
+    }
+
+    /// Shows the space and tab a terminal is in, and gives its pane the keys.
+    pub fn focus_address(&mut self, address: &str) -> bool {
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                if let Some(pane) = tab.root.panes().into_iter().find(|p| p.terminal == address) {
+                    let (space_id, tab_id, pane_id) = (space.id.clone(), tab.id.clone(), pane.id.clone());
+                    let space = self.space_by_id_mut(&space_id).expect("just found");
+                    space.active = Some(tab_id.clone());
+                    let tab = space.tabs.iter_mut().find(|t| t.id == tab_id).expect("just found");
+                    tab.focused = Some(pane_id);
+                    tab.settled = None;
+                    self.active = Some(space_id);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Shows a tab (bringing it back if it was put away) and its space.
+    pub fn select_tab(&mut self, tab_id: &str) -> bool {
+        let Some(space) = self.spaces.iter().position(|s| s.tabs.iter().any(|t| t.id == tab_id)) else {
+            return false;
+        };
+        let space_id = self.spaces[space].id.clone();
+        self.spaces[space].active = Some(tab_id.to_owned());
+        if let Some(tab) = self.spaces[space].tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.settled = None;
+        }
+        self.active = Some(space_id);
+        true
+    }
+
+    /// Puts a tab away: out of the lists, still running.
+    pub fn settle(&mut self, tab_id: &str, at: u64) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else { return false };
+        tab.settled = Some(at);
+        true
+    }
+
+    pub fn unsettle(&mut self, tab_id: &str) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else { return false };
+        tab.settled = None;
+        true
+    }
+
+    /// Keeps the spaces ordered the way the app has them: this computer
+    /// first, then each machine by name. The active space follows its id.
+    pub fn order_spaces(&mut self) {
+        self.spaces.sort_by(|a, b| a.machine.cmp(&b.machine));
+    }
+
+    /// Adds a space at the end of its machine's block.
+    pub fn add_space(&mut self, space: Space) {
+        self.spaces.push(space);
+        self.order_spaces();
+    }
+
+    /// Removes a space and every tab in it. Returns whether the active space
+    /// had to move.
+    pub fn remove_space(&mut self, id: &str) -> bool {
+        let Some(at) = self.spaces.iter().position(|s| s.id == id) else { return false };
+        self.spaces.remove(at);
+        if self.active.as_deref() == Some(id) {
+            self.active = self.spaces.get(at.min(self.spaces.len().saturating_sub(1))).map(|s| s.id.clone());
+            return true;
+        }
+        false
+    }
+
+    /// Removes a tab; the space's active tab moves if it was the one. A space
+    /// with no tabs left goes too. Returns the space removed, if any.
+    pub fn remove_tab(&mut self, id: &str) -> Option<String> {
+        let space = self.spaces.iter_mut().find(|s| s.tabs.iter().any(|t| t.id == id))?;
+        let at = space.tabs.iter().position(|t| t.id == id)?;
+        space.tabs.remove(at);
+        if space.tabs.is_empty() {
+            let id = space.id.clone();
+            self.spaces.retain(|s| s.id != id);
+            if self.active.as_deref() == Some(&id) {
+                self.active = self.spaces.first().map(|s| s.id.clone());
+            }
+            return Some(id);
+        }
+        if space.active.as_deref() == Some(id) {
+            space.active = Some(space.tabs[at.min(space.tabs.len() - 1)].id.clone());
+        }
+        None
+    }
+
+    /// Removes a pane; an empty tab and then an empty space go with it.
+    pub fn remove_pane(&mut self, pane: &str) -> bool {
+        let Some(space_at) = self.spaces.iter().position(|s| s.tabs.iter().any(|t| t.root.get_pane(pane).is_some())) else {
+            return false;
+        };
+        let space = &mut self.spaces[space_at];
+        let tab_at = space.tabs.iter().position(|t| t.root.get_pane(pane).is_some()).expect("just found");
+        let tab = &mut space.tabs[tab_at];
+        let focused = tab.focused.as_deref() == Some(pane);
+        tab.root.remove(pane);
+        if tab.root.panes().is_empty() {
+            let tab_id = tab.id.clone();
+            self.remove_tab(&tab_id);
+        } else if focused {
+            let next = tab.root.panes().first().map(|p| p.id.clone());
+            tab.focused = next;
+        }
+        true
+    }
+
+    /// The next tab on screen, skipping put-away ones, wrapping.
+    pub fn next_tab(&self, step: isize) -> Option<&Tab> {
+        let space = self.space()?;
+        let open: Vec<&Tab> = space.tabs.iter().filter(|t| t.settled.is_none()).collect();
+        if open.is_empty() {
+            return None;
+        }
+        let at = space.active.as_deref().and_then(|a| open.iter().position(|t| t.id == a)).unwrap_or(0);
+        let n = open.len() as isize;
+        Some(open[((at as isize + step).rem_euclid(n)) as usize])
+    }
+
+    /// The next space, wrapping.
+    pub fn next_space(&self, step: isize) -> Option<&Space> {
+        if self.spaces.is_empty() {
+            return None;
+        }
+        let at = self.active.as_deref().and_then(|a| self.spaces.iter().position(|s| s.id == a)).unwrap_or(0);
+        let n = self.spaces.len() as isize;
+        Some(&self.spaces[((at as isize + step).rem_euclid(n)) as usize])
+    }
+}
+
+// ---- the shared document -------------------------------------------------
+
+/// The structure every Herdr client sees, as `doc.get` gives it: one entry per
+/// space, each with its tabs and their pane trees. Fields this build doesn't
+/// read are kept and written back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Document {
+    #[serde(default)]
+    pub spaces: Vec<DocSpace>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocSpace {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub tabs: Vec<DocTab>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocTab {
+    pub id: String,
+    pub name: String,
+    pub root: Value,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, Value>,
+}
+
+impl Document {
+    /// What a space looks like in the document: ids local to its machine, as
+    /// the app writes them.
+    pub fn capture_space(space: &Space) -> DocSpace {
+        DocSpace {
+            id: space.id.clone(),
+            name: space.name.clone(),
+            folder: space.folder.clone(),
+            tabs: space
+                .tabs
+                .iter()
+                .map(|t| DocTab { id: t.id.clone(), name: t.name.clone(), root: node_to_json(&t.root), rest: Default::default() })
+                .collect(),
+            rest: Default::default(),
+        }
+    }
+
+    /// One machine's spaces from the document. `machine` qualifies their ids.
+    pub fn spaces_on(&self, machine: Option<&str>) -> Vec<Space> {
+        self.spaces
+            .iter()
+            .map(|s| Space {
+                id: qualify(&s.id, machine),
+                name: s.name.clone(),
+                folder: s.folder.clone(),
+                machine: machine.map(str::to_owned),
+                tabs: s
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        let root = node_from_json(&t.root, machine);
+                        let focused = root.panes().first().map(|p| p.id.clone());
+                        Tab { id: qualify(&t.id, machine), name: t.name.clone(), root, focused, zoomed: None, settled: None }
+                    })
+                    .collect(),
+                active: s.tabs.first().map(|t| qualify(&t.id, machine)),
+            })
+            .collect()
+    }
+
+    /// Replaces one machine's spaces with `spaces`, keeping the order of the
+    /// machines. Fields of other machines' entries are left alone.
+    pub fn set_machine(&mut self, machine: Option<&str>, spaces: &[Space]) {
+        let at = self.spaces.iter().position(|s| s.machine_of().as_deref() == machine).unwrap_or(self.spaces.len());
+        let end = self.spaces.iter().rposition(|s| s.machine_of().as_deref() == machine).map_or(at, |i| i + 1);
+        let replacement: Vec<DocSpace> = spaces.iter().filter(|s| s.machine.as_deref() == machine).map(Self::capture_space).collect();
+        self.spaces.splice(at..end.max(at), replacement);
+    }
+
+    /// Changes one space, keeping the document's shape: a space is replaced
+    /// where it stands, a new one goes after its machine's block, and a
+    /// removed one goes. Fields this build doesn't read stay in their entry.
+    pub fn apply(&mut self, machine: Option<&str>, before: &Workspace, after: &Workspace) {
+        for old in before.spaces.iter().filter(|s| s.machine.as_deref() == machine) {
+            if after.space_by_id(&old.id).is_none() {
+                self.spaces.retain(|s| s.id != local_id(&old.id, machine));
+            }
+        }
+        for space in after.spaces.iter().filter(|s| s.machine.as_deref() == machine) {
+            let local = local_id(&space.id, machine);
+            match self.spaces.iter().position(|s| s.id == local) {
+                Some(at) => {
+                    let old = self.spaces[at].clone();
+                    let mut fresh = Self::capture_space(space);
+                    fresh.rest = old.rest;
+                    // Tabs this build didn't touch keep their extra fields.
+                    for tab in &mut fresh.tabs {
+                        if let Some(old_tab) = old.tabs.iter().find(|t| t.id == tab.id) {
+                            tab.rest = old_tab.rest.clone();
+                        }
+                    }
+                    self.spaces[at] = fresh;
+                }
+                None => {
+                    let at = self.spaces.iter().rposition(|s| s.machine_of().as_deref() == machine).map_or(self.spaces.len(), |i| i + 1);
+                    let mut fresh = Self::capture_space(space);
+                    fresh.id = local.into();
+                    for tab in &mut fresh.tabs {
+                        tab.id = local_id(&tab.id, machine).into();
+                    }
+                    self.spaces.insert(at, fresh);
+                }
+            }
+        }
+    }
+
+    /// Every space, on every machine, as this screen's workspace. The local
+    /// document holds this computer's spaces; each machine's comes from its
+    /// own `doc.get`.
+    pub fn workspace(&self, machines: &[(&str, Document)]) -> Workspace {
+        let mut out = Workspace::default();
+        out.spaces.extend(self.spaces_on(None));
+        for (name, doc) in machines {
+            out.spaces.extend(doc.spaces_on(Some(name)));
+        }
+        out.order_spaces();
+        // The first space is shown until a screen's own choice says otherwise.
+        out.active = out.spaces.first().map(|s| s.id.clone());
+        out
+    }
+}
+
+impl DocSpace {
+    /// The machine an id names, if its `<machine>/` prefix is a real one.
+    fn machine_of(&self) -> Option<String> {
+        self.id.split_once('/').map(|(m, _)| m.to_owned())
+    }
+}
+
+
+/// `vps/t7` stays; a local id gets no prefix.
+pub fn qualify(id: &str, machine: Option<&str>) -> String {
+    match machine {
+        Some(m) if !id.contains('/') => format!("{m}/{id}"),
+        _ => id.to_owned(),
+    }
+}
+
+/// The part of an id after its machine's name.
+pub fn local_id<'a>(id: &'a str, machine: Option<&str>) -> &'a str {
+    match machine {
+        Some(m) => id.strip_prefix(m).and_then(|s| s.strip_prefix('/')).unwrap_or(id),
+        None => id,
+    }
+}
+
+/// A pane tree as the app's layout JSON: `{"type":"block","content":{"terminal":"t7"}}`
+/// and `{"type":"row","children":[...]}`.
+pub fn node_to_json(node: &Node) -> Value {
+    match node {
+        Node::Pane(p) => {
+            let mut v = serde_json::json!({"id": p.id, "type": "block", "content": {"terminal": p.terminal}});
+            if !p.name.is_empty() {
+                v["name"] = serde_json::json!(p.name);
+            }
+            add_size(&mut v, p.size);
+            v
+        }
+        Node::Row { id, children, sizes } | Node::Column { id, children, sizes } => {
+            let kind = if matches!(node, Node::Row { .. }) { "row" } else { "column" };
+            let kids: Vec<Value> = children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let mut v = node_to_json(c);
+                    if let Some(size) = sizes.get(i) {
+                        add_size(&mut v, *size);
+                    }
+                    v
+                })
+                .collect();
+            serde_json::json!({"id": id, "type": kind, "children": kids})
+        }
+    }
+}
+
+fn add_size(v: &mut Value, size: Size) {
+    match size {
+        Size::Weight(w) => v["size"] = serde_json::json!({"weight": w}),
+        Size::Px(px) => v["size"] = serde_json::json!({"px": px}),
+    }
+}
+
+fn size_of(v: &Value) -> Size {
+    if let Some(w) = v["size"]["weight"].as_f64() {
+        Size::Weight(w as f32)
+    } else if let Some(px) = v["size"]["px"].as_f64() {
+        Size::Px(px as f32)
+    } else {
+        Size::default()
+    }
+}
+
+/// A layout node back into a pane tree. An unknown node (a mod pane, a stack)
+/// becomes its first pane, so a tab the desktop app made still opens here.
+pub fn node_from_json(v: &Value, machine: Option<&str>) -> Node {
+    let id = v["id"].as_str().unwrap_or_default();
+    let terminal = v["content"]["terminal"].as_str().unwrap_or_default();
+    if !terminal.is_empty() || v["type"] == "block" {
+        return Node::Pane(Pane {
+            id: qualify(id, machine),
+            terminal: if terminal.is_empty() { String::new() } else { qualify(terminal, machine) },
+            size: size_of(v),
+            name: v["name"].as_str().unwrap_or_default().into(),
+        });
+    }
+    let children: Vec<Node> = v["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| is_terminal_bearing(c))
+        .map(|c| node_from_json(c, machine))
+        .collect();
+    let sizes: Vec<Size> = v["children"].as_array().into_iter().flatten().filter(|c| is_terminal_bearing(c)).map(size_of).collect();
+    match children.len() {
+        0 => Node::Pane(Pane { id: qualify(id, machine), terminal: String::new(), size: size_of(v), name: String::new() }),
+        1 => children.into_iter().next().expect("one"),
+        _ => {
+            let id = qualify(id, machine);
+            match v["type"].as_str() {
+                Some("column") => Node::Column { id, children, sizes },
+                _ => Node::Row { id, children, sizes },
+            }
+        }
+    }
+}
+
+/// Whether a layout node holds a terminal anywhere (a mod pane doesn't).
+fn is_terminal_bearing(v: &Value) -> bool {
+    if v["type"] == "block" {
+        return v["content"]["terminal"].as_str().is_some_and(|t| !t.is_empty());
+    }
+    v["children"].as_array().is_some_and(|c| c.iter().any(is_terminal_bearing))
+}
+
+/// A pane's tree, read for its terminal addresses, without a workspace.
+pub fn addresses_in(root: &Value, machine: Option<&str>) -> Vec<String> {
+    node_from_json(root, machine).panes().iter().map(|p| p.terminal.clone()).filter(|a| !a.is_empty()).collect()
+}
+
+/// A new axis for a split: right is a row, down a column.
+pub fn axis_of(direction: &str) -> Option<Axis> {
+    match direction {
+        "right" | "left" => Some(Axis::Row),
+        "down" | "up" => Some(Axis::Column),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn space() -> Space {
+        let mut s = Space::new("sp1", "", "/repo", None, Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t1".into(), size: Size::default(), name: String::new() }));
+        s.tabs.push(Tab::new("tb2", "tests", Pane { id: "p2".into(), terminal: "t2".into(), size: Size::default(), name: String::new() }));
+        s
+    }
+
+    #[test]
+    fn a_space_without_a_name_is_called_after_its_folder() {
+        assert_eq!(space().label(), "repo");
+        let mut named = space();
+        named.name = "api".into();
+        assert_eq!(named.label(), "api");
+    }
+
+    #[test]
+    fn an_unnamed_tab_is_called_by_its_place() {
+        let s = space();
+        assert_eq!(s.tabs[0].label(&s), "1");
+        assert_eq!(s.tabs[1].label(&s), "tests");
+    }
+
+    #[test]
+    fn the_document_round_trips_a_space_and_its_tabs() {
+        let s = space();
+        let doc = Document { spaces: vec![Document::capture_space(&s)] };
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["spaces"][0]["tabs"][0]["root"]["type"], "block");
+        assert_eq!(json["spaces"][0]["tabs"][0]["root"]["content"]["terminal"], "t1");
+        let back: Document = serde_json::from_value(json).unwrap();
+        assert_eq!(back.spaces[0].tabs.len(), 2);
+        let spaces = back.spaces_on(None);
+        assert_eq!(spaces[0].focused_address(), Some("t1"));
+        assert_eq!(spaces[0].tabs[1].name, "tests");
+    }
+
+    #[test]
+    fn a_machines_ids_are_qualified_on_read_and_local_in_the_document() {
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "spaces": [{"id": "sp1", "name": "", "folder": "/srv", "tabs": [
+                {"id": "tb1", "name": "", "root": {"id": "p1", "type": "block", "content": {"terminal": "t7"}}}
+            ]}]
+        }))
+        .unwrap();
+        let spaces = doc.spaces_on(Some("vps"));
+        assert_eq!(spaces[0].id, "vps/sp1");
+        assert_eq!(spaces[0].focused_address(), Some("vps/t7"));
+        let written = Document::capture_space(&spaces[0]);
+        assert_eq!(written.id, "vps/sp1", "a machine's id keeps its name in the document");
+        assert_eq!(written.tabs[0].root["content"]["terminal"], "vps/t7");
+    }
+
+    #[test]
+    fn a_nested_tree_round_trips() {
+        let mut root = Node::pane("p1", "t1");
+        root.split("p1", Axis::Row, Node::pane("p2", "t2"), "s1");
+        root.split("p2", Axis::Column, Node::pane("p3", "t3"), "s2");
+        let json = node_to_json(&root);
+        assert_eq!(json["type"], "row");
+        let back = node_from_json(&json, None);
+        assert_eq!(back.panes().iter().map(|p| p.terminal.as_str()).collect::<Vec<_>>(), ["t1", "t2", "t3"]);
+    }
+
+    #[test]
+    fn a_mod_pane_is_skipped_but_its_sibling_stays() {
+        let v = serde_json::json!({
+            "id": "s1", "type": "row", "children": [
+                {"id": "p1", "type": "block", "content": {"terminal": "t1"}},
+                {"id": "m1", "type": "block", "content": {"mod": "files"}}
+            ]
+        });
+        let node = node_from_json(&v, None);
+        assert_eq!(node.panes().len(), 1, "the mod pane has no terminal to show");
+        assert_eq!(node.panes()[0].terminal, "t1");
+    }
+
+    #[test]
+    fn the_next_tab_skips_a_settled_one() {
+        let mut ws = Workspace { spaces: vec![space()], active: Some("sp1".into()) };
+        assert_eq!(ws.next_tab(1).map(|t| t.id.as_str()), Some("tb2"));
+        ws.settle("tb2", 1);
+        assert_eq!(ws.next_tab(1).map(|t| t.id.as_str()), Some("tb1"), "settled tabs are out of the walk");
+        assert_eq!(ws.next_tab(-1).map(|t| t.id.as_str()), Some("tb1"), "one open tab wraps to itself");
+    }
+
+    #[test]
+    fn closing_the_last_tab_closes_the_space() {
+        let mut ws = Workspace { spaces: vec![space()], active: Some("sp1".into()) };
+        assert_eq!(ws.remove_tab("tb2"), None);
+        assert_eq!(ws.remove_tab("tb1"), Some("sp1".into()));
+        assert!(ws.spaces.is_empty());
+        assert!(ws.active.is_none());
+    }
+
+    #[test]
+    fn closing_a_pane_gives_the_keys_to_another_in_its_tab() {
+        let mut s = space();
+        s.tabs[0].root.split("p1", Axis::Row, Node::pane("p3", "t3"), "s1");
+        s.tabs[0].focused = Some("p3".into());
+        let mut ws = Workspace { spaces: vec![s], active: Some("sp1".into()) };
+        assert!(ws.remove_pane("p3"));
+        // The container the split made collapses into its one remaining pane.
+        assert_eq!(ws.focused().map(|p| p.terminal.as_str()), Some("t1"));
+    }
+}

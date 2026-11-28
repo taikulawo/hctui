@@ -1,0 +1,270 @@
+//! Spaces, tabs and splits as every Herdr client sees them: the shared
+//! document in the core, the keys that change it, and what another screen
+//! reading the same core gets.
+
+mod common;
+
+use common::{Session, Window, agent_line, marker};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use herdr_tui::app::{Focus, RightSide};
+use serde_json::json;
+
+const NONE: KeyModifiers = KeyModifiers::NONE;
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const SHIFT_CTRL: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
+
+fn chord(window: &mut Window, c: char, mods: KeyModifiers) {
+    window.press(KeyCode::Char(c), mods);
+}
+
+#[test]
+fn a_split_lands_in_the_shared_document_and_shows_beside_the_pane() {
+    let session = Session::new();
+    let address = session.run_showing(&["--name", "left", "sh", "-c", &marker("left screen")], "left screen");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("left screen"));
+    // ^N asks what the new pane runs; Enter alone starts a shell beside it.
+    chord(&mut window, 'n', CTRL);
+    assert!(window.app.prompt.is_some(), "the split dialog is open");
+    window.type_text("printf 'right screen\\n'; cat");
+    window.press(KeyCode::Enter, NONE);
+    window.until("both panes", |w| w.screen().contains("right screen"));
+    // Both are on screen at once: the panes are side by side.
+    assert!(window.screen().contains("left screen"), "the left pane is still drawn");
+    let tab = window.app.ws.space().and_then(|s| s.tab()).expect("a tab");
+    assert_eq!(tab.root.panes().len(), 2, "the tab has two panes");
+    assert!(tab.addresses().contains(&address));
+    // The split is structure every client shares: it is in the core's document.
+    let doc = session.document()["value"].clone();
+    let tabs = doc["spaces"][0]["tabs"].as_array().expect("the space's tabs");
+    let root = &tabs[0]["root"];
+    assert_eq!(root["type"], "row", "the split is a row in the document: {doc}");
+    assert_eq!(root["children"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn another_screen_reading_the_same_core_sees_the_splits() {
+    let session = Session::new();
+    session.run_showing(&["--name", "one", "sh", "-c", &marker("one screen")], "one screen");
+    let mut first = Window::open(&session);
+    first.until("the pane", |w| w.screen().contains("one screen"));
+    chord(&mut first, 'n', CTRL);
+    first.type_text("printf 'second pane\\n'; cat");
+    first.press(KeyCode::Enter, NONE);
+    first.until("the split", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2));
+    // A second window on the same core reads the document and draws the same
+    // two panes.
+    let mut second = Window::open(&session);
+    second.until("both panes", |w| {
+        w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2)
+    });
+    assert!(second.screen().contains("second pane"), "the other screen's split shows here too");
+}
+
+#[test]
+fn closing_a_pane_ends_its_terminal_and_leaves_the_other() {
+    let session = Session::new();
+    let one = session.run_showing(&["--name", "keep", "sh", "-c", &marker("stays")], "stays");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("stays"));
+    chord(&mut window, 'n', CTRL);
+    window.type_text("printf 'goes\\n'; cat");
+    window.press(KeyCode::Enter, NONE);
+    window.until("the split", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2));
+    // The new pane has the keys; ⇧^X closes it.
+    chord(&mut window, 'x', SHIFT_CTRL);
+    window.until("one pane", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 1));
+    // The core ends the closed terminal, and the other keeps running.
+    common::wait_until("the closed terminal to finish", || {
+        session.json(&["get", "t1"])["state"] != "live" || session.json(&["ls"])["terminals"].as_array().map(Vec::len) == Some(1)
+    });
+    session.wait_live(&one);
+    assert!(session.text(&one).contains("stays"));
+}
+
+#[test]
+fn zoom_shows_one_pane_of_a_split() {
+    let session = Session::new();
+    session.run_showing(&["--name", "a", "sh", "-c", &marker("alpha")], "alpha");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("alpha"));
+    chord(&mut window, 'n', CTRL);
+    window.type_text("printf 'beta\\n'; cat");
+    window.press(KeyCode::Enter, NONE);
+    window.until("the split", |w| w.screen().contains("beta") && w.screen().contains("alpha"));
+    chord(&mut window, 'z', SHIFT_CTRL);
+    let zoomed = window.app.ws.space().and_then(|s| s.tab()).and_then(|t| t.zoomed.clone());
+    assert!(zoomed.is_some(), "the pane is zoomed");
+    // Only the zoomed pane is drawn.
+    let screen = window.screen();
+    assert!(screen.contains("beta"), "the zoomed pane is drawn");
+    assert!(!screen.contains("alpha"), "the other pane is hidden: {screen}");
+    chord(&mut window, 'z', SHIFT_CTRL);
+    window.until("both panes again", |w| w.screen().contains("alpha"));
+}
+
+#[test]
+fn a_new_tab_and_a_new_space_are_written_to_the_document() {
+    let session = Session::new();
+    session.run_showing(&["--name", "first", "sh", "-c", &marker("first")], "first");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("first"));
+    // ⇧^T asks for a command for a new tab.
+    chord(&mut window, 't', SHIFT_CTRL);
+    window.type_text("printf 'tab two\\n'; cat");
+    window.press(KeyCode::Enter, NONE);
+    window.until("the new tab", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+    let doc = session.document();
+    assert_eq!(doc["value"]["spaces"][0]["tabs"].as_array().map(Vec::len), Some(2), "{doc}");
+}
+
+#[test]
+fn the_palette_lists_every_command_and_runs_one() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("here")], "here");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("here"));
+    chord(&mut window, 'k', CTRL);
+    assert!(window.app.palette.is_some(), "the picker is open");
+    // Tab switches the picker to every command by name.
+    window.press(KeyCode::Tab, NONE);
+    assert!(window.app.palette.as_ref().is_some_and(|p| p.commands), "the command list is showing");
+    window.type_text("app.help");
+    window.press(KeyCode::Enter, NONE);
+    assert!(window.app.help, "the command ran: the keys sheet is open");
+}
+
+#[test]
+fn an_agent_that_finished_is_seen_once_a_person_looks_at_it() {
+    let session = Session::new();
+    // A program that reports it is done, then waits.
+    let line = "printf '\\033]7501;state=done:app=claude\\033\\\\'; cat";
+    let address = session.run(&["sh", "-c", line]);
+    common::wait_until("the core to record done", || {
+        session.json(&["get", &address])["status"]["state"] == "done"
+    });
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.contains_key(&address));
+    // The window shows the agent, so it marks the turn seen, as every client
+    // does: the label lands on the terminal.
+    common::wait_until("the seen label", || {
+        session.json(&["get", &address])["labels"]["herdr.seen"].as_str().is_some()
+    });
+    let record = session.json(&["get", &address]);
+    assert_eq!(record["labels"]["herdr.seen"].as_str(), Some("0"), "the first turn is seen");
+    window.until("the agent to read idle", |w| {
+        w.app.model.terminals.get(&address).is_some_and(|t| t.attention() == "idle")
+    });
+}
+
+#[test]
+fn a_pinned_agent_goes_first_in_the_sidebar() {
+    let session = Session::new();
+    let one = session.run(&["sh", "-c", &agent_line("claude")]);
+    let two = session.run(&["sh", "-c", &agent_line("codex")]);
+    common::wait_until("both agents to report", || {
+        session.json(&["get", &one])["status"]["state"] == "working"
+            && session.json(&["get", &two])["status"]["state"] == "working"
+    });
+    let mut window = Window::open(&session);
+    window.until("both agents", |w| w.app.model.agents(&w.app.ws).len() == 2);
+    window.app.run_action(herdr_tui::command::Action::new("terminal.pin").with("terminal", two.clone()).with("pinned", true));
+    common::wait_until("the pin label", || {
+        session.json(&["get", &two])["labels"]["herdr.pinned"].as_str() == Some("1")
+    });
+    window.settle(std::time::Duration::from_millis(400));
+    let first = window.app.model.agents(&window.app.ws).first().map(|t| t.address.clone());
+    assert_eq!(first.as_deref(), Some(two.as_str()), "the pinned agent is first");
+}
+
+#[test]
+fn a_click_on_a_pane_header_button_splits_it() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("pane")], "pane");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("pane"));
+    let split = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::SplitRight).map(|(_, r)| *r);
+    let split = split.expect("the split button is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), split.x, split.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), split.x, split.y);
+    assert!(window.app.prompt.is_some(), "the split asks for a command");
+    window.press(KeyCode::Enter, NONE);
+    window.until("two panes", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2));
+}
+
+#[test]
+fn the_sidebar_hides_and_shows_with_the_shared_chord() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("This computer"));
+    chord(&mut window, 'b', SHIFT_CTRL);
+    assert!(!window.app.sidebar_open, "the sidebar is hidden");
+    assert!(!window.screen().contains("This computer"), "and not drawn");
+    chord(&mut window, 'b', SHIFT_CTRL);
+    assert!(window.app.sidebar_open, "and back");
+}
+
+#[test]
+fn a_space_rename_reaches_the_document_and_the_sidebar() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    let id = window.app.ws.active.clone().expect("a space");
+    window.app.run_action(herdr_tui::command::Action::new("space.rename").with("id", id).with("name", "api"));
+    window.until("the new name", |w| w.screen().contains("api"));
+    let doc = session.document();
+    assert_eq!(doc["value"]["spaces"][0]["name"], "api", "{doc}");
+}
+
+#[test]
+fn searching_a_terminal_finds_text_and_marks_it() {
+    let session = Session::new();
+    let address = session.run_showing(&["sh", "-c", &marker("needle here")], "needle here");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("needle here"));
+    chord(&mut window, 'f', SHIFT_CTRL);
+    assert!(window.app.find.is_some(), "the find bar is open");
+    window.type_text("needle");
+    let (_, find) = window.app.find.as_ref().expect("the bar");
+    assert!(!find.matches.is_empty(), "the query found the text");
+    let marked = window.app.views[&address].selection_text(((0, 0), (80, 40)));
+    assert!(marked.contains("needle"), "the match is marked: {marked:?}");
+    window.press(KeyCode::Esc, NONE);
+    assert!(window.app.find.is_none(), "Esc closes the bar");
+}
+
+#[test]
+fn a_sub_agent_without_a_pane_peeks_over_the_tab() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("parent")], "parent");
+    // A child the core records, started elsewhere.
+    let child = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the agent list", |w| !w.app.model.all_agents().is_empty());
+    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.draw();
+    assert!(window.app.peek.is_some(), "the child is peeked");
+    assert!(window.screen().contains("peek"), "the peek bar is drawn");
+    window.press(KeyCode::Esc, NONE);
+    assert!(window.app.peek.is_none(), "Esc closes it");
+}
+
+#[test]
+fn the_terminal_find_and_peek_do_not_reach_the_program() {
+    let session = Session::new();
+    let address = session.run_showing(&["sh", "-c", &marker("quiet")], "quiet");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("quiet"));
+    chord(&mut window, 'f', SHIFT_CTRL);
+    window.type_text("zzz");
+    window.press(KeyCode::Esc, NONE);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let text = session.text(&address);
+    assert!(!text.contains("zzz"), "the query never reached the program: {text:?}");
+    assert_eq!(window.app.right_side(), RightSide::Terminal);
+    assert_eq!(window.app.focus, Focus::Pane);
+    let _ = json!(null);
+}

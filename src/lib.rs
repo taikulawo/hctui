@@ -6,13 +6,19 @@
 //! The binary is a thin wrapper: everything here is a library so the window's
 //! pieces test without a terminal, and the integration tests drive them.
 
+pub mod actions;
 pub mod app;
 pub mod chat;
+pub mod command;
+pub mod config;
 pub mod core;
+pub mod files;
 pub mod find;
 pub mod keys;
+pub mod layout;
 pub mod model;
 pub mod term;
 pub mod theme;
 pub mod ui;
 pub mod vt;
+pub mod workspace;

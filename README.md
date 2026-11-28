@@ -1,28 +1,28 @@
 # herdr-tui
 
-A terminal window on [herdr-core](../herdr-core). The core runs the programs;
-this draws them: spaces and their tabs on the left, the agents it can see, the
-focused agent as a live terminal or as its chat transcript, and a composer that
-types into it.
+A terminal window on [herdr-core](../herdr-core), the same window the desktop
+app is, in a terminal. The core runs the programs; this draws them: spaces and
+their tabs and splits on the left, the agents it can see, the focused pane as
+a live terminal or as the agent's chat, and a composer that types into it.
 
 ```
- ▤ Herdr        ⌘K ⌘B │ ✦1 ● ✦2 ◐ + ^N
- Spaces Agents 3      │ ▸ codex  devbox:/data00/codes/repo    Chat  Terminal ^T
- ─────────────────────┼──────────────────────────────────────────────────────
- ▤ This computer ●    │  What the agent said, in a column.
- R repo /data00/code… │
- ✦ 1 claude       ◐ 5m │                    ┌ you, in a bubble ┐
- A api            ○ 2h │
- + New space          │  ▸ Ran 3 commands
- + Add machine        │
-                      │  ┌ Message claude ───────────────┐
-                      │  │ + Enter send · Alt+Enter  gpt ─┘
-                      │  └───────────────────────────────┘
- ◦ demo mode  ? help  │ Tab focus · ^T terminal · ^B sidebar · ^E tools · ^K search
+ ▤ Herdr        ^P ^B │ ▸ 1 × ✦ 2 ●                    Files Diff + ^T
+ Spaces Agents 2     │ ▸ build  /repo      ⊟ ⊞ ⤢ ×  ▸ sh  /repo   ⊟ ⊞ ⤢ ×
+ ─────────────────────┼────────────────────────────────────────────────────
+ ▤ This computer ● +  │  right pane           │ the program, as it drew it
+ H repo /data00/co…   │                       │
+ ✦ 1 agent      ◐ now │                       │
+ ▸ 2 build      ○ now │                       │
+ + New space          │  ┌ Message claude ─────────────────────────────┐
+ + Add machine        │  │ + Enter send · Alt+Enter newline           │
+                      │  └────────────────────────────────────────────┘
+ ◦ herdr-tui ? help … │                                       quit ^Q
 ```
 
 It is a client, like the desktop app: nothing here keeps a program alive, and
-quitting leaves every terminal running in the core.
+quitting leaves every terminal running in the core. Spaces, tabs and splits
+live in the core's shared `herdr-app` document, so a screen here and the
+desktop app (or another `herdr-tui`) on the same core see the same structure.
 
 ## Running
 
@@ -31,80 +31,116 @@ cargo run --release
 ```
 
 It talks to the core through `hc connect`, so it reaches the same core `hc`
-does (`HC_SESSION` picks one) and `hc` starts it when none is running. The
-only requirement is `hc` on `PATH`: the terminal emulator is
-[`alacritty_terminal`](https://crates.io/crates/alacritty_terminal), built from
-the crate, so there is no Zig and no Ghostty checkout to fetch.
+does (`HC_SESSION` picks one) and `hc` starts it when none is running. The only
+requirement is `hc` on `PATH`. On first run it writes `~/.config/herdr-tui/`
+with a default `keys.json` and `settings.json`, both editable.
 
-Nothing of herdr-core is linked: the protocol, the terminal emulator binding
-and the drawing are all here.
+## What it does, as the desktop app does
 
-## What it shows
+- **Spaces** are folders, grouped under the computer they live on. Each holds
+  tabs; each tab holds panes split right or down. The structure is the core's:
+  it is read from and written to the shared document, so every client agrees.
+- **Panes** are the app's panes: a terminal or a chat, split right (^N,
+  ⇧^O) or down (⇧^E), zoomed (⇧^Z), resized by dragging the divider,
+  swapped by dragging a pane's header, renamed from its menu.
+- **Tabs** are work in a space: new (⇧^T), closed (⇧^W), renamed (F2),
+  moved, or settled (put away, still running).
+- **Spaces** are made with ⇧^N or `+ New space`, on this computer or on a
+  machine's `+`; closed, renamed, or moved from the command palette.
+- **Machines** are the computers the core reaches (`hc machine add`); spaces
+  are grouped under each, and a terminal there is `vps/t7`.
+- **Agents** lists every program that reports a status (OSC 7501), pinned
+  first, then blocked > done > working > idle. "Done" and "idle" come from the
+  shared `herdr.seen` label every client writes, so an agent you have looked at
+  here is idle on the desktop too; pinning is the shared `herdr.pinned`.
+- **Chat** reads the agent's own transcript (Claude Code's or Codex's) and
+  folds its tool calls; ^E again opens them. The composer sends through the
+  core.
+- **Peek** shows a terminal with no pane of its own (a sub-agent, or one
+  started elsewhere) over the tab; Enter keeps it as a tab.
+- **Files** and **Changes** panels read the focused pane's folder through the
+  core, so a remote folder reads there; Changes shows `git status` and a
+  file's diff.
+- **Find** (^F) searches the terminal's screen and history.
+- **Copy mode**: select with the mouse, or `terminal.select` / `select_all`
+  and `terminal.adjust_selection` from the palette; the selection copies to the
+  clipboard on release (OSC 52 and `wl-copy`/`xclip`/`pbcopy`).
+- **The command palette** (^P, or ^K for the go-to picker) lists every command
+  by name, the way `herdr-app commands` does.
 
-- **Spaces** are folders, listed under the computer they live on, each with
-  its agents numbered under it and marked with their status: a ring when idle,
-  a half ring while working, a dot when done, a filled ring when they need you.
-  The first terminal in a folder makes its space, the next one is a tab there. A new tab (^N) starts in the focused space's
-  folder; type a command or leave it empty for a shell.
-- **Machines** are the computers the core reaches (`hc machine add`). Once
-  there is more than one, the spaces are grouped under a header per machine —
-  `▣ This computer`, then `⛁ vps` — with a connection dot, why it isn't
-  connected, and a `+` for a new space there. A terminal on another machine
-  is addressed `vps/t7`, and its folder there is its own space, not this
-  computer's. `+ Add machine` takes an ssh target and adds it.
-- **Tabs** are terminals, left to right, numbered, with a status dot.
-- **Agents** lists every terminal running a program, most urgent first
-  (blocked, done, working, idle), saying how it stands and when it last
-  changed. Enter opens it. A remote one names its machine (`vps/t4`).
-- **New space** and **Add machine** ask in a dialog: a folder (empty for this
-  one) or an ssh target (`user@host[:port]`).
-- **Terminal** is the live screen: colors, cursor, wide characters, the
-  program's own keyboard and mouse modes. Shift+PageUp/PageDown/Home/End walk
-  the history.
-- **Chat** reads the agent's own transcript — Claude Code's
-  `~/.claude/projects/<folder>/<session>.jsonl` or Codex's
-  `~/.codex/sessions/**/rollout-*.jsonl` — and draws the conversation with its
-  tool calls folded into one row. ^E again opens each call. The composer
-  types into the same agent through the core.
-- **Search** (^K) is a palette over every space, tab and agent; type to
-  narrow, ↑↓ to pick, Enter to open.
-- **Keys** (?) lists every key and mouse gesture.
+## Keys
+
+The window's own chords are the app's, where a terminal can send them; plain
+ctrl+letters and ctrl+[ stay with the program, since shells and editors need
+them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
+`global` and `terminal`, actions `name:arg` or an object with args).
+
+| key | what |
+| --- | --- |
+| ^P | every command by name; ^K goes to a space, tab or agent |
+| ^T | the pane as its live terminal; ^E the agent's chat (again: its tools) |
+| ^B | the sidebar: ↑↓ pick, Enter open |
+| ^N | split the pane right; ⇧^E down, ⇧^O right |
+| ⇧^T | a new tab; ⇧^W close it |
+| ⇧^X | close the pane; ⇧^Z zoom it |
+| ⇧^N | a new space |
+| alt+1..9 | show a space; alt+hjkl move between panes |
+| alt+↑↓ | the previous / next agent |
+| ^PgUp/Dn | the previous / next tab; ⇧^PgUp/Dn the space |
+| ^F | search the terminal's screen and history |
+| F2 / ⇧F2 | rename the tab / the space |
+| ^Q | quit; every program keeps running |
+| ? | every key and mouse gesture |
 
 ## Mouse
 
-- Click `quit` at the status line's right end to leave (^Q does the same);
-  either way every program keeps running in the core.
-- Click a space or an agent in the sidebar to open it; click a tab to switch;
-  click `+ New space`, a machine's `+`, or `+ Add machine`.
-- Click the pane to focus it. Drag to select text; releasing copies it (OSC 52
-  for the outer terminal, and `wl-copy` / `xclip` / `pbcopy` / `clip.exe` when
-  one exists).
-- The wheel goes to the program when it takes the mouse, and walks history
-  otherwise. Shift+wheel always walks history; Shift+click always selects.
-- Middle click types the primary selection (`xclip -selection primary`).
-- A program that asked for the mouse gets clicks and drags at its own cells,
-  encoded for its tracking mode and format.
+- Click a space, an agent or a tab to open it; click `+ New space`, a
+  machine's `+`, or `+ Add machine`.
+- Click a pane to focus it; drag to select text (copied on release). Drag a
+  divider to resize two panes; drag a pane's header onto another to swap them.
+- The pane header's buttons split, zoom and close it. `Files` and `Diff` on
+  the tab bar open the right-hand panels.
+- Right-click a pane for its menu (the program's own when it takes the mouse).
+- The wheel goes to the program when it takes the mouse, else walks history;
+  Shift+wheel always walks history; middle click pastes.
+
+## Configuration
+
+`~/.config/herdr-tui/` (`$HERDR_TUI_HOME` overrides it):
+
+- `keys.json` — what every key does, in the app's format.
+- `settings.json` — `theme` (`graphite`, `ink`, `moss`, `paper`,
+  `atom-one-dark`), and whether the `sidebar` and `agents` parts show.
+
+A broken file is reported in the status line and the defaults stay, as the app
+keeps the last good version.
 
 ## Layout
 
-The window is one file per concern:
-
 | file | what |
 | --- | --- |
-| `src/core.rs` | the framed connection through `hc connect`: calls, events, streams |
-| `src/vt/` | the screen (alacritty_terminal): its frame, keys, mouse, history |
-| `src/model.rs` | spaces, tabs, terminals, machines and the agents rollup (no IO) |
-| `src/find.rs` | the ^K palette: what can be opened, and what a query keeps |
-| `src/term.rs` | one terminal: attach, feed bytes, encode keys, snapshot |
+| `src/core.rs` | the framed connection through `hc connect` |
+| `src/vt/` | the screen (alacritty_terminal): frame, keys, mouse, history, find |
+| `src/layout.rs` | a tab's pane tree: split, close, zoom, neighbor, rects |
+| `src/workspace.rs` | spaces, tabs and panes, and the shared document |
+| `src/model.rs` | terminals, machines, the agent list and its attention rules |
+| `src/command.rs` | every command and its arguments |
+| `src/actions.rs` | what each command does |
+| `src/config.rs` | `keys.json` and `settings.json` |
+| `src/files.rs` | the Files and Changes panels' calls and parsing |
+| `src/term.rs` | one terminal: attach, feed, encode keys, snapshot |
 | `src/chat.rs` | transcripts: find, read, parse, fold tool calls |
-| `src/app.rs` | the state and the loop: keys, core messages, timers |
+| `src/app.rs` | the state and the loop |
+| `src/keys.rs` | keys and the mouse, as commands |
 | `src/ui.rs` | drawing only |
 
 It uses `ratatui` and `crossterm` for the screen, keys and mouse, and
-`alacritty_terminal` (the emulator Alacritty uses) to draw each pane, so a
-pane looks exactly like the program drew it.
+`alacritty_terminal` to draw each pane, so a pane looks exactly like the
+program drew it.
 
-## Status
+## What it doesn't have
 
-Early. It draws what the core reports and sends what you type; it has no pane
-splits and no config beyond the core's session.
+The desktop app's GPU window, fonts, images and Kitty graphics, its
+JavaScript mods and layouts, its update and telemetry machinery, and the OS
+window controls. Mods are trusted code with no TUI equivalent here; the
+window is one layout, customizable by theme and by which parts show.

@@ -105,6 +105,71 @@ impl Session {
         });
     }
 
+    /// One JSON-RPC call to the core, over `hc connect`, as another client
+    /// would make it: the framed hello, then the request, then the answer.
+    pub fn rpc(&self, method: &str, params: Value) -> Value {
+        use std::io::{Read, Write};
+        let mut child = self
+            .command("hc")
+            .arg("connect")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("hc connect runs");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let hello = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true}});
+        writeln!(stdin, "{hello}").unwrap();
+        stdin.flush().unwrap();
+        // The hello's answer is one line; the rest is frames.
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stdout.read_exact(&mut byte).expect("the hello's answer");
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        assert!(serde_json::from_slice::<Value>(&line).unwrap()["result"]["framed"] == true);
+        let _ = &mut child;
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let payload = request.to_string();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.push(0);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload.as_bytes());
+        stdin.write_all(&frame).unwrap();
+        stdin.flush().unwrap();
+        // Read frames until the answer to id 1.
+        loop {
+            let mut header = [0u8; 9];
+            stdout.read_exact(&mut header).expect("a frame");
+            let channel = u32::from_le_bytes(header[0..4].try_into().unwrap());
+            let kind = header[4];
+            let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            stdout.read_exact(&mut payload).expect("a frame's payload");
+            if channel != 0 || kind != 0 {
+                continue;
+            }
+            let message: Value = serde_json::from_slice(&payload).unwrap();
+            if message["id"] == 1 {
+                drop(stdin);
+                let _ = child.wait();
+                return message.get("result").cloned().unwrap_or(Value::Null);
+            }
+            let _ = &mut child;
+        }
+    }
+
+    /// The core's shared document (`herdr-app`), as another client reads it.
+    pub fn document(&self) -> Value {
+        self.rpc("doc.get", serde_json::json!({"name": "herdr-app"}))
+    }
+
     /// Types into the terminal through the core (a person, not the window).
     pub fn keys(&self, terminal: &str, keys: &[&str]) {
         self.hc(&[&["keys", terminal], keys].concat());

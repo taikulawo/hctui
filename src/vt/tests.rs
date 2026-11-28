@@ -303,3 +303,54 @@ fn a_program_set_palette_entry_is_drawn() {
     assert_eq!(frame.palette[1], [1, 2, 3]);
     assert_eq!(frame.cell(0, 0).unwrap().fg, Some([1, 2, 3]));
 }
+
+#[test]
+fn a_query_finds_every_occurrence_on_screen_and_in_history() {
+    let mut t = screen(20, 3);
+    // One line longer than the screen, so the whole query is on the screen.
+    plain(&mut t, "first needle\r\nsecond needle\r\nthird needle");
+    let found = t.find("needle");
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found.iter().all(|m| m.len == 6));
+    assert_eq!(t.find("NEEDLE").len(), 3, "case does not matter");
+    assert!(t.find("").is_empty());
+}
+
+#[test]
+fn scrolling_to_a_grid_line_brings_it_into_view() {
+    let mut t = screen(20, 3);
+    for i in 0..20 {
+        plain(&mut t, &format!("line{i}\r\n"));
+    }
+    // Grid row -10 is ten lines above the live screen's top.
+    t.scroll_to_line(-10);
+    assert_eq!(t.frame().line(0), "line8");
+    t.scroll_to_line(0);
+    assert_eq!(t.viewport_offset(), 0, "back to the live screen");
+}
+
+#[test]
+fn select_all_covers_the_screen_and_the_history_above_it() {
+    let mut t = screen(20, 2);
+    for i in 0..5 {
+        plain(&mut t, &format!("row{i}\r\n"));
+    }
+    let range = t.select_all().expect("a selection");
+    let text = t.selection_text(range.0, range.1);
+    assert!(text.contains("row0"), "{text:?}");
+    assert!(text.contains("row4"), "{text:?}");
+}
+
+#[test]
+fn the_scroll_metrics_say_how_much_history_there_is() {
+    let mut t = screen(10, 3);
+    for i in 0..10 {
+        plain(&mut t, &format!("line{i}\r\n"));
+    }
+    let (history, screen_rows) = t.scroll_metrics();
+    assert!(history >= 7, "the lines pushed off the top: {history}");
+    assert_eq!(screen_rows, 3);
+    assert!(!t.alternate());
+    plain(&mut t, "\x1b[?1049h");
+    assert!(t.alternate(), "a full-screen app has no history to walk");
+}

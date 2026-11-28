@@ -1,10 +1,14 @@
-//! The window's world: spaces, each with tabs, each tab with panes; plus the
-//! agents list Herdr rolls up from every space. Pure data, so the rules test
-//! without a core or a terminal.
+//! Terminals and machines as the core reports them, plus the attention rules
+//! every Herdr client shares through labels (docs/labels.md): which agent needs
+//! you, which one you have seen, and which are pinned. Pure data, so the rules
+//! test without a core.
+//!
+//! Spaces, tabs and panes live in `workspace.rs`; this only knows terminals.
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+use crate::workspace::Workspace;
 
 /// One terminal as the core describes it (the fields this client draws).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -13,6 +17,12 @@ pub struct Terminal {
     pub name: String,
     /// The program's own word from OSC 7501: working, blocked, done, idle...
     pub state: String,
+    /// What the program says it is doing, in its own words (`msg`).
+    pub message: String,
+    /// `permission`, `question` or `auth`, when it is blocked for that reason.
+    pub blocked_for: Option<String>,
+    /// 0..100, when the program says how far it is.
+    pub progress: Option<u8>,
     pub live: bool,
     /// The app that reports status (`claude`, `codex`), else the program.
     pub agent: String,
@@ -21,12 +31,16 @@ pub struct Terminal {
     /// When the status last changed, ms since the epoch.
     pub status_ms: u64,
     pub created_ms: u64,
-    /// The turn counter: goes up each time it stops working.
+    /// Goes up each time the status leaves `working`.
     pub turn: u64,
     pub exit_code: Option<i64>,
     pub reason: Option<String>,
-    /// Children it started, from the parent field.
+    /// The terminal that started it, from the parent field.
     pub parent: Option<String>,
+    /// The terminal's labels, free-form `key=value`.
+    pub labels: BTreeMap<String, String>,
+    /// It restarts as a shell after loss (the core's keep).
+    pub keep: bool,
 }
 
 impl Terminal {
@@ -36,10 +50,17 @@ impl Terminal {
             .as_str()
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| program.rsplit('/').next().unwrap_or_default());
+        let labels = v["labels"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
+            .unwrap_or_default();
         Terminal {
             address: v["address"].as_str().unwrap_or_default().into(),
             name: v["name"].as_str().unwrap_or_default().into(),
             state: v["status"]["state"].as_str().unwrap_or_default().into(),
+            message: v["status"]["msg"].as_str().unwrap_or_default().into(),
+            blocked_for: v["status"]["kind"].as_str().filter(|s| !s.is_empty()).map(Into::into),
+            progress: v["status"]["progress"].as_u64().map(|p| p.min(255) as u8),
             live: v["state"] == "live",
             agent: agent.into(),
             title: v["title"].as_str().unwrap_or_default().into(),
@@ -50,13 +71,45 @@ impl Terminal {
             exit_code: v["exit_code"].as_i64(),
             reason: v["reason"].as_str().map(Into::into),
             parent: v["parent"].as_str().map(Into::into),
+            labels,
+            keep: v["keep"].as_bool().unwrap_or(false),
         }
     }
 
-    /// Herdr's attention priority: blocked > done > working > idle.
-    pub fn priority(&self) -> u8 {
+    /// The turn a person has seen, from `herdr.seen`; None when no client
+    /// shares one yet (a missing label is not 0).
+    pub fn seen_turn(&self) -> Option<u64> {
+        self.labels.get("herdr.seen")?.parse().ok()
+    }
+
+    /// Pinned to the top of the agent lists (`herdr.pinned`, non-empty).
+    pub fn pinned(&self) -> bool {
+        self.labels.get("herdr.pinned").is_some_and(|v| !v.is_empty())
+    }
+
+    /// The word every Herdr client shows, from the program's report and the
+    /// shared seen label (docs/labels.md): blocked and error need you, working
+    /// is busy, and everything else is done when its turn is newer than what a
+    /// person has seen, else idle.
+    pub fn attention(&self) -> &'static str {
         match self.state.as_str() {
-            "blocked" | "error" => 4,
+            "blocked" | "error" => "blocked",
+            "working" => "working",
+            _ => match self.seen_turn() {
+                Some(seen) if self.turn > seen => "done",
+                Some(_) => "idle",
+                // No client has shared a seen turn: a done the program reported
+                // stays done until this client looks at it.
+                None if self.state == "done" => "done",
+                None => "idle",
+            },
+        }
+    }
+
+    /// The priority the agents list sorts by: blocked > done > working > idle.
+    pub fn priority(&self) -> u8 {
+        match self.attention() {
+            "blocked" => 4,
             "done" => 3,
             "working" => 2,
             "idle" => 1,
@@ -64,15 +117,20 @@ impl Terminal {
         }
     }
 
-    /// The word the sidebar shows.
+    /// The word the sidebar shows for a live terminal.
     pub fn word(&self) -> &str {
         if !self.live {
             return "ended";
         }
         match self.state.as_str() {
             "" => "running",
-            other => other,
+            _ => self.attention(),
         }
+    }
+
+    /// Whether it is a program at all (a shell reports no status).
+    pub fn is_agent(&self) -> bool {
+        !self.agent.is_empty()
     }
 
     /// The machine it runs on: `vps` in `vps/t7`, None here.
@@ -80,7 +138,7 @@ impl Terminal {
         machine_of(&self.address)
     }
 
-    /// How long since it last changed: `5m`, `2h`, `1d`.
+    /// How long since it last changed: `now`, `5m`, `2h`, `1d`.
     pub fn since(&self, now_ms: u64) -> String {
         let at = self.status_ms.max(self.created_ms);
         let ms = now_ms.saturating_sub(at);
@@ -97,6 +155,21 @@ impl Terminal {
     pub fn label(&self) -> &str {
         if self.name.is_empty() { &self.address } else { &self.name }
     }
+
+    /// What it runs, as the pane header names it: its name, its status title,
+    /// its program, its title, or its address.
+    pub fn display(&self) -> &str {
+        if !self.name.is_empty() {
+            return &self.name;
+        }
+        if !self.title.is_empty() {
+            return &self.title;
+        }
+        if !self.agent.is_empty() {
+            return &self.agent;
+        }
+        &self.address
+    }
 }
 
 /// Another computer this core runs programs on (`hc machine add`). Its
@@ -104,7 +177,7 @@ impl Terminal {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
     pub name: String,
-    /// connecting, connected, needs_login, needs_update or unreachable.
+    /// connecting, connected, needs_login or unreachable.
     pub state: String,
     pub host: String,
     pub version: String,
@@ -149,209 +222,110 @@ pub fn machine_of(address: &str) -> Option<&str> {
     address.split_once('/').map(|(m, _)| m)
 }
 
-/// A tab's terminals and how they are split. TUI: one row of panes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tab {
-    pub name: String,
-    /// Left to right; the first is shown until a pane is focused.
-    pub panes: Vec<String>,
-    pub focused: usize,
-}
-
-impl Tab {
-    pub fn new(name: &str, address: &str) -> Tab {
-        Tab { name: name.into(), panes: vec![address.into()], focused: 0 }
-    }
-
-    pub fn current(&self) -> Option<&str> {
-        self.panes.get(self.focused).map(String::as_str)
-    }
-}
-
-/// A place to work: a folder on one machine, its tabs, its agents.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Space {
-    pub name: String,
-    pub folder: String,
-    /// `hc machine ls`; None: this computer.
-    pub machine: Option<String>,
-    pub tabs: Vec<Tab>,
-    pub active: usize,
-}
-
-impl Space {
-    pub fn tab(&self) -> Option<&Tab> {
-        self.tabs.get(self.active)
-    }
-
-    /// The terminal on screen.
-    pub fn focused(&self) -> Option<&str> {
-        self.tab()?.current()
-    }
-}
-
-/// Where each terminal lives, so events can find its space.
-#[derive(Default, Debug)]
+/// Every terminal and machine the core reports, and the agent list rolled up
+/// from them.
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Model {
-    pub spaces: Vec<Space>,
-    pub active: usize,
     pub terminals: BTreeMap<String, Terminal>,
     /// The other computers this core reaches, by name.
     pub machines: BTreeMap<String, Machine>,
 }
 
 impl Model {
-    /// The space on screen.
-    pub fn space(&self) -> Option<&Space> {
-        self.spaces.get(self.active)
-    }
-
-    pub fn space_mut(&mut self) -> Option<&mut Space> {
-        self.spaces.get_mut(self.active)
-    }
-
-    /// The terminal on screen, if any.
-    pub fn focused(&self) -> Option<&Terminal> {
-        self.terminals.get(self.space()?.focused()?)
-    }
-
-    pub fn focused_address(&self) -> Option<String> {
-        self.space()?.focused().map(Into::into)
-    }
-
-    /// The spaces grouped by machine, this computer first: what the sidebar
-    /// draws as one section per machine.
-    #[allow(clippy::type_complexity)]
-    pub fn by_machine(&self) -> Vec<(Option<String>, Vec<(usize, &Space)>)> {
-        let mut out = Vec::new();
-        for name in self.machine_names() {
-            let spaces: Vec<(usize, &Space)> =
-                self.spaces.iter().enumerate().filter(|(_, s)| s.machine == name).collect();
-            out.push((name, spaces));
-        }
-        out
-    }
-
-    /// Every machine the core knows, this computer's spaces first.
-    pub fn machine_names(&self) -> Vec<Option<String>> {
-        let mut names: Vec<Option<String>> = self.machines_in_use();
-        for name in self.machines.keys() {
-            let name = Some(name.clone());
-            if !names.contains(&name) {
-                names.push(name);
+    /// One space per folder on each machine, one tab per terminal, in the
+    /// order the core lists them: where a screen lands when it has no shared
+    /// document yet.
+    pub fn group_by_folder(&self) -> Workspace {
+        let mut ws = Workspace::default();
+        let mut order: Vec<(Option<String>, String)> = Vec::new();
+        let mut terminals: Vec<&Terminal> = self.terminals.values().filter(|t| t.live).collect();
+        terminals.sort_by_key(|t| t.address.clone());
+        for t in &terminals {
+            let key = (machine_of(&t.address).map(str::to_owned), t.cwd.clone());
+            if !order.contains(&key) {
+                order.push(key);
             }
         }
-        names
+        order.sort();
+        for (machine, folder) in order {
+            let space_id = fresh_id("sp");
+            let mut space = crate::workspace::Space {
+                id: space_id.clone(),
+                name: String::new(),
+                folder: folder.clone(),
+                machine: machine.clone(),
+                tabs: Vec::new(),
+                active: None,
+            };
+            for t in terminals.iter().filter(|t| {
+                t.cwd == folder && machine_of(&t.address).map(str::to_owned) == machine
+            }) {
+                let pane_id = fresh_id("p");
+                let tab_id = fresh_id("tb");
+                let pane = crate::layout::Pane {
+                    id: pane_id,
+                    terminal: t.address.clone(),
+                    size: crate::layout::Size::default(),
+                    name: String::new(),
+                };
+                space.tabs.push(crate::workspace::Tab::new(&tab_id, "", pane));
+            }
+            if let Some(first) = space.tabs.first() {
+                space.active = Some(first.id.clone());
+            }
+            ws.add_space(space);
+        }
+        ws.active = ws.spaces.first().map(|s| s.id.clone());
+        ws
     }
 
-    /// Every terminal, in space then tab order.
-    pub fn ordered(&self) -> Vec<&Terminal> {
-        self.spaces
+    /// The agents sidebar: every terminal with a program, pinned first, then
+    /// most urgent, then most recently changed.
+    pub fn agents(&self, ws: &Workspace) -> Vec<&Terminal> {
+        let mut agents: Vec<&Terminal> = ws
+            .addresses()
             .iter()
-            .flat_map(|s| s.tabs.iter())
-            .flat_map(|t| t.panes.iter())
             .filter_map(|a| self.terminals.get(a))
-            .collect()
-    }
-
-    /// The agents sidebar: every terminal with a program, most urgent first.
-    pub fn agents(&self) -> Vec<&Terminal> {
-        let mut agents: Vec<&Terminal> = self.ordered().into_iter().filter(|t| !t.agent.is_empty()).collect();
-        agents.sort_by_key(|t| (std::cmp::Reverse(t.priority()), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
+            .filter(|t| t.is_agent())
+            .collect();
+        agents.sort_by_key(|t| {
+            (
+                !t.pinned(),
+                std::cmp::Reverse(t.priority()),
+                std::cmp::Reverse(t.status_ms.max(t.created_ms)),
+            )
+        });
         agents
     }
 
-    /// Which space a terminal lives in.
-    pub fn space_of(&self, address: &str) -> Option<usize> {
-        self.spaces.iter().position(|s| s.tabs.iter().any(|t| t.panes.iter().any(|p| p == address)))
+    /// Every agent in the core, shown or not (a sub-agent may have no pane).
+    pub fn all_agents(&self) -> Vec<&Terminal> {
+        let mut agents: Vec<&Terminal> = self.terminals.values().filter(|t| t.is_agent() && t.live).collect();
+        agents.sort_by_key(|t| {
+            (!t.pinned(), std::cmp::Reverse(t.priority()), std::cmp::Reverse(t.status_ms.max(t.created_ms)))
+        });
+        agents
     }
 
-    /// Moves focus to `address`, switching space and tab as needed.
-    pub fn focus(&mut self, address: &str) -> bool {
-        let Some(space) = self.space_of(address) else {
-            return false;
-        };
-        self.active = space;
-        let space = &mut self.spaces[space];
-        for (i, tab) in space.tabs.iter_mut().enumerate() {
-            if let Some(pane) = tab.panes.iter().position(|p| p == address) {
-                space.active = i;
-                space.tabs[i].focused = pane;
-                return true;
+    /// The live children of `address`, depth first.
+    pub fn children(&self, address: &str) -> Vec<&Terminal> {
+        let mut out = Vec::new();
+        let mut stack = vec![address.to_string()];
+        while let Some(parent) = stack.pop() {
+            let mut kids: Vec<&Terminal> =
+                self.terminals.values().filter(|t| t.live && t.parent.as_deref() == Some(parent.as_str())).collect();
+            kids.sort_by_key(|t| t.address.clone());
+            for kid in &kids {
+                out.push(*kid);
+                stack.push(kid.address.clone());
             }
         }
-        false
-    }
-
-    /// Adds a terminal as a tab of the space for its folder, making that space
-    /// when the folder has none yet, and shows it.
-    pub fn place(&mut self, address: &str, name: &str, folder: &str) {
-        self.terminals
-            .entry(address.into())
-            .or_insert_with(|| Terminal { address: address.into(), ..Default::default() });
-        let title = if name.is_empty() { folder_name(folder) } else { name.into() };
-        let machine = machine_of(address).map(str::to_owned);
-        // A folder on two machines is two places: the same path there is not this one.
-        match self.spaces.iter().position(|s| s.folder == folder && s.machine == machine) {
-            Some(at) => {
-                let space = &mut self.spaces[at];
-                space.tabs.push(Tab::new(&title, address));
-                space.active = space.tabs.len() - 1;
-                self.active = at;
-            }
-            None => {
-                self.spaces.push(Space {
-                    name: folder_name(folder),
-                    folder: folder.into(),
-                    machine,
-                    tabs: vec![Tab::new(&title, address)],
-                    active: 0,
-                });
-                // Kept in machine order, this computer first, so a new remote
-                // space doesn't jump above the ones already shown.
-                self.sort_spaces();
-                self.active = self.spaces.len() - 1;
-            }
-        }
-    }
-
-    /// This computer's spaces first, then each machine's, each in the order
-    /// they were made.
-    fn sort_spaces(&mut self) {
-        let active = self.space().cloned();
-        self.spaces.sort_by(|a, b| a.machine.cmp(&b.machine));
-        if let Some(space) = active {
-            self.active = self.spaces.iter().position(|s| *s == space).unwrap_or(self.active);
-        }
-    }
-
-    /// The spaces of one machine, this computer (`None`) first.
-    pub fn machines_in_use(&self) -> Vec<Option<String>> {
-        let mut out: Vec<Option<String>> = Vec::new();
-        for space in &self.spaces {
-            if !out.contains(&space.machine) {
-                out.push(space.machine.clone());
-            }
-        }
-        out.sort();
         out
     }
 
-    /// Drops a terminal from every tab; empty tabs go, then empty spaces.
-    pub fn remove(&mut self, address: &str) {
-        self.terminals.remove(address);
-        for space in &mut self.spaces {
-            for tab in &mut space.tabs {
-                if let Some(i) = tab.panes.iter().position(|p| p == address) {
-                    tab.panes.remove(i);
-                    tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
-                }
-            }
-            space.tabs.retain(|t| !t.panes.is_empty());
-            space.active = space.active.min(space.tabs.len().saturating_sub(1));
-        }
-        self.spaces.retain(|s| !s.tabs.is_empty());
-        self.active = self.active.min(self.spaces.len().saturating_sub(1));
+    /// A machine's record, or this computer's when None.
+    pub fn machine(&self, name: Option<&str>) -> Option<&Machine> {
+        name.and_then(|n| self.machines.get(n))
     }
 }
 
@@ -364,150 +338,218 @@ pub fn folder_name(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or(path).into()
 }
 
-/// The saved layout: spaces and their tabs, so a restart lands where you were.
-#[derive(Serialize, Deserialize, Default)]
+/// A fresh id for a pane, tab or space: random, as the app makes them, so two
+/// screens never hand out the same one.
+pub fn fresh_id(prefix: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{prefix}{:016x}{:016x}", random(), random())
+}
+
+/// The layout this screen keeps for itself (the app's `view.json`): which
+/// space and tab are shown, the focus, settled tabs, and what has been seen.
+/// Structure comes from the core's document; this is what is local to a screen.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, Clone)]
 pub struct Saved {
-    pub spaces: Vec<SavedSpace>,
-    pub active: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SavedSpace {
-    pub name: String,
-    pub folder: String,
     #[serde(default)]
-    pub machine: Option<String>,
-    pub tabs: Vec<SavedTab>,
-    pub active: usize,
+    pub active_space: Option<String>,
+    #[serde(default)]
+    pub active_tabs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub focused_panes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub zoomed: BTreeMap<String, String>,
+    #[serde(default)]
+    pub settled: BTreeMap<String, u64>,
+    /// Where each machine's shared document was when this screen read it.
+    #[serde(default)]
+    pub versions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub sidebar: Option<bool>,
+    #[serde(default)]
+    pub agents: Option<bool>,
+    #[serde(default)]
+    pub sidebar_width: Option<u16>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct SavedTab {
-    pub name: String,
-    pub panes: Vec<String>,
-    pub focused: usize,
-}
-
-impl Model {
-    pub fn saved(&self) -> Saved {
-        Saved {
-            spaces: self
-                .spaces
-                .iter()
-                .map(|s| SavedSpace {
-                    name: s.name.clone(),
-                    folder: s.folder.clone(),
-                    machine: s.machine.clone(),
-                    active: s.active,
-                    tabs: s
-                        .tabs
-                        .iter()
-                        .map(|t| SavedTab { name: t.name.clone(), panes: t.panes.clone(), focused: t.focused })
-                        .collect(),
-                })
-                .collect(),
-            active: self.active,
+impl Saved {
+    /// This screen's choices, read back onto a workspace built from documents.
+    pub fn apply(&self, ws: &mut Workspace) {
+        for space in &mut ws.spaces {
+            if let Some(tab) = self.active_tabs.get(&space.id)
+                && space.tabs.iter().any(|t| t.id == *tab)
+            {
+                space.active = Some(tab.clone());
+            }
+            for tab in &mut space.tabs {
+                if let Some(pane) = self.focused_panes.get(&tab.id)
+                    && tab.root.get_pane(pane).is_some()
+                {
+                    tab.focused = Some(pane.clone());
+                }
+                if let Some(pane) = self.zoomed.get(&tab.id)
+                    && tab.root.get_pane(pane).is_some()
+                {
+                    tab.zoomed = Some(pane.clone());
+                }
+                tab.settled = self.settled.get(&tab.id).copied();
+            }
+        }
+        if let Some(active) = &self.active_space
+            && ws.spaces.iter().any(|s| s.id == *active)
+        {
+            ws.active = Some(active.clone());
         }
     }
 
-    pub fn restore(&mut self, saved: Saved) {
-        self.spaces = saved
-            .spaces
-            .into_iter()
-            .map(|s| Space {
-                name: s.name,
-                folder: s.folder,
-                machine: s.machine,
-                active: s.active,
-                tabs: s.tabs.into_iter().map(|t| Tab { name: t.name, panes: t.panes, focused: t.focused }).collect(),
-            })
-            .collect();
-        self.active = saved.active.min(self.spaces.len().saturating_sub(1));
+    /// This screen's choices, as they stand now.
+    pub fn capture(ws: &Workspace) -> Saved {
+        Saved {
+            active_space: ws.active.clone(),
+            active_tabs: ws.spaces.iter().filter_map(|s| s.active.clone().map(|t| (s.id.clone(), t))).collect(),
+            focused_panes: ws
+                .spaces
+                .iter()
+                .flat_map(|s| s.tabs.iter())
+                .filter_map(|t| t.focused.clone().map(|p| (t.id.clone(), p)))
+                .collect(),
+            zoomed: ws
+                .spaces
+                .iter()
+                .flat_map(|s| s.tabs.iter())
+                .filter_map(|t| t.zoomed.clone().map(|p| (t.id.clone(), p)))
+                .collect(),
+            settled: ws
+                .spaces
+                .iter()
+                .flat_map(|s| s.tabs.iter())
+                .filter_map(|t| t.settled.map(|at| (t.id.clone(), at)))
+                .collect(),
+            ..Saved::default()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Pane;
+    use crate::workspace::{Space, Tab};
 
-    fn model() -> Model {
-        let mut m = Model::default();
-        m.place("t1", "build", "/repo/a");
-        m.place("t2", "tests", "/repo/a");
-        m.place("t3", "docs", "/repo/b");
-        m
+    fn terminal(address: &str, state: &str, turn: u64) -> Terminal {
+        Terminal {
+            address: address.into(),
+            state: state.into(),
+            live: true,
+            agent: "claude".into(),
+            turn,
+            labels: BTreeMap::new(),
+            ..Terminal::default()
+        }
     }
 
-    #[test]
-    fn a_space_holds_the_tabs_of_one_folder() {
-        let m = model();
-        assert_eq!(m.spaces.len(), 2);
-        assert_eq!(m.spaces[0].name, "a");
-        assert_eq!(m.spaces[0].tabs.len(), 2, "the folder's second terminal is a tab");
-        assert_eq!(m.spaces[1].tabs.len(), 1, "another folder gets its own space");
-        assert_eq!(m.active, 1, "the newest one is shown");
-        assert_eq!(m.focused_address().as_deref(), Some("t3"));
-    }
-
-    #[test]
-    fn the_same_folder_on_two_machines_is_two_spaces() {
-        let mut m = Model::default();
-        m.place("t1", "", "/repo");
-        m.place("vps/t1", "", "/repo");
-        m.place("vps/t2", "", "/repo");
-        assert_eq!(m.spaces.len(), 2, "a path on a machine is not the path here");
-        assert_eq!(m.spaces[1].machine.as_deref(), Some("vps"));
-        assert_eq!(m.spaces[1].tabs.len(), 2, "its own tabs");
-        assert_eq!(
-            m.by_machine(),
-            vec![(None, vec![(0, &m.spaces[0])]), (Some("vps".into()), vec![(1, &m.spaces[1])]),]
+    fn ws_with(addresses: &[&str]) -> Workspace {
+        let mut ws = Workspace::default();
+        let mut space = Space::new(
+            "sp1",
+            "",
+            "/repo",
+            None,
+            Tab::new("tb1", "", Pane { id: "p1".into(), terminal: addresses[0].into(), size: Default::default(), name: String::new() }),
         );
+        for (i, address) in addresses.iter().enumerate().skip(1) {
+            let tab_id = format!("tb{}", i + 1);
+            let pane = Pane { id: format!("p{}", i + 1), terminal: (*address).into(), size: Default::default(), name: String::new() };
+            space.tabs.push(Tab::new(&tab_id, "", pane));
+        }
+        ws.add_space(space);
+        ws.active = Some("sp1".into());
+        ws
     }
 
     #[test]
-    fn focus_finds_a_terminal_in_any_space() {
-        let mut m = model();
-        assert!(m.focus("t1"));
-        assert_eq!(m.active, 0);
-        assert_eq!(m.spaces[0].active, 0);
-        assert_eq!(m.focused_address().as_deref(), Some("t1"));
-        assert!(m.focus("t2"));
-        assert_eq!(m.spaces[0].active, 1);
+    fn the_shared_seen_turn_turns_done_into_idle() {
+        let mut t = terminal("t1", "done", 3);
+        // No client has shared a seen turn: the program's done stays done.
+        assert_eq!(t.attention(), "done");
+        t.labels.insert("herdr.seen".into(), "3".into());
+        assert_eq!(t.attention(), "idle", "a person has seen turn 3");
+        t.turn = 4;
+        assert_eq!(t.attention(), "done", "a newer turn is unseen");
+        // A missing label is not 0: with the label gone, seen falls back.
+        t.labels.remove("herdr.seen");
+        assert_eq!(t.seen_turn(), None);
     }
 
     #[test]
-    fn removing_a_terminal_closes_its_tab_then_its_space() {
-        let mut m = model();
-        m.remove("t1");
-        assert_eq!(m.spaces[0].tabs.len(), 1);
-        m.remove("t2");
-        assert_eq!(m.spaces.len(), 1, "the emptied space is gone");
-        m.remove("t3");
-        assert!(m.spaces.is_empty());
+    fn blocked_and_working_do_not_depend_on_seen() {
+        let mut t = terminal("t1", "blocked", 2);
+        t.labels.insert("herdr.seen".into(), "5".into());
+        assert_eq!(t.attention(), "blocked");
+        t.state = "working".into();
+        assert_eq!(t.attention(), "working");
+    }
+
+    #[test]
+    fn a_pinned_agent_comes_first_in_the_list() {
+        let mut a = terminal("t1", "working", 1);
+        a.status_ms = 10;
+        let mut b = terminal("t2", "idle", 1);
+        b.status_ms = 20;
+        b.labels.insert("herdr.pinned".into(), "1".into());
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), a);
+        m.terminals.insert("t2".into(), b);
+        let ws = ws_with(&["t1", "t2"]);
+        let order: Vec<&str> = m.agents(&ws).iter().map(|t| t.address.as_str()).collect();
+        assert_eq!(order, ["t2", "t1"], "pinned first, though t1 is working");
     }
 
     #[test]
     fn agents_put_blocked_before_done_before_working() {
-        let mut m = model();
-        let mut t = |a: &str, agent: &str, state: &str| {
-            let record = serde_json::json!({"address": a, "state": "live", "argv": [agent], "status": {"state": state, "app": agent}});
-            m.terminals.insert(a.into(), Terminal::from_record(&record));
-        };
-        t("t1", "claude", "working");
-        t("t2", "codex", "blocked");
-        t("t3", "pi", "done");
-        let order: Vec<_> = m.agents().iter().map(|a| a.address.as_str()).collect();
+        let mut m = Model::default();
+        for (address, state) in [("t1", "working"), ("t2", "blocked"), ("t3", "done")] {
+            m.terminals.insert(address.into(), terminal(address, state, 1));
+        }
+        let ws = ws_with(&["t1", "t2", "t3"]);
+        let order: Vec<&str> = m.agents(&ws).iter().map(|t| t.address.as_str()).collect();
         assert_eq!(order, ["t2", "t3", "t1"]);
     }
 
     #[test]
-    fn a_saved_layout_comes_back_the_way_it_was() {
-        let mut m = model();
-        m.focus("t2");
-        let saved = m.saved();
-        let mut back = Model::default();
-        back.restore(saved);
-        assert_eq!(back.spaces, m.spaces);
-        assert_eq!(back.active, m.active);
+    fn a_shell_is_not_an_agent() {
+        let mut shell = terminal("t1", "", 0);
+        shell.agent.clear();
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), shell);
+        let ws = ws_with(&["t1"]);
+        assert!(m.agents(&ws).is_empty());
+    }
+
+    #[test]
+    fn a_sub_agent_is_found_under_its_parent() {
+        let mut kid = terminal("t2", "working", 1);
+        kid.parent = Some("t1".into());
+        let mut m = Model::default();
+        m.terminals.insert("t1".into(), terminal("t1", "working", 1));
+        m.terminals.insert("t2".into(), kid);
+        assert_eq!(m.children("t1").iter().map(|t| t.address.as_str()).collect::<Vec<_>>(), ["t2"]);
+    }
+
+    #[test]
+    fn the_saved_view_keeps_the_shown_tab_and_the_settled_ones() {
+        let mut ws = ws_with(&["t1", "t2"]);
+        ws.settle("tb2", 42);
+        let saved = Saved::capture(&ws);
+        assert_eq!(saved.settled.get("tb2"), Some(&42));
+        let mut back = ws.clone();
+        for tab in back.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            tab.settled = None;
+            tab.focused = None;
+        }
+        saved.apply(&mut back);
+        assert_eq!(back.space().and_then(|s| s.tabs.iter().find(|t| t.id == "tb2")).and_then(|t| t.settled), Some(42));
     }
 }

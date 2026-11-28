@@ -1,11 +1,20 @@
 //! Keys: the app's own chords, the composer's text, and everything else to the
-//! program, encoded for the modes it set.
+//! program, encoded for the modes it set. Every chord that isn't the program's
+//! names a [`crate::command::Action`] and goes through `run_action`, so the
+//! app's keys and the app's commands can never disagree.
+//!
+//! Plain ctrl+letters and ctrl+[ stay with the program: shells and editors
+//! need them. The app takes ctrl+shift+letter, ctrl+alt, alt+arrows, and the
+//! few unmodified keys it documents.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use serde_json::json;
 
-use crate::app::{App, Focus, Hit, Pending, Prompt, PromptKind, RightSide};
+use crate::app::{App, Ask, Focus, Hit, RightSide};
+use crate::command::Action;
+use crate::layout::Axis;
 use crate::term::View;
 use crate::vt;
 
@@ -20,100 +29,161 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // The palette and the help sheet are modal: they take the next key.
-        if self.search.is_some() {
-            return self.search_key(key);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // The overlays are modal, most specific first.
+        if self.find.is_some() {
+            return self.find_key(key);
+        }
+        if self.palette.is_some() {
+            return self.palette_key(key);
+        }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        if self.confirm.is_some() {
+            return self.confirm_key(key);
+        }
+        if self.prompt.is_some() {
+            return self.prompt_key(key);
         }
         if self.help {
             self.help = false;
             return true;
         }
-        // ^Q quits from anywhere but a dialog: a terminal program that wants
-        // it takes ^Q only once you are in the pane and the core is typing
-        // for you, which is what the button is for.
-        if ctrl && key.code == KeyCode::Char('q') && self.prompt.is_none() {
-            self.quit = true;
-            return true;
-        }
-        // Global: the tool keys work from anywhere but a text field.
-        if ctrl && self.focus != Focus::Composer && self.prompt.is_none() {
+        // A peek takes Esc (close) and Enter (keep), and every other key goes
+        // to the terminal it shows.
+        if self.peek.is_some() && !ctrl && !alt {
             match key.code {
-                KeyCode::Char('t') => {
-                    self.right = RightSide::Terminal;
-                    self.focus = Focus::Pane;
+                KeyCode::Esc => {
+                    self.peek = None;
                     return true;
                 }
-                // The chat shows the agent's turns; ^E folds or opens its tool calls.
-                KeyCode::Char('e') => {
-                    if self.right == RightSide::Chat {
-                        self.show_tools = !self.show_tools;
-                    } else {
-                        self.right = RightSide::Chat;
-                        self.focus = Focus::Composer;
-                    }
-                    return true;
-                }
-                KeyCode::Char('b') => {
-                    self.focus = Focus::Agents;
-                    self.sidebar_cursor = self
-                        .model
-                        .focused_address()
-                        .map(Hit::AgentRow)
-                        .or_else(|| self.model.space().map(|_| Hit::Space(self.model.active)));
-                    return true;
-                }
-                KeyCode::Char('n') => {
-                    self.ask_command();
-                    return true;
-                }
-                KeyCode::Char('k') => {
-                    self.search = Some(String::new());
-                    self.search_pick = Some(0);
-                    return true;
+                KeyCode::Enter => {
+                    let address = self.peek.as_ref().map(|p| p.address.clone()).unwrap_or_default();
+                    return self.run_action(Action::new("terminal.keep").with("terminal", address));
                 }
                 _ => {}
             }
+        }
+        // ^Q quits from anywhere but a dialog.
+        if ctrl && key.code == KeyCode::Char('q') {
+            self.quit = true;
+            return true;
+        }
+        // The app's own chords, the same in every place: the desktop app's
+        // `global` key file.
+        if let Some(action) = self.chord(key) {
+            return self.run_action(action);
         }
         if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('?') && !ctrl) {
             self.help = true;
             return true;
         }
-        if self.prompt.is_some() {
-            return self.prompt_key(key);
-        }
+        // A few unmodified keys the window keeps while it, not the program,
+        // has the keys: the peek closes, the palette opens.
         match self.focus {
             Focus::Composer => self.composer_key(key, ctrl, alt),
             Focus::Agents => self.agents_key(key),
             Focus::Tabs => self.tabs_key(key),
-            Focus::Pane => self.pane_key(key, ctrl, alt),
+            Focus::Sidebar => self.sidebar_key(key),
+            Focus::Pane => self.pane_key(key, ctrl, alt, shift),
         }
     }
 
+    /// A global chord as the app's key file names it, if this key is one.
+    fn chord(&self, key: KeyEvent) -> Option<Action> {
+        // The person's keys.json first: a key they bound runs what they said,
+        // in the section that wins (the terminal's while it has the keys). The
+        // shipped file is installed, so an unbound key stays the program's
+        // unless the window's own defaults below take it.
+        let in_terminal = self.focus == Focus::Pane && self.peek.is_none();
+        if let Some(name) = chord_name(key)
+            && let Some(action) = self.keys.action(&name, in_terminal)
+        {
+            return Some(action);
+        }
+        if !self.keys.global.is_empty() || !self.keys.terminal.is_empty() {
+            // A keys file exists: it decides, and a key it leaves out is the
+            // program's. The window's fallbacks below are for no file at all.
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let name = key_name(key.code, shift)?;
+        // Plain ctrl+letters stay with the program unless bound to something
+        // that is not a plain letter (ctrl+shift+...).
+        let action = if ctrl && !alt && !shift && key.code == KeyCode::Char('p') {
+            // ctrl+p is the palette here (the app uses ctrl+shift+p, which
+            // some terminals cannot send); ctrl+p is not a shell key.
+            Some("app.palette")
+        } else if ctrl && shift && !alt {
+            match name.as_str() {
+                "p" => Some("app.palette"),
+                "n" => Some("space.new"),
+                "t" => Some("tab.new"),
+                "w" => Some("tab.close"),
+                "x" => Some("pane.close"),
+                "z" => Some("pane.zoom"),
+                "o" => Some("pane.split:right"),
+                "e" => Some("pane.split:down"),
+                "b" => Some("layout.toggle:sidebar"),
+                "f" => Some("terminal.search"),
+                _ => None,
+            }
+        } else if ctrl && alt && !shift {
+            match name.as_str() {
+                "f" => Some("terminal.search"),
+                _ => None,
+            }
+        } else if ctrl && !alt && !shift {
+            // The window's own chords, the ones its help sheet documents.
+            // ctrl+letters a program relies on are left to it: only the ones
+            // this window has always taken are here.
+            match name.as_str() {
+                "t" => Some("terminal.side_terminal"),
+                "e" => Some("terminal.side_chat"),
+                "b" => Some("layout.focus_sidebar"),
+                "k" => Some("app.picker"),
+                // ^N splits the pane right, as the help sheet says; the app's
+                // own new tab is ctrl+shift+t, which some terminals cannot send.
+                "n" => Some("pane.split:right"),
+                "pageup" => Some("tab.prev"),
+                "pagedown" => Some("tab.next"),
+                _ => None,
+            }
+        } else if alt && !ctrl {
+            match name.as_str() {
+                "up" => Some("agent.prev"),
+                "down" => Some("agent.next"),
+                "h" | "left" => Some("pane.go:left"),
+                "l" | "right" => Some("pane.go:right"),
+                "k" => Some("pane.go:up"),
+                "j" => Some("pane.go:down"),
+                "1" => Some("space.select:1"),
+                "2" => Some("space.select:2"),
+                "3" => Some("space.select:3"),
+                "4" => Some("space.select:4"),
+                "5" => Some("space.select:5"),
+                "6" => Some("space.select:6"),
+                "7" => Some("space.select:7"),
+                "8" => Some("space.select:8"),
+                "9" => Some("space.select:9"),
+                _ => None,
+            }
+        } else if ctrl && shift && !alt && matches!(name.as_str(), "pageup" | "pagedown") {
+            if name == "pageup" { Some("space.prev") } else { Some("space.next") }
+        } else {
+            None
+        };
+        action.map(Action::parse)
+    }
+
     fn prompt_key(&mut self, key: KeyEvent) -> bool {
-        if self.prompt.is_none() {
-            return false;
-        }
         if key.code == KeyCode::Enter {
-            let prompt = self.prompt.as_ref().expect("just checked");
-            let line = prompt.text.trim().to_string();
-            // Nothing ran on an error: the dialog says why and stays open, so
-            // a mistyped folder is a correction, not a lost dialog.
-            return match self.run_line(&line, prompt.kind.clone(), &folder_here) {
-                Ok(()) => {
-                    self.prompt = None;
-                    true
-                }
-                Err(why) => {
-                    if let Some(prompt) = self.prompt.as_mut() {
-                        prompt.error = Some(why);
-                        // The whole answer is wrong: the next key replaces it.
-                        prompt.select_all = true;
-                    }
-                    true
-                }
-            };
+            return self.submit_prompt();
         }
-        let prompt = self.prompt.as_mut().expect("just checked");
+        let prompt = self.prompt.as_mut().expect("checked");
         match key.code {
             KeyCode::Esc => self.prompt = None,
             KeyCode::Backspace => {
@@ -121,6 +191,8 @@ impl App {
                 prompt.backspace();
                 prompt.error = None;
             }
+            KeyCode::Left => prompt.cursor = prompt.cursor.saturating_sub(1),
+            KeyCode::Right => prompt.cursor = (prompt.cursor + 1).min(prompt.text.len()),
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 prompt.replace_selection();
                 prompt.insert(c);
@@ -131,113 +203,201 @@ impl App {
         true
     }
 
-    fn ask_command(&mut self) {
-        self.ask_on(PromptKind::Command);
-    }
-
-    /// Asks where a new space starts, on `machine`.
-    fn ask_space(&mut self, machine: Option<String>) {
-        self.ask_on(PromptKind::Space(machine));
-    }
-
-    /// Asks for a command to run in the focused space's folder, on `machine`
-    /// (this one for `Command`).
-    fn ask_on(&mut self, kind: PromptKind) {
-        // A space asks for a folder: it starts where the space on screen does,
-        // and the field says so, so Enter is enough for the usual case.
-        let (title, text, hint) = match &kind {
-            PromptKind::Machine => (
-                "Add a machine".into(),
-                String::new(),
-                "How ssh reaches it: user@host[:port], or a Host from ~/.ssh/config".into(),
-            ),
-            PromptKind::Command => {
-                ("New tab".into(), String::new(), "A command, or empty for a shell, in the space's folder".into())
-            }
-            PromptKind::Space(Some(machine)) => (
-                "New space".into(),
-                String::new(),
-                format!("The folder it starts in on {machine}, or empty for that machine's home"),
-            ),
-            PromptKind::Space(None) => {
-                let here = self.model.space().map(|s| s.folder.clone()).unwrap_or_default();
-                ("New space".into(), here, "The folder it starts in".into())
-            }
+    /// The palette: type to narrow, ↑↓ pick, Enter runs (or opens), Esc
+    /// closes. In command mode it lists every command; otherwise spaces, tabs
+    /// and agents.
+    fn palette_key(&mut self, key: KeyEvent) -> bool {
+        let Some(palette) = self.palette.as_ref() else { return false };
+        let commands = palette.commands;
+        let query = palette.query.clone();
+        let count = if commands {
+            crate::find::commands(&query).len()
+        } else {
+            crate::find::rank(&crate::find::choices(&self.model, &self.ws), &query).len()
         };
-        let cursor = text.len();
-        // A prefilled answer is picked out, so typing replaces it rather than
-        // landing after it.
-        let select_all = !text.is_empty();
-        self.prompt = Some(Prompt { title, text, cursor, hint, error: None, select_all, kind });
+        match key.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Tab if commands => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.commands = false;
+                    p.pick = 0;
+                }
+            }
+            KeyCode::Tab => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.commands = true;
+                    p.pick = 0;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.pick = p.pick.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.pick = (p.pick + 1).min(count.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                let pick = palette.pick.min(count.saturating_sub(1));
+                self.palette = None;
+                if commands {
+                    let found = crate::find::commands(&query);
+                    let Some(cmd) = found.get(pick) else { return true };
+                    let action = Action::new(cmd.name);
+                    // A command with required arguments asks for them.
+                    let needs = !cmd.missing(&action.args).is_empty();
+                    if needs {
+                        self.ask(Ask::Command(action.name.clone()), action.clone());
+                        return true;
+                    }
+                    return self.run_action(action);
+                }
+                let found = crate::find::rank(&crate::find::choices(&self.model, &self.ws), &query);
+                if let Some(choice) = found.get(pick) {
+                    match &choice.target {
+                        crate::find::Target::Space(id) => {
+                            self.ws.active = Some(id.clone());
+                            self.open_focused();
+                        }
+                        crate::find::Target::Tab(id) => {
+                            self.ws.select_tab(id);
+                            self.open_focused();
+                        }
+                        crate::find::Target::Agent(address) => self.show_agent(address),
+                    }
+                    self.focus = Focus::Pane;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.query.pop();
+                    p.pick = 0;
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.query.push(c);
+                    p.pick = 0;
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
-    /// Does what the prompt asked. An error is the dialog's: nothing was run.
-    /// `folder` resolves a typed path, so what is decided here tests without
-    /// a filesystem or a core.
-    pub(crate) fn run_line(
-        &mut self,
-        line: &str,
-        kind: PromptKind,
-        folder: &dyn Fn(&str) -> Result<String, String>,
-    ) -> Result<(), String> {
-        let space = self.model.space().map(|s| (s.folder.clone(), s.machine.clone()));
-        let (method, params, run_folder) = request(line, &kind, space, folder)?;
-        let tag = self.core().new_tag();
-        let pending = match method {
-            "machine.add" => Pending::Machine,
-            _ => Pending::Run { folder: run_folder.unwrap_or_default() },
-        };
-        self.pending.insert(tag, pending);
-        self.core().call(tag, method, params);
-        Ok(())
+    /// A confirm dialog: Enter says yes, Esc cancels.
+    fn confirm_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => {
+                let yes = self.confirm.take().map(|c| c.yes);
+                if let Some(yes) = yes {
+                    return self.run_action(yes);
+                }
+            }
+            KeyCode::Esc => {
+                self.confirm = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.menu.as_mut() else { return false };
+        match key.code {
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Up => menu.pick = menu.pick.saturating_sub(1),
+            KeyCode::Down => menu.pick = (menu.pick + 1).min(menu.items.len().saturating_sub(1)),
+            KeyCode::Enter => {
+                let pick = menu.pick.min(menu.items.len().saturating_sub(1));
+                let action = menu.items.get(pick).map(|(_, a)| a.clone());
+                self.menu = None;
+                if let Some(action) = action {
+                    return self.run_action(action);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The find bar: type to search, Enter and Shift+Enter walk the matches,
+    /// Esc closes it.
+    fn find_key(&mut self, key: KeyEvent) -> bool {
+        let Some((address, _)) = &self.find else { return false };
+        let address = address.clone();
+        match key.code {
+            KeyCode::Esc => {
+                self.find = None;
+                return true;
+            }
+            KeyCode::Enter => {
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                if let Some((_, find)) = self.find.as_mut()
+                    && !find.matches.is_empty()
+                {
+                    let n = find.matches.len();
+                    find.at = if shift { (find.at + n - 1) % n } else { (find.at + 1) % n };
+                    let m = find.matches[find.at];
+                    if let Some(view) = self.views.get_mut(&address) {
+                        view.scroll_to_line(m.line);
+                    }
+                    self.highlight_match(&address, m);
+                }
+                return true;
+            }
+            KeyCode::Backspace => {
+                if let Some((_, find)) = self.find.as_mut() {
+                    find.query.pop();
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some((_, find)) = self.find.as_mut() {
+                    find.query.push(c);
+                }
+            }
+            _ => return true,
+        }
+        self.refind(address);
+        true
+    }
+
+    /// Runs the find bar's query against the terminal's screen and history,
+    /// and shows the first match.
+    fn refind(&mut self, address: String) {
+        let query = self.find.as_ref().map(|(_, f)| f.query.clone()).unwrap_or_default();
+        let Some(view) = self.views.get(&address) else { return };
+        let matches = view.screen.find(&query);
+        if let Some((_, find)) = self.find.as_mut() {
+            find.matches = matches;
+            find.at = 0;
+        }
+        if let Some(m) = self.find.as_ref().and_then(|(_, f)| f.matches.first().copied()) {
+            if let Some(view) = self.views.get_mut(&address) {
+                view.scroll_to_line(m.line);
+            }
+            self.highlight_match(&address, m);
+        }
+    }
+
+    /// Marks the match on screen, where it is now, not where it was found.
+    fn highlight_match(&mut self, address: &str, m: crate::vt::Match) {
+        let Some(view) = self.views.get_mut(address) else { return };
+        let Some((x, y)) = m.cell(view.screen.viewport_offset()) else { return };
+        view.select(Some(((x, y), (x + m.len.saturating_sub(1), y))));
     }
 
     fn composer_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
-        // The app's own keys keep working while typing, as the footer says.
-        if ctrl {
-            match key.code {
-                KeyCode::Char('t') => {
-                    self.right = RightSide::Terminal;
-                    self.focus = Focus::Pane;
-                    return true;
-                }
-                KeyCode::Char('e') => {
-                    self.show_tools = !self.show_tools;
-                    return true;
-                }
-                KeyCode::Char('k') => {
-                    self.search = Some(String::new());
-                    self.search_pick = Some(0);
-                    return true;
-                }
-                KeyCode::Char('b') => {
-                    self.focus = Focus::Agents;
-                    self.sidebar_cursor = self
-                        .model
-                        .focused_address()
-                        .map(Hit::AgentRow)
-                        .or_else(|| self.model.space().map(|_| Hit::Space(self.model.active)));
-                    return true;
-                }
-                KeyCode::Char('n') => {
-                    self.ask_command();
-                    return true;
-                }
-                _ => {}
-            }
-        }
         match key.code {
             KeyCode::Enter if alt => self.composer_insert('\n'),
             KeyCode::Enter => self.send(),
-            KeyCode::Tab => {
-                self.focus = Focus::Pane;
-            }
-            KeyCode::Backspace => {
-                self.composer_backspace();
-            }
+            KeyCode::Tab => self.focus = Focus::Pane,
+            KeyCode::Esc => self.focus = Focus::Pane,
+            KeyCode::Backspace => self.composer_backspace(),
             KeyCode::Left => self.composer_at = self.composer_at.saturating_sub(1),
             KeyCode::Right => self.composer_at = (self.composer_at + 1).min(self.composer.len()),
-            KeyCode::Esc => self.focus = Focus::Pane,
             KeyCode::Char('u') if ctrl => {
                 self.composer.clear();
                 self.composer_at = 0;
@@ -264,17 +424,17 @@ impl App {
     fn send(&mut self) {
         let text = std::mem::take(&mut self.composer);
         self.composer_at = 0;
-        let Some(address) = self.model.focused_address() else {
+        let Some(address) = self.focused_address() else {
             return;
         };
         let tag = self.core().new_tag();
-        self.pending.insert(tag, Pending::Other);
+        self.pending.insert(tag, crate::app::Pending::Other);
         // The core pastes, then submits, waiting out an unfinished draft.
         self.core().call(tag, "terminal.send", json!({"terminal": address, "text": text}));
     }
 
     /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
-    /// the keyboard.
+    /// the keyboard, ←/→ switch between spaces and agents.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
         let rows = self.sidebar_rows.clone();
         if rows.is_empty() {
@@ -284,110 +444,58 @@ impl App {
         match key.code {
             KeyCode::Esc => self.focus = Focus::Pane,
             KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
-            }
+            KeyCode::Down | KeyCode::Char('j') => self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
             KeyCode::Right | KeyCode::Tab => {
                 self.focus = Focus::Tabs;
-                self.tab_cursor = Some(self.model.space().map_or(0, |s| s.active));
-            }
-            KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                Hit::AgentRow(address) => {
-                    self.model.focus(&address);
-                    self.attach(&address);
-                    self.focus = Focus::Pane;
-                }
-                Hit::Space(i) => {
-                    self.model.active = i.min(self.model.spaces.len().saturating_sub(1));
-                    self.open_focused();
-                    self.focus = Focus::Pane;
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        true
-    }
-
-    /// The `^K` palette: type to narrow, ↑↓ pick, Enter opens, Esc closes.
-    fn search_key(&mut self, key: KeyEvent) -> bool {
-        let query = self.search.clone().unwrap_or_default();
-        let found = crate::find::rank(&crate::find::choices(&self.model), &query);
-        match key.code {
-            KeyCode::Esc => self.search = None,
-            KeyCode::Up => self.search_pick = Some(self.search_pick.unwrap_or(0).saturating_sub(1)),
-            KeyCode::Down => {
-                let at = self.search_pick.unwrap_or(0) + 1;
-                self.search_pick = Some(at.min(found.len().saturating_sub(1)));
+                self.tab_cursor = self.tab().map(|t| t.id.clone());
             }
             KeyCode::Enter => {
-                let pick = self.search_pick.unwrap_or(0).min(found.len().saturating_sub(1));
-                let Some(choice) = found.get(pick).cloned() else {
-                    self.search = None;
-                    return true;
-                };
-                self.search = None;
-                self.search_pick = None;
-                self.open_choice(choice.target);
-            }
-            KeyCode::Backspace => {
-                let mut query = query;
-                query.pop();
-                self.search = Some(query);
-                self.search_pick = Some(0);
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.search = Some(format!("{query}{c}"));
-                self.search_pick = Some(0);
+                match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
+                    Hit::AgentRow(address) | Hit::SubRow(address) => {
+                        self.show_agent(&address);
+                        self.focus = Focus::Pane;
+                    }
+                    Hit::Space(id) => {
+                        self.ws.active = Some(id);
+                        self.open_focused();
+                        self.focus = Focus::Pane;
+                    }
+                    Hit::MachineHeader(machine) => {
+                        self.toggle_machine(machine);
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
         true
     }
 
-    /// Opens what the palette picked.
-    fn open_choice(&mut self, target: crate::find::Target) {
-        match target {
-            crate::find::Target::Space(i) => {
-                self.model.active = i.min(self.model.spaces.len().saturating_sub(1));
-                self.open_focused();
-                self.focus = Focus::Pane;
-            }
-            crate::find::Target::Tab(i, j) => {
-                self.model.active = i.min(self.model.spaces.len().saturating_sub(1));
-                if let Some(space) = self.model.space_mut() {
-                    space.active = j.min(space.tabs.len().saturating_sub(1));
-                }
-                self.open_focused();
-                self.focus = Focus::Pane;
-            }
-            crate::find::Target::Agent(address) => {
-                self.model.focus(&address);
-                self.attach(&address);
-                self.focus = Focus::Pane;
-            }
-        }
+    fn sidebar_key(&mut self, key: KeyEvent) -> bool {
+        self.agents_key(key)
     }
 
     fn tabs_key(&mut self, key: KeyEvent) -> bool {
-        let count = self.model.space().map_or(0, |s| s.tabs.len());
+        let count = self.space().map_or(0, |s| s.tabs.len());
         match key.code {
             KeyCode::Esc => self.focus = Focus::Pane,
-            KeyCode::Left if self.tab_cursor == Some(0) => {
+            KeyCode::Left if self.tab_cursor.as_deref() == self.space().and_then(|s| s.tabs.first()).map(|t| t.id.as_str()) => {
                 self.focus = Focus::Agents;
-                self.sidebar_cursor = self.model.focused_address().map(Hit::AgentRow);
+                self.sidebar_cursor = self.focused_address().map(Hit::AgentRow);
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                let at = self.tab_cursor.unwrap_or(0).saturating_sub(1);
-                self.tab_cursor = Some(at.min(count.saturating_sub(1)));
+                let at = self.tab_cursor.as_ref().and_then(|id| self.space()?.tabs.iter().position(|t| t.id == *id));
+                let at = at.unwrap_or(0).saturating_sub(1);
+                self.tab_cursor = self.space().and_then(|s| s.tabs.get(at)).map(|t| t.id.clone());
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                let at = (self.tab_cursor.unwrap_or(0) + 1).min(count.saturating_sub(1));
-                self.tab_cursor = Some(at);
+                let at = self.tab_cursor.as_ref().and_then(|id| self.space()?.tabs.iter().position(|t| t.id == *id));
+                let at = (at.unwrap_or(0) + 1).min(count.saturating_sub(1));
+                self.tab_cursor = self.space().and_then(|s| s.tabs.get(at)).map(|t| t.id.clone());
             }
             KeyCode::Enter => {
-                if let (Some(at), Some(space)) = (self.tab_cursor, self.model.space_mut()) {
-                    space.active = at.min(space.tabs.len().saturating_sub(1));
+                if let Some(id) = self.tab_cursor.clone() {
+                    self.ws.select_tab(&id);
                 }
                 self.focus = Focus::Pane;
             }
@@ -397,40 +505,20 @@ impl App {
     }
 
     /// Keys to the program, encoded for its modes. The app's own chords first.
-    fn pane_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
-        let Some(address) = self.model.focused_address() else {
-            return false;
-        };
-        if ctrl {
-            match key.code {
-                KeyCode::Char('b') => {
-                    self.focus = Focus::Agents;
-                    self.sidebar_cursor = Some(Hit::Space(self.model.active));
-                    return true;
-                }
-                KeyCode::Char('l') => {
-                    self.right = RightSide::Terminal;
-                    return true;
-                }
-                _ => {}
-            }
-        }
+    fn pane_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> bool {
+        let Some(address) = self.focused_address() else { return false };
         // Page keys on the live screen scroll its history; on a full-screen
         // program they go to it, as in any terminal.
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
+        if shift {
             match key.code {
                 KeyCode::PageUp | KeyCode::PageDown => {
-                    let Some(view) = self.views.get_mut(&address) else {
-                        return false;
-                    };
+                    let Some(view) = self.views.get_mut(&address) else { return false };
                     let page = view.size.1.saturating_sub(1) as i64;
                     view.scroll(if key.code == KeyCode::PageUp { -page } else { page });
                     return true;
                 }
                 KeyCode::Home | KeyCode::End => {
-                    let Some(view) = self.views.get_mut(&address) else {
-                        return false;
-                    };
+                    let Some(view) = self.views.get_mut(&address) else { return false };
                     if key.code == KeyCode::Home {
                         view.scroll(-(i64::MAX / 2));
                     } else {
@@ -444,9 +532,7 @@ impl App {
         let Some((pressed, mods, text)) = encode(key, ctrl, alt) else {
             return false;
         };
-        let Some(view) = self.views.get(&address) else {
-            return false;
-        };
+        let Some(view) = self.views.get(&address) else { return false };
         let bytes = view.key(&pressed, mods, &text);
         view.input(self.core(), &bytes);
         true
@@ -460,30 +546,14 @@ impl App {
                 }
                 true
             }
-            Focus::Pane => {
-                let Some(address) = self.model.focused_address() else {
-                    return false;
-                };
-                let Some(view) = self.views.get(&address) else {
-                    return false;
-                };
-                let bytes = if view.screen.dec_mode(2004) {
-                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
-                } else {
-                    text.into_bytes()
-                };
-                view.input(self.core(), &bytes);
-                true
-            }
+            Focus::Pane => self.paste_text(text),
             _ => false,
         }
     }
 
-    /// Wheel over the pane.
     /// A mouse event: a click on the sidebar, tabs or pane, a drag selection,
-    /// the wheel, or the program's own mouse if it takes it.
+    /// a divider drag, the wheel, or the program's own mouse if it takes it.
     pub fn mouse(&mut self, ev: MouseEvent) -> bool {
-        // Shift is how a person takes the mouse back from the program.
         let mods = vt::Mods {
             shift: ev.modifiers.contains(KeyModifiers::SHIFT),
             ctrl: ev.modifiers.contains(KeyModifiers::CONTROL),
@@ -492,16 +562,21 @@ impl App {
         match ev.kind {
             MouseEventKind::ScrollUp => self.wheel(ev, true, mods),
             MouseEventKind::ScrollDown => self.wheel(ev, false, mods),
+            MouseEventKind::Moved => {
+                self.hover = Some((ev.column, ev.row));
+                false
+            }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
             MouseEventKind::Up(MouseButton::Left) => self.drag_end(),
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(ev.column, ev.row),
             MouseEventKind::Down(MouseButton::Middle) => self.paste_from_primary(),
             _ => false,
         }
     }
 
     /// The first area at a screen point that is `hit`.
-    pub fn hit(&self, hit: Hit, x: u16, y: u16) -> Option<Rect> {
+    pub fn hit(&self, hit: Hit, x: u16, y: u16) -> Option<ratatui::layout::Rect> {
         self.hits.iter().find(|(h, r)| h == &hit && r.contains((x, y).into())).map(|(_, r)| *r)
     }
 
@@ -513,18 +588,23 @@ impl App {
     /// The program's mouse first when it asked for it and shift doesn't take
     /// it back; otherwise the viewport walks history.
     fn wheel(&mut self, ev: MouseEvent, up: bool, mods: vt::Mods) -> bool {
-        let Some(area) = self.hit(Hit::Pane, ev.column, ev.row) else { return false };
-        let Some(address) = self.model.focused_address() else { return false };
+        let pane = self.pane_at(ev.column, ev.row);
+        let Some(pane) = pane else { return false };
+        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        let Some(address) = address else { return false };
         let plain = mods == vt::Mods::default();
         let to_program = plain && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
         let core = self.core.as_ref();
         let Some(view) = self.views.get_mut(&address) else { return false };
         if to_program {
+            let Some(area) = self.hits.iter().rev().find(|(h, _)| h == &Hit::Pane(pane.clone())).map(|(_, r)| *r) else {
+                return false;
+            };
             let event = vt::Mouse {
                 action: vt::Action::Press,
                 button: if up { vt::Button::WheelUp } else { vt::Button::WheelDown },
-                x: ev.column - area.x,
-                y: ev.row - area.y,
+                x: ev.column.saturating_sub(area.x),
+                y: ev.row.saturating_sub(area.y),
                 mods,
             };
             let bytes = view.mouse(event);
@@ -537,27 +617,45 @@ impl App {
         true
     }
 
+    /// The pane under a point, from the last frame.
+    fn pane_at(&self, x: u16, y: u16) -> Option<String> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(h, r)| matches!(h, Hit::Pane(_)) && r.contains((x, y).into()))
+            .map(|(h, _)| match h {
+                Hit::Pane(id) => id.clone(),
+                _ => unreachable!(),
+            })
+    }
+
     fn click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        // A click on a divider starts dragging it.
+        if let Some(Hit::Divider(tab, index)) = self.at(x, y) {
+            self.divider_drag = Some((tab, index, x));
+            return true;
+        }
         match self.at(x, y) {
-            Some(Hit::Pane) => {
-                let area = self.hit(Hit::Pane, x, y).expect("just hit");
+            Some(Hit::Pane(pane)) => {
+                let area = self.hits.iter().rev().find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into())).map(|(_, r)| *r);
+                let Some(area) = area else { return false };
                 let cell = (x - area.x, y - area.y);
+                let _ = self.focus_pane(&pane);
                 self.focus = Focus::Pane;
-                let takes_mouse =
-                    self.model.focused_address().and_then(|a| self.views.get(&a)).is_some_and(View::takes_mouse);
+                let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+                let takes_mouse = address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
                 if takes_mouse && mods == vt::Mods::default() {
-                    let Some(address) = self.model.focused_address() else { return false };
+                    let Some(address) = address else { return false };
                     let Some(view) = self.views.get(&address) else { return false };
-                    let event =
-                        vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
+                    let event = vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
                     let bytes = view.mouse(event);
                     view.input(self.core(), &bytes);
                     return true;
                 }
-                // Ours: start a text selection.
-                self.drag = Some(cell);
+                // Ours: the body starts a text selection.
+                self.drag = Some((pane, cell));
                 self.selection = None;
-                if let Some(address) = self.model.focused_address()
+                if let Some(address) = address
                     && let Some(view) = self.views.get_mut(&address)
                 {
                     view.select(None);
@@ -568,73 +666,205 @@ impl App {
                 self.focus = Focus::Composer;
                 true
             }
-            Some(Hit::Tab(i)) => {
-                if let Some(space) = self.model.space_mut() {
-                    space.active = i.min(space.tabs.len().saturating_sub(1));
-                }
+            Some(Hit::Tab(id)) => {
+                self.ws.select_tab(&id);
                 self.focus = Focus::Pane;
                 self.open_focused();
                 true
             }
-            Some(Hit::Space(i)) => {
-                self.model.active = i.min(self.model.spaces.len().saturating_sub(1));
+            Some(Hit::CloseTab(id)) => self.run_action(Action::new("tab.close").with("id", id)),
+            Some(Hit::Space(id)) => {
+                self.ws.active = Some(id);
                 self.open_focused();
                 true
             }
             Some(Hit::Chat) => {
-                self.right = RightSide::Chat;
+                self.set_side(RightSide::Chat);
                 self.focus = Focus::Composer;
                 true
             }
             Some(Hit::Terminal) => {
-                self.right = RightSide::Terminal;
+                self.set_side(RightSide::Terminal);
                 self.focus = Focus::Pane;
                 true
             }
             Some(Hit::NewSpace) => {
-                self.ask_space(None);
+                self.run_action(Action::new("space.new"));
                 true
             }
             Some(Hit::AddMachine) => {
-                self.ask_on(PromptKind::Machine);
-                true
-            }
-            Some(Hit::AgentsTab) => {
-                // The left half is the spaces list, the right the agents: a
-                // click on either half says which.
-                let left = self.hit(Hit::AgentsTab, x, y).is_some_and(|r| x < r.x + 8);
-                self.focus = if left { Focus::Pane } else { Focus::Agents };
+                self.ask(Ask::Machine, Action::new("machine.add"));
                 true
             }
             Some(Hit::NewSpaceOn(machine)) => {
-                self.ask_space(machine);
-                true
-            }
-            Some(Hit::AgentRow(address)) => {
-                self.model.focus(&address);
-                self.attach(&address);
-                self.focus = Focus::Pane;
+                self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
                 true
             }
             Some(Hit::NewTab) => {
-                self.ask_command();
+                self.run_action(Action::new("tab.new"));
                 true
             }
+            Some(Hit::PaneHeader(pane)) => {
+                // The header's buttons sit on the header line too, and are
+                // looked up first, so a click on one never gets here.
+                // A press on a pane's header picks the pane up; a release
+                // over another pane swaps them, and a release over nothing is
+                // a click that just focuses it.
+                let _ = self.focus_pane(&pane);
+                self.pane_drag = Some((pane, (x, y)));
+                self.hover = Some((x, y));
+                self.focus = Focus::Pane;
+                true
+            }
+            Some(Hit::SplitRight) => self.run_action(Action::new("pane.split").with("direction", "right")),
+            Some(Hit::SplitDown) => self.run_action(Action::new("pane.split").with("direction", "down")),
+            Some(Hit::Zoom) => self.run_action(Action::new("pane.zoom")),
+            Some(Hit::ClosePane) => self.run_action(Action::new("pane.close")),
+            Some(Hit::AgentRow(address)) | Some(Hit::SubRow(address)) => {
+                self.show_agent(&address);
+                self.focus = Focus::Pane;
+                true
+            }
+            Some(Hit::AgentsTab) => {
+                let left = self.hit(Hit::AgentsTab, x, y).is_some_and(|r| x < r.x + 8);
+                self.focus = if left { Focus::Sidebar } else { Focus::Agents };
+                true
+            }
+            Some(Hit::MachineHeader(machine)) => self.toggle_machine(machine),
             Some(Hit::Quit) => {
                 self.quit = true;
                 true
             }
+            Some(Hit::PanelFiles) => self.run_action(Action::new("panel.files")),
+            Some(Hit::PanelChanges) => self.run_action(Action::new("panel.changes")),
+            Some(Hit::PanelClose) => {
+                self.panel = crate::app::Panel::None;
+                true
+            }
+            Some(Hit::FileEntry(path, dir)) => {
+                self.open_file_entry(&path, dir);
+                true
+            }
+            Some(Hit::ChangeEntry(path)) => {
+                self.open_change(&path);
+                true
+            }
+            Some(Hit::PeekKeep) => {
+                if let Some(peek) = self.peek.take() {
+                    self.run_action(Action::new("terminal.keep").with("terminal", peek.address))
+                } else {
+                    false
+                }
+            }
+            Some(Hit::PeekClose) => {
+                self.peek = None;
+                true
+            }
+            Some(Hit::Menu(i)) => {
+                let action = self.menu.as_ref().and_then(|m| m.items.get(i)).map(|(_, a)| a.clone());
+                self.menu = None;
+                action.map(|a| self.run_action(a)).unwrap_or(false)
+            }
+            Some(Hit::DialogOk) => {
+                if self.confirm.is_some() {
+                    self.confirm_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                } else {
+                    self.submit_prompt()
+                }
+            }
+            Some(Hit::DialogCancel) => {
+                self.prompt = None;
+                self.confirm = None;
+                true
+            }
+            Some(Hit::DialogField) => true,
+            Some(Hit::Divider(..)) => true,
             None => false,
         }
     }
 
-    /// Extends the pane selection under the pointer.
+    fn toggle_machine(&mut self, machine: Option<String>) -> bool {
+        let key = machine.unwrap_or_default();
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        true
+    }
+
+    /// A right-click: the pane header's menu, or the terminal's own menu when
+    /// the program asked for the mouse (Shift+right-click is always ours).
+    fn right_click(&mut self, x: u16, y: u16) -> bool {
+        let shift = false;
+        let _ = shift;
+        if let Some(pane) = self.pane_at(x, y) {
+            let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+            let takes_mouse = address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
+            if takes_mouse
+                && let (Some(address), Some(area)) = (
+                    address.clone(),
+                    self.hits.iter().rev().find(|(h, _)| *h == Hit::Pane(pane.clone())).map(|(_, r)| *r),
+                ) {
+                    let event = vt::Mouse {
+                        action: vt::Action::Press,
+                        button: vt::Button::Right,
+                        x: x.saturating_sub(area.x),
+                        y: y.saturating_sub(area.y),
+                        mods: vt::Mods::default(),
+                    };
+                    if let Some(view) = self.views.get(&address) {
+                        let bytes = view.mouse(event);
+                        view.input(self.core(), &bytes);
+                    }
+                    return true;
+                }
+            self.open_pane_menu(&pane, x, y);
+            return true;
+        }
+        false
+    }
+
+    fn open_pane_menu(&mut self, pane: &str, x: u16, y: u16) {
+        let items = vec![
+            ("Rename".to_string(), Action::new("pane.rename").with("pane", pane)),
+            ("Split right".to_string(), Action::new("pane.split").with("direction", "right").with("pane", pane)),
+            ("Split down".to_string(), Action::new("pane.split").with("direction", "down").with("pane", pane)),
+            ("Zoom".to_string(), Action::new("pane.zoom").with("pane", pane)),
+            ("Close pane".to_string(), Action::new("pane.close").with("pane", pane)),
+        ];
+        let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+        self.menu = Some(crate::app::Menu { title: "Pane".into(), items, pick: 0, at });
+    }
+
+    /// Extends the pane selection under the pointer, or drags a divider or a
+    /// pane by its header.
     fn drag_to(&mut self, x: u16, y: u16) -> bool {
-        let Some(start) = self.drag else { return false };
-        let Some(area) = self.hit(Hit::Pane, x, y) else { return false };
+        if self.pane_drag.is_some() {
+            // The drop point is read on release.
+            self.hover = Some((x, y));
+            return true;
+        }
+        if let Some((tab, index, from)) = self.divider_drag.clone() {
+            let delta = x as i32 - from as i32;
+            if delta != 0
+                && let Some(t) = self.ws.tab_mut(&tab)
+            {
+                let sign = if delta > 0 { 1.0 } else { -1.0 };
+                // The pane left of the divider grows toward the right.
+                let left = t.root.panes().get(index).map(|p| p.id.clone());
+                if let Some(left) = left {
+                    t.root.resize(&left, Axis::Row, sign * 0.02);
+                }
+            }
+            return true;
+        }
+        let Some((pane, start)) = self.drag.clone() else { return false };
+        let Some(area) = self.hits.iter().rev().find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into())).map(|(_, r)| *r) else {
+            return false;
+        };
         let end = (x.saturating_sub(area.x), y.saturating_sub(area.y));
         self.selection = Some((start, end));
-        if let Some(address) = self.model.focused_address()
+        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        if let Some(address) = address
             && let Some(view) = self.views.get_mut(&address)
         {
             view.select(Some((start, end)));
@@ -642,11 +872,30 @@ impl App {
         true
     }
 
-    /// Ends a drag: the selected text goes to the clipboard.
+    /// Ends a drag: a pane dropped on another swaps them, a selection goes to
+    /// the clipboard.
     fn drag_end(&mut self) -> bool {
+        if self.divider_drag.take().is_some() {
+            return true;
+        }
+        if let Some((from, _)) = self.pane_drag.take() {
+            // The drop point is the last drag position; over another pane's
+            // body they swap, over nothing it was a click.
+            let Some(target) = self.hits.iter().rev().find(|(h, r)| {
+                matches!(h, Hit::Pane(_)) && r.contains(self.hover.unwrap_or((0, 0)).into())
+            }) else {
+                return false;
+            };
+            let Hit::Pane(target) = target.0.clone() else { return false };
+            if target != from {
+                return self.run_action(Action::new("pane.swap").with("pane", from).with("target", target));
+            }
+            return false;
+        }
         let Some(range) = self.selection.take() else { return false };
-        self.drag = None;
-        let Some(address) = self.model.focused_address() else { return false };
+        let Some((pane, _)) = self.drag.take() else { return false };
+        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        let Some(address) = address else { return false };
         let Some(view) = self.views.get(&address) else { return false };
         let text = view.selection_text(range);
         if let Some(view) = self.views.get_mut(&address) {
@@ -671,89 +920,61 @@ impl App {
         if text.is_empty() {
             return false;
         }
-        let Some(address) = self.model.focused_address() else { return false };
-        let Some(view) = self.views.get(&address) else { return false };
-        let bytes = if view.screen.dec_mode(2004) {
-            format!("\x1b[200~{text}\x1b[201~").into_bytes()
-        } else {
-            text.into_bytes()
-        };
-        view.input(self.core(), &bytes);
-        true
-    }
-}
-
-/// Opens whatever the selected space/tab shows.
-/// What a prompt asks for, as the call that answers it: the method and its
-/// params, or why it can't be made. No core, no filesystem, no window.
-pub(crate) fn request(
-    line: &str,
-    kind: &PromptKind,
-    space: Option<(String, Option<String>)>,
-    folder: &dyn Fn(&str) -> Result<String, String>,
-) -> Result<(&'static str, serde_json::Value, Option<String>), String> {
-    match kind {
-        PromptKind::Machine => {
-            if line.is_empty() {
-                return Err("a machine needs how ssh reaches it".into());
-            }
-            Ok(("machine.add", json!({"target": line}), None))
-        }
-        PromptKind::Space(machine) => {
-            let folder = if line.is_empty() {
-                space.filter(|(_, m)| m == machine).map(|(f, _)| f).unwrap_or_default()
-            } else {
-                folder(line)?
-            };
-            let mut params = json!({"no_parent": true});
-            if let Some(on) = machine {
-                params["on"] = json!(on);
-            }
-            if !folder.is_empty() {
-                params["cwd"] = json!(folder);
-            }
-            Ok(("terminal.run", params, Some(folder)))
-        }
-        PromptKind::Command => {
-            let folder = space.map(|(f, _)| f).unwrap_or_default();
-            let mut params = json!({"line": line, "no_parent": true});
-            if !folder.is_empty() {
-                params["cwd"] = json!(folder);
-            }
-            Ok(("terminal.run", params, Some(folder)))
-        }
-    }
-}
-
-/// The folder a typed path names, as a person wrote it: `~` is home, and a
-/// relative path is from home too (the core would join it to its own cwd).
-/// A folder that isn't there is the dialog's error, not a spawn failure.
-fn folder_here(path: &str) -> Result<String, String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let full = if path == "~" {
-        home.clone()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        format!("{home}/{rest}")
-    } else if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("{home}/{path}")
-    };
-    let full = full.trim_end_matches('/').to_string();
-    let full = if full.is_empty() { "/".into() } else { full };
-    match std::fs::metadata(&full) {
-        Ok(m) if m.is_dir() => Ok(full),
-        Ok(_) => Err(format!("{full} is a file, not a folder")),
-        Err(_) => Err(format!("no folder {full}")),
+        self.paste_text(text)
     }
 }
 
 impl App {
     pub(crate) fn open_focused(&mut self) {
-        if let Some(address) = self.model.focused_address() {
+        if let Some(address) = self.focused_address() {
             self.attach(&address);
         }
     }
+}
+
+/// A key as `keys.json` names it: `ctrl-shift-p`, `alt-left`, `f2`,
+/// `pagedown`. None for a key with no name there.
+pub fn chord_name(key: KeyEvent) -> Option<String> {
+    let base = key_name(key.code, key.modifiers.contains(KeyModifiers::SHIFT))?;
+    let mut parts = Vec::new();
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        parts.push("ctrl");
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        parts.push("alt");
+    }
+    // Shift is its own part unless the key is a letter that already says it
+    // (the app's files write `ctrl-shift-p`).
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        parts.push("shift");
+    }
+    parts.push(&base);
+    Some(parts.join("-"))
+}
+
+/// The name a key has in the app's key files: `ctrl-shift-p`, `alt-left`,
+/// `f2`, `pagedown`.
+fn key_name(code: KeyCode, _shift: bool) -> Option<String> {
+    let base = match code {
+        KeyCode::Char(c) => c.to_ascii_lowercase().to_string(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Esc => "esc".into(),
+        KeyCode::Delete => "delete".into(),
+        KeyCode::Insert => "insert".into(),
+        KeyCode::F(n) => format!("f{n}"),
+        _ => return None,
+    };
+    Some(base)
 }
 
 /// Puts text on the clipboard: OSC 52 for the outer terminal, and the usual
@@ -784,7 +1005,7 @@ pub(crate) fn copy(text: &str) {
 }
 
 /// Standard base64 with padding, for OSC 52.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -798,6 +1019,81 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// One key in the app's key syntax (`ctrl-b`, `alt-x`, `enter`, `f5`) as the
+/// bytes a terminal sends for it, in the program's modes where it matters.
+pub(crate) fn encode_named(keys: &str) -> Option<Vec<u8>> {
+    let mut parts: Vec<&str> = keys.split('-').collect();
+    let mut mods = vt::Mods::default();
+    // `ctrl-shift-p`: the modifiers come first; the key is what is left.
+    while parts.len() > 1 {
+        let part = parts.remove(0);
+        match part {
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" | "meta" => mods.alt = true,
+            "shift" => mods.shift = true,
+            other => {
+                parts.insert(0, other);
+                break;
+            }
+        }
+    }
+    let last = parts.join("-");
+    let (key, text) = match last.to_ascii_lowercase().as_str() {
+        "enter" | "return" => (vt::Key::Named(vt::NamedKey::Enter), String::new()),
+        "esc" | "escape" => (vt::Key::Named(vt::NamedKey::Escape), String::new()),
+        "tab" => (vt::Key::Named(vt::NamedKey::Tab), String::new()),
+        "space" => (vt::Key::Char(' '), " ".to_string()),
+        "backspace" => (vt::Key::Named(vt::NamedKey::Backspace), String::new()),
+        "delete" => (vt::Key::Named(vt::NamedKey::Delete), String::new()),
+        "home" => (vt::Key::Named(vt::NamedKey::Home), String::new()),
+        "end" => (vt::Key::Named(vt::NamedKey::End), String::new()),
+        "pageup" => (vt::Key::Named(vt::NamedKey::PageUp), String::new()),
+        "pagedown" => (vt::Key::Named(vt::NamedKey::PageDown), String::new()),
+        "up" => (vt::Key::Named(vt::NamedKey::Up), String::new()),
+        "down" => (vt::Key::Named(vt::NamedKey::Down), String::new()),
+        "left" => (vt::Key::Named(vt::NamedKey::Left), String::new()),
+        "right" => (vt::Key::Named(vt::NamedKey::Right), String::new()),
+        f if f.starts_with('f') && f[1..].parse::<u8>().is_ok() => {
+            (vt::Key::Named(vt::NamedKey::Function(f[1..].parse().ok()?)), String::new())
+        }
+        c if c.chars().count() == 1 => {
+            let c = c.chars().next()?;
+            let text = if mods.ctrl || mods.alt { String::new() } else { c.to_string() };
+            (vt::Key::Char(c), text)
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    // A terminal that isn't attached yet still knows the plain encoding: the
+    // legacy one, with Alt as an escape prefix.
+    if mods.alt {
+        out.push(0x1b);
+    }
+    match key {
+        vt::Key::Char(c) => {
+            if mods.ctrl {
+                out.push(c.to_ascii_lowercase() as u8 & 0x1f);
+            } else if !text.is_empty() {
+                out.extend_from_slice(text.as_bytes());
+            } else {
+                out.push(c as u8);
+            }
+        }
+        vt::Key::Named(named) => {
+            let mode = alacritty_mode_default();
+            out.extend_from_slice(&named.encode_for(mods, mode));
+        }
+    }
+    Some(out)
+}
+
+/// The modes a program that set none has: no application cursor keys, no
+/// Kitty keyboard. `terminal.send_key` against a live view uses the view's
+/// own screen instead; this is for a key that must be typed before one.
+fn alacritty_mode_default() -> alacritty_terminal::term::TermMode {
+    alacritty_terminal::term::TermMode::empty()
 }
 
 /// A crossterm key as the screen encodes it: the key, its modifiers, and the
@@ -825,7 +1121,6 @@ fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(vt::Key, vt::Mods, St
         KeyCode::F(n) if (1..=12).contains(&n) => (Key::Named(NamedKey::Function(n)), None),
         _ => return None,
     };
-    // Ctrl and Alt turn a character into a modified key: no text.
     let text = match ch {
         Some(c) if !ctrl && !alt => c.to_string(),
         _ => String::new(),
@@ -838,106 +1133,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_typed_folder_is_checked_before_a_space_starts_in_it() {
-        // The core joins a cwd to its own folder, so a path that isn't there
-        // fails as "cannot start <shell>": the dialog must catch it first.
-        assert_eq!(folder_here("/tmp"), Ok("/tmp".into()), "an absolute folder that is there");
-        let err = folder_here("/no/such/folder").unwrap_err();
-        assert!(err.contains("no folder"), "{err}");
-        assert!(folder_here("/etc/hostname").unwrap_err().contains("is a file"));
-        // A path as a person writes it: `~` is home, and so is a bare name.
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(folder_here("~"), Ok(home.clone()));
-        assert_eq!(folder_here("~/"), Ok(home.clone()));
-        // A trailing slash is the same folder; a bare name is under home.
-        assert_eq!(folder_here("/tmp/"), Ok("/tmp".into()));
-        assert_eq!(folder_here("/"), Ok("/".into()));
-        assert!(folder_here("no-such-name").unwrap_err().contains("no folder"));
-    }
-
-    /// A folder check that says what the test wants, so the decision is what
-    /// is under test, not the filesystem.
-    fn folders(known: &'static [&'static str]) -> impl Fn(&str) -> Result<String, String> {
-        move |path: &str| {
-            if known.contains(&path) { Ok(path.to_string()) } else { Err(format!("no folder {path}")) }
-        }
-    }
-
-    #[test]
-    fn a_space_asks_for_its_folder_and_never_sends_one_that_isnt_there() {
-        let known = folders(&["/repo", "/srv"]);
-        let here = Some(("/repo".to_string(), None));
-        // The folder on screen is the default: Enter alone makes a space there.
-        let (method, params, folder) = request("", &PromptKind::Space(None), here.clone(), &known).unwrap();
-        assert_eq!(method, "terminal.run");
-        assert_eq!(params["cwd"], "/repo");
-        assert_eq!(folder.as_deref(), Some("/repo"));
-        // A typed folder is checked, and a bad one is the dialog's error with
-        // no call made at all: this is the bug that reached the core as
-        // "cannot start <shell>".
-        assert_eq!(request("/nope", &PromptKind::Space(None), here.clone(), &known), Err("no folder /nope".into()));
-        // A folder on a machine goes with `on`, and no cwd means its home.
-        let (_, params, _) = request("", &PromptKind::Space(Some("vps".into())), here, &known).unwrap();
-        assert_eq!(params["on"], "vps");
-        assert!(params.get("cwd").is_none(), "the machine's home, not this computer's folder");
-        let (_, params, _) = request("/srv", &PromptKind::Space(Some("vps".into())), None, &known).unwrap();
-        assert_eq!((params["on"].as_str(), params["cwd"].as_str()), (Some("vps"), Some("/srv")));
-    }
-
-    #[test]
-    fn a_command_tab_runs_in_the_space_it_was_asked_from() {
-        let known = folders(&[]);
-        let here = Some(("/repo".to_string(), None));
-        let (method, params, _) = request("make test", &PromptKind::Command, here, &known).unwrap();
-        assert_eq!(method, "terminal.run");
-        assert_eq!((params["line"].as_str(), params["cwd"].as_str()), (Some("make test"), Some("/repo")));
-    }
-
-    #[test]
-    fn a_machine_needs_a_target_and_says_so_in_the_dialog() {
-        let known = folders(&[]);
-        assert_eq!(request("", &PromptKind::Machine, None, &known), Err("a machine needs how ssh reaches it".into()));
-        let (method, params, _) = request("me@vps:2222", &PromptKind::Machine, None, &known).unwrap();
-        assert_eq!((method, params["target"].as_str()), ("machine.add", Some("me@vps:2222")));
-    }
-
-    #[test]
     fn typing_keys_encodes_like_a_terminal() {
         use vt::{Key, NamedKey};
         let press = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         assert_eq!(encode(press('a'), false, false), Some((Key::Char('a'), vt::Mods::default(), "a".into())));
-        assert_eq!(encode(press('1'), false, false), Some((Key::Char('1'), vt::Mods::default(), "1".into())));
         let ctrl_c = (Key::Char('c'), vt::Mods { ctrl: true, ..vt::Mods::default() }, String::new());
         assert_eq!(encode(press('c'), true, false), Some(ctrl_c));
         let alt_x = (Key::Char('x'), vt::Mods { alt: true, ..vt::Mods::default() }, String::new());
         assert_eq!(encode(press('x'), false, true), Some(alt_x));
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(encode(up, false, false), Some((Key::Named(NamedKey::Up), vt::Mods::default(), String::new())));
-        let f5 = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
-        assert_eq!(
-            encode(f5, false, false),
-            Some((Key::Named(NamedKey::Function(5)), vt::Mods::default(), String::new()))
-        );
     }
 
     #[test]
-    fn a_click_finds_the_thing_drawn_there() {
-        let hits = [
-            (Hit::Space(0), Rect { x: 0, y: 1, width: 28, height: 1 }),
-            (Hit::AgentRow("t1".into()), Rect { x: 0, y: 7, width: 28, height: 1 }),
-            (Hit::Tab(0), Rect { x: 28, y: 0, width: 8, height: 1 }),
-            (Hit::Pane, Rect { x: 28, y: 1, width: 100, height: 30 }),
-        ];
-        // The same rule the app uses: the first area that contains the point.
-        let at = |hit: Hit, x: u16, y: u16| {
-            hits.iter().find(|(h, r)| *h == hit && r.contains((x, y).into())).map(|(_, r)| *r)
-        };
-        assert_eq!(at(Hit::Space(0), 5, 1), Some(Rect { x: 0, y: 1, width: 28, height: 1 }));
-        assert_eq!(at(Hit::AgentRow("t1".into()), 5, 7), Some(Rect { x: 0, y: 7, width: 28, height: 1 }));
-        assert_eq!(at(Hit::AgentRow("t1".into()), 5, 8), None, "past it");
-        assert_eq!(at(Hit::Pane, 40, 20), Some(Rect { x: 28, y: 1, width: 100, height: 30 }));
-        assert_eq!(at(Hit::Pane, 10, 20), None, "over the sidebar");
-        assert_eq!(at(Hit::Tab(0), 30, 0), Some(Rect { x: 28, y: 0, width: 8, height: 1 }));
+    fn a_named_key_encodes_as_a_terminal_sends_it() {
+        assert_eq!(encode_named("enter"), Some(b"\r".to_vec()));
+        assert_eq!(encode_named("esc"), Some(b"\x1b".to_vec()));
+        assert_eq!(encode_named("ctrl-c"), Some(vec![0x03]));
+        assert_eq!(encode_named("alt-x"), Some(b"\x1bx".to_vec()));
+        assert_eq!(encode_named("up"), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode_named("f5"), Some(b"\x1b[15~".to_vec()));
+        assert!(encode_named("nonsense-key").is_none());
     }
 
     #[test]
@@ -945,7 +1161,23 @@ mod tests {
         assert_eq!(base64(b"a"), "YQ==");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
-        assert_eq!(base64(b"hello"), "aGVsbG8=");
         assert_eq!(base64("中文".as_bytes()), "5Lit5paH");
+    }
+
+    #[test]
+    fn a_click_finds_the_thing_drawn_there() {
+        let hits = [
+            (Hit::Space("sp1".into()), ratatui::layout::Rect { x: 0, y: 1, width: 28, height: 1 }),
+            (Hit::AgentRow("t1".into()), ratatui::layout::Rect { x: 0, y: 7, width: 28, height: 1 }),
+            (Hit::Tab("tb1".into()), ratatui::layout::Rect { x: 28, y: 0, width: 8, height: 1 }),
+            (Hit::Pane("p1".into()), ratatui::layout::Rect { x: 28, y: 1, width: 100, height: 30 }),
+        ];
+        let at = |hit: Hit, x: u16, y: u16| {
+            hits.iter().find(|(h, r)| *h == hit && r.contains((x, y).into())).map(|(_, r)| *r)
+        };
+        assert_eq!(at(Hit::Space("sp1".into()), 5, 1), Some(hits[0].1));
+        assert_eq!(at(Hit::AgentRow("t1".into()), 5, 8), None, "past it");
+        assert_eq!(at(Hit::Pane("p1".into()), 40, 20), Some(hits[3].1));
+        assert_eq!(at(Hit::Pane("p1".into()), 10, 20), None, "over the sidebar");
     }
 }

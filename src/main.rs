@@ -28,24 +28,43 @@ herdr-tui: a terminal window on herdr-core.
 
 Usage: herdr-tui
 
+The window arranges nothing; the core runs everything. Spaces, tabs and
+splits are shared with every Herdr client through the core's document.
+
 Keys
-  ctrl+t   the focused agent as a live terminal
-  ctrl+e   the focused agent as a chat (its transcript) and the composer;
-           again: each tool call instead of the folded count
-  ctrl+b   the agents sidebar: arrows pick, enter opens
-  ctrl+k   search spaces, tabs and agents
-  ctrl+n   a new tab: type a command, empty for a shell
-  ?        every key and mouse gesture
-  ctrl+q   quit (the core keeps every program running); the quit button
-           at the status line's right end does the same, with the mouse
+  ctrl+p   every command by name (ctrl+k goes to a space, tab or agent)
+  ctrl+t   the pane as its live terminal; ctrl+e its chat (again: tools)
+  ctrl+b   the sidebar: arrows pick a space or agent, enter opens
+  ctrl+n   split the focused pane right (empty: a shell)
+  ctrl+q   quit (the core keeps every program running)
+
+  ctrl+shift+t  a new tab        ctrl+shift+w  close the tab
+  ctrl+shift+x  close the pane   ctrl+shift+z  zoom the pane
+  ctrl+shift+o  split right      ctrl+shift+e  split down
+  ctrl+shift+n  a new space      ctrl+shift+b  hide or show the sidebar
+  ctrl+shift+p  the command palette
+  ctrl+alt+f    search the terminal's screen and history
+  alt+1..9      show a space     alt+hjkl      move between panes
+  alt+up/down   the previous / next agent
+  ctrl+pageup   the previous tab ctrl+pagedown the next tab
+  ctrl+shift+pageup / pagedown  the previous / next space
+  f2            rename the tab   shift+f2      rename the space
+  ?             every key and mouse gesture
+
+Keys are rebindable in ~/.config/herdr-tui/keys.json; settings.json picks the
+theme (graphite, ink, moss, paper, atom-one-dark) and what parts show.
 
 In the composer: Enter sends, Alt+Enter starts a new line, Tab returns to
-the terminal. The pane takes every other key.
+the terminal. The pane takes every other key: ctrl+letters and ctrl+[ stay
+with the program.
 
 Mouse
   click a space or agent to open it; click a tab to switch
   click + New space, a machine's +, or + Add machine
-  click the pane to focus it; drag to select text (copied on release)
+  click a pane to focus it; drag to select text (copied on release)
+  drag a divider to resize two panes; click a header's buttons to split,
+  zoom or close
+  right-click a pane for its menu (the program's own when it takes the mouse)
   wheel over the pane: the program's if it takes the mouse, else history
   shift+wheel always walks history; middle click pastes
 ";

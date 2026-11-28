@@ -45,6 +45,24 @@ pub struct Cell {
     pub wide: bool,
 }
 
+/// One occurrence of a search query: the grid row (0 the live screen's top,
+/// negative above it), the column it starts at, and how many cells it spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub line: i32,
+    pub col: u16,
+    pub len: u16,
+}
+
+impl Match {
+    /// Where it is on screen now: the cell to highlight, or None when the
+    /// row is scrolled out of view.
+    pub fn cell(&self, offset: u32) -> Option<(u16, u16)> {
+        let y = self.line + offset as i32;
+        (y >= 0).then_some((self.col, y as u16))
+    }
+}
+
 /// The visible screen at one moment, top row first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -378,6 +396,153 @@ impl Terminal {
         self.term.grid().display_offset() as u32
     }
 
+    /// How many rows of history there are, and how many are on screen.
+    pub fn scroll_metrics(&self) -> (u32, u32) {
+        let history = self.term.grid().history_size() as u32;
+        let screen = self.term.screen_lines() as u32;
+        (history, screen)
+    }
+
+    /// Whether the program is on the alternate screen (a full-screen app: no
+    /// history to walk, and nothing to search above it).
+    pub fn alternate(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// The viewport's top row in grid coordinates: 0 is the oldest retained
+    /// line, so a position in history stays put as output arrives.
+    pub fn viewport_top(&self) -> i32 {
+        -(self.term.grid().display_offset() as i32)
+    }
+
+    /// A row's text, in grid coordinates: 0 is the live screen's top row,
+    /// negative rows are history. Wide characters count once.
+    pub fn row_text(&self, line: i32) -> Option<String> {
+        let screen = self.term.screen_lines() as i32;
+        let offset = self.term.grid().display_offset() as i32;
+        if line < -offset || line >= screen - offset {
+            return None;
+        }
+        let row = &self.term.grid()[Line(line)];
+        let mut out = String::new();
+        for column in 0..self.term.columns() {
+            let cell = &row[Column(column)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN) {
+                continue;
+            }
+            out.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                out.extend(extra);
+            }
+        }
+        Some(out.trim_end().to_string())
+    }
+
+    /// Every occurrence of `needle` in the visible screen and the history
+    /// above it, as a match per line. Case folding is ASCII's, which is
+    /// enough for commands and paths.
+    pub fn find(&self, needle: &str) -> Vec<Match> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let lower: Vec<char> = needle.to_lowercase().chars().collect();
+        let mut out = Vec::new();
+        let history = self.term.grid().history_size() as i32;
+        let screen = self.term.screen_lines() as i32;
+        for line in -history..screen {
+            let Some(text) = self.row_text(line) else { continue };
+            // Fold each cell, remembering which cell every folded char came
+            // from, so a match maps back to the cells it covers.
+            let mut folded: Vec<char> = Vec::new();
+            let mut owner: Vec<usize> = Vec::new();
+            let cells: Vec<char> = text.chars().collect();
+            for (i, c) in cells.iter().enumerate() {
+                for low in c.to_lowercase() {
+                    folded.push(low);
+                    owner.push(i);
+                }
+            }
+            let mut at = 0;
+            while at + lower.len() <= folded.len() {
+                if folded[at..at + lower.len()] == lower[..] {
+                    let first = owner[at];
+                    let last = owner[at + lower.len() - 1];
+                    out.push(Match { line, col: first as u16, len: (last - first + 1) as u16 });
+                    at += lower.len().max(1);
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Scrolls the viewport so `line` (grid coordinates, 0 the live screen's
+    /// top) is in view.
+    pub fn scroll_to_line(&mut self, line: i32) {
+        let history = self.term.grid().history_size() as i32;
+        let want = (-line).clamp(0, history);
+        let now = self.term.grid().display_offset() as i32;
+        self.term.scroll_display(Scroll::Delta(want - now));
+    }
+
+    /// Selects the whole screen and scrollback (or only the alternate screen).
+    /// The range is in screen cells, as `set_selection` takes it, with the
+    /// viewport scrolled to the oldest line.
+    pub fn select_all(&mut self) -> Option<((u16, u16), (u16, u16))> {
+        let (cols, rows) = self.size();
+        if self.alternate() {
+            let range = ((0, 0), (cols.saturating_sub(1), rows.saturating_sub(1)));
+            self.set_selection(Some(range));
+            return Some(range);
+        }
+        let history = self.term.grid().history_size() as u32;
+        self.term.scroll_display(Scroll::Top);
+        // Screen cell row 0 is the oldest line once scrolled to the top.
+        let span = (history + rows as u32).saturating_sub(1).min(u16::MAX as u32) as u16;
+        let range = ((0, 0), (cols.saturating_sub(1), span));
+        self.set_selection(Some(range));
+        Some(range)
+    }
+
+    /// The cursor's grid row and column (0 the live screen's top).
+    pub fn cursor_grid(&self) -> (i32, u16) {
+        let content = self.term.renderable_content();
+        let line = content.cursor.point.line.0 + content.display_offset as i32;
+        (line, content.cursor.point.column.0 as u16)
+    }
+
+    /// The grid row of a screen cell in the viewport now.
+    pub fn cell_grid_row(&self, y: u16) -> i32 {
+        y as i32 - self.term.grid().display_offset() as i32
+    }
+
+    /// Marks a selection between two grid points, and returns the screen-cell
+    /// range it is drawn as now (None when it is scrolled out of view).
+    pub fn select_grid(&mut self, anchor: (i32, u16), end: (i32, u16)) -> Option<((u16, u16), (u16, u16))> {
+        let offset = self.term.grid().display_offset() as i32;
+        let to_cell = |(line, col): (i32, u16)| (col, (line + offset) as u16);
+        let (start, stop) = if anchor <= end { (anchor, end) } else { (end, anchor) };
+        let point = |(line, col): (i32, u16)| GridPoint::new(Line(line - offset), Column(col as usize));
+        let mut selection = Selection::new(SelectionType::Simple, point(start), Side::Left);
+        selection.update(point(stop), Side::Right);
+        self.term.selection = Some(selection);
+        Some((to_cell(start), to_cell(stop)))
+    }
+
+    /// The text between two grid points.
+    pub fn text_grid(&self, anchor: (i32, u16), end: (i32, u16)) -> String {
+        let offset = self.term.grid().display_offset() as i32;
+        let to_cell = |(line, col): (i32, u16)| (col, (line + offset) as u16);
+        let (start, stop) = if anchor <= end { (anchor, end) } else { (end, anchor) };
+        self.selection_text(to_cell(start), to_cell(stop))
+    }
+
+    /// The row and column of a point in the viewport, in grid coordinates.
+    pub fn grid_point(&self, cell: (u16, u16)) -> (i32, u16) {
+        (cell.1 as i32 - self.term.grid().display_offset() as i32, cell.0)
+    }
+
     /// Moves the viewport `delta` rows (negative is up, into history).
     pub fn scroll(&mut self, delta: i64) {
         let delta = delta.clamp(-i64::from(i32::MAX), i64::from(i32::MAX)) as i32;
@@ -539,6 +704,10 @@ impl NamedKey {
 
     /// The bytes for this key in a legacy terminal, honoring the cursor-key
     /// mode the program set and the modifiers on the press.
+    pub(crate) fn encode_for(self, mods: Mods, mode: TermMode) -> Vec<u8> {
+        self.encode(mods, mode)
+    }
+
     fn encode(self, mods: Mods, mode: TermMode) -> Vec<u8> {
         let modifier = 1 + u32::from(mods.bits());
         let tilde = |code: u32| {

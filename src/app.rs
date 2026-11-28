@@ -1,15 +1,27 @@
 //! The window's state and its loop: keys, core messages, redraws.
+//!
+//! Everything that changes the world is a [`crate::command::Action`], carried
+//! out by [`App::run_action`]. Keys, clicks and dialogs only name one. The
+//! spaces, tabs and pane trees come from the core's shared document, so every
+//! Herdr client sees the same structure; what is local to this screen (which
+//! space is shown, focus, zoom, settled tabs) is kept beside it.
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::chat::{self, Block as ChatBlock, Transcript};
+use crate::command::Action;
 use crate::core::{CLOSE, Core, DATA, Msg, RpcError};
+use crate::layout::{Axis, Pane};
 use crate::model::{Machine, Model, Saved, Terminal};
 use crate::term::View;
+use crate::workspace::{Document, Space, Tab, Workspace};
+
+/// The document name the desktop app uses for spaces, tabs and splits.
+pub const DOC: &str = "herdr-app";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
@@ -17,18 +29,26 @@ pub enum Focus {
     Composer,
     Agents,
     Tabs,
+    Sidebar,
 }
 
 /// Where a click landed, as the last draw laid the window out.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Hit {
-    Space(usize),
+    Space(String),
     /// An agent row in the sidebar: the terminal it opens.
     AgentRow(String),
-    Tab(usize),
-    Pane,
+    /// A sub-agent's row under its parent.
+    SubRow(String),
+    Tab(String),
+    /// A pane by its id.
+    Pane(String),
+    /// A pane's header line: dragging it swaps panes.
+    PaneHeader(String),
+    /// The divider between two panes of a tab: (tab, the divider's index).
+    Divider(String, usize),
     Composer,
-    /// The Chat / Terminal switch at the tab bar's right end.
+    /// The Chat / Terminal switch at the pane header's right end.
     Chat,
     Terminal,
     /// The `+ New space` row under the spaces.
@@ -37,12 +57,43 @@ pub enum Hit {
     NewSpaceOn(Option<String>),
     /// `+ Add machine` under the spaces.
     AddMachine,
-    /// `+ ^N` at the tab bar's right end.
+    /// The tab bar's `+`: a new tab (a menu of choices).
     NewTab,
+    /// The pane header's split buttons.
+    SplitRight,
+    SplitDown,
+    /// The pane header's zoom button.
+    Zoom,
+    /// The pane header's close button.
+    ClosePane,
+    /// A tab's `×`.
+    CloseTab(String),
     /// The sidebar's Spaces / Agents tabs.
     AgentsTab,
+    /// A machine's header: show or hide its spaces.
+    MachineHeader(Option<String>),
     /// The `quit` button at the status line's right end.
     Quit,
+    /// A row of the command palette or a menu.
+    Menu(usize),
+    /// A field of a dialog.
+    DialogField,
+    /// A dialog's primary button.
+    DialogOk,
+    /// A dialog's cancel button.
+    DialogCancel,
+    /// The tab bar's panel buttons.
+    PanelFiles,
+    PanelChanges,
+    /// The panel's title `×`.
+    PanelClose,
+    /// A row of the Files panel: its path, and whether it is a folder.
+    FileEntry(String, bool),
+    /// A row of the Changes panel.
+    ChangeEntry(String),
+    /// A click on the peek's "keep" button.
+    PeekKeep,
+    PeekClose,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,66 +107,211 @@ pub(crate) enum Pending {
     Attach {
         address: String,
     },
+    /// A terminal being started; it goes where the answer says.
     Run {
-        folder: String,
+        place: Place,
     },
     /// A machine being added; its name is the answer's.
     Machine,
+    /// A document read: (machine, version this screen last wrote).
+    ReadDoc {
+        machine: Option<String>,
+    },
+    /// A document write's answer: the version it landed at.
+    WriteDoc {
+        machine: Option<String>,
+        document: Document,
+    },
     List,
     Machines,
+    /// A label write: seen or pinned.
+    Label,
+    /// The Files panel's listing, for a folder.
+    Listing {
+        path: String,
+    },
+    /// The Files panel's preview, for a file.
+    FilePreview {
+        path: String,
+    },
+    /// The Changes panel's status.
+    Changes,
+    /// The Changes panel's numstat.
+    Numstat,
+    /// The Changes panel's diff, for a file.
+    Diff {
+        path: String,
+    },
     Other,
 }
 
-/// What the app shows besides the panes.
-pub struct Prompt {
-    pub title: String,
-    /// What the field already holds; the cursor starts after it.
-    pub text: String,
-    pub cursor: usize,
-    /// What it says under the field: what is being asked for.
-    pub hint: String,
-    /// Why the last Enter didn't run: the dialog stays open to be fixed.
-    pub error: Option<String>,
-    /// A prefilled answer, picked out: typing replaces it, as a dialog does.
-    pub select_all: bool,
-    pub kind: PromptKind,
+/// Where a terminal being started goes once the core names it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Place {
+    /// A new space, then a new tab in it.
+    NewSpace { name: String, folder: String, machine: Option<String> },
+    /// A new tab in this space.
+    NewTab { space: String, name: String },
+    /// Beside this pane in its tab.
+    Split { pane: String, axis: Axis },
+    /// A tab in the space on the terminal's machine: a kept sub-agent.
+    Keep { space: Option<String> },
 }
 
-#[derive(Default, Clone, PartialEq, Debug)]
-pub enum PromptKind {
-    /// A command line for a new tab here (`terminal.run` with `line`).
-    #[default]
-    Command,
-    /// A machine to add (`machine.add`): how ssh reaches it.
+/// What a dialog is asking for, and what it will do with the answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// A folder for a new space; None: on this computer.
+    NewSpace(Option<String>),
+    /// A command (or empty, a shell) for a new tab.
+    NewTab,
+    /// A command for a pane split: right or down.
+    Split(Axis),
+    /// How ssh reaches a machine.
     Machine,
-    /// A space on `machine` (`None`: this computer): the folder it starts in,
-    /// empty for the focused space's folder (or that machine's home).
-    Space(Option<String>),
+    /// A name: for a space, tab or pane.
+    Rename(Rename),
+    /// A folder and a command for a terminal opened from the palette.
+    TerminalOpen,
+    /// Run a command by name, with its arguments.
+    Command(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rename {
+    Space(String),
+    Tab(String),
+    Pane(String),
+}
+
+/// The dialog on screen: what it asks, the field, and why the last Enter
+/// didn't run.
+pub struct Prompt {
+    pub title: String,
+    pub text: String,
+    pub cursor: usize,
+    /// What it says under the field.
+    pub hint: String,
+    pub error: Option<String>,
+    /// A prefilled answer, picked out: typing replaces it.
+    pub select_all: bool,
+    pub kind: Ask,
+}
+
+/// The palette: `commands` lists every command by name (^P); otherwise it is
+/// the app's go-to picker over spaces, tabs and agents (^K).
+pub struct Palette {
+    pub query: String,
+    pub pick: usize,
+    pub commands: bool,
+}
+
+/// A menu under a click: the choices, the picked one, and where it sits.
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<(String, Action)>,
+    pub pick: usize,
+    pub at: Rect,
+}
+
+/// What the peek overlay shows: a terminal with no pane of its own, over the
+/// tab. Keep gives it a tab; close leaves it running without a view.
+pub struct Peek {
+    pub address: String,
+}
+
+/// A question before something that ends terminals, with the action Enter
+/// runs and the one Esc cancels.
+pub struct Confirm {
+    pub title: String,
+    pub detail: String,
+    pub yes: Action,
+    /// Whether the yes button is picked (Enter runs it either way).
+    pub pick: bool,
+}
+
+/// The right-hand panel the tab bar toggles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Panel {
+    /// No panel: the panes use the whole width.
+    #[default]
+    None,
+    /// The focused pane's folder, read through the core.
+    Files(FilesPanel),
+    /// The folder's git status and a file's diff.
+    Changes(ChangesPanel),
+}
+
+/// The Files panel: the root folder, what is open under it, and a preview.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilesPanel {
+    pub folder: String,
+    pub machine: Option<String>,
+    pub root: Vec<crate::files::Entry>,
+    /// Folders opened, and their entries, by path.
+    pub open: std::collections::BTreeMap<String, Vec<crate::files::Entry>>,
+    /// The file being previewed: its path and its first lines.
+    pub preview: Option<(String, String)>,
+    pub error: Option<String>,
+}
+
+/// The Changes panel: the folder's changed files and the one picked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChangesPanel {
+    pub folder: String,
+    pub machine: Option<String>,
+    pub changes: Vec<crate::files::Change>,
+    /// The file whose diff is shown.
+    pub preview: Option<(String, String)>,
+    pub error: Option<String>,
+}
+
+/// A terminal's find bar: the query and the match it is on.
+pub struct Find {
+    pub query: String,
+    pub matches: Vec<crate::vt::Match>,
+    pub at: usize,
 }
 
 pub struct App {
     /// The core; None until the window connects (tests build one without).
     pub core: Option<Core>,
     pub model: Model,
+    pub ws: Workspace,
+    /// The shared document, as this screen last saw it, per machine (`None`
+    /// is this computer): what an edit is applied to before it is written.
+    pub documents: BTreeMap<Option<String>, Document>,
+    /// The document version each machine is at.
+    pub versions: BTreeMap<Option<String>, u64>,
+    /// Machines whose document this screen has not read yet.
+    pub unread: Vec<Option<String>>,
     pub views: HashMap<String, View>,
     pub channels: HashMap<u32, String>,
     pub focus: Focus,
     pub right: RightSide,
     /// The sidebar row the keyboard is on.
     pub sidebar_cursor: Option<Hit>,
-    pub tab_cursor: Option<usize>,
+    pub tab_cursor: Option<String>,
     pub composer: String,
     pub composer_at: usize,
     pub prompt: Option<Prompt>,
-    /// The `^K` palette: its query, and the row picked.
-    pub search: Option<String>,
-    pub search_pick: Option<usize>,
+    pub palette: Option<Palette>,
+    pub menu: Option<Menu>,
+    pub peek: Option<Peek>,
+    /// A question before something destructive, with the action that says yes.
+    pub confirm: Option<Confirm>,
+    /// The right-hand panel: none, Files or Changes.
+    pub panel: Panel,
+    /// The terminal whose find bar is open, and its state.
+    pub find: Option<(String, Find)>,
     /// The sidebar's rows as last drawn, top to bottom: what ↑↓ walk.
     pub sidebar_rows: Vec<Hit>,
     /// `?`: the keys and the mouse, over everything.
     pub help: bool,
     /// `^E` in the chat: each tool call on its own row instead of a count.
     pub show_tools: bool,
+    /// The Chat / Terminal side per terminal, so a peek keeps its choice.
+    pub sides: HashMap<String, RightSide>,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
     pub(crate) pending: HashMap<u64, Pending>,
@@ -125,15 +321,51 @@ pub struct App {
     last_list: Instant,
     last_machines: Instant,
     last_chat: Instant,
-    /// When each agent's session was last looked for again: a new session is
-    /// a new file, and the chat must follow it.
+    /// The machines whose document is due to be read again.
+    last_docs: Instant,
+    /// When each agent's session was last looked for again.
     last_refind: HashMap<String, Instant>,
     /// Where clicks land, from the last draw.
     pub hits: Vec<(Hit, Rect)>,
-    /// The pane drag in progress: the cell it started on.
-    pub drag: Option<(u16, u16)>,
+    /// The pane drag in progress: the cell it started on, and its pane.
+    pub drag: Option<(String, (u16, u16))>,
     /// The text selection shown in the pane, as screen cells.
     pub selection: Option<((u16, u16), (u16, u16))>,
+    /// A selection a command made (not a drag), with its anchor and moving
+    /// end in grid coordinates, so it can be walked with `terminal.adjust_selection`.
+    pub selection_grid: Option<((i32, u16), (i32, u16))>,
+    /// The divider being dragged: (tab, index), and the pixel it started at.
+    pub divider_drag: Option<(String, usize, u16)>,
+    /// A pane being dragged by its header, and the point it was picked up at:
+    /// released over another pane, they swap.
+    pub pane_drag: Option<(String, (u16, u16))>,
+    /// A `herdr.seen` write this screen owes, per terminal, with the turn.
+    seen_owed: HashMap<String, u64>,
+    /// The `where` label last written, per terminal.
+    where_written: HashMap<String, String>,
+    /// Terminals this screen is closing: their labels still name a space, so
+    /// adoption must not put them back while the core ends them.
+    closing: std::collections::BTreeSet<String>,
+    /// The last mouse position, for hover on the header's buttons.
+    pub hover: Option<(u16, u16)>,
+    /// A document write is in flight, per machine: an edit made meanwhile
+    /// waits for its answer rather than racing it.
+    writing: BTreeMap<Option<String>, bool>,
+    /// A document write was asked for while one was in flight.
+    write_again: BTreeMap<Option<String>, bool>,
+    /// The theme's name (`graphite`, `ink`, `moss`, `paper`, `atom-one-dark`).
+    pub theme: String,
+    /// The person's `keys.json`: what each key does.
+    pub keys: crate::config::Keys,
+    /// The parts of the window that can be hidden.
+    pub sidebar_open: bool,
+    pub agents_open: bool,
+    pub sidebar_width: u16,
+    /// The machines whose sidebar group is folded.
+    pub folded: std::collections::BTreeSet<String>,
+    /// Where each pane was last drawn, from the last frame: the dividers'
+    /// hit areas and the peek's.
+    pub pane_rects: Vec<(String, Rect)>,
 }
 
 impl Default for App {
@@ -147,6 +379,10 @@ impl App {
         App {
             core: None,
             model: Model::default(),
+            ws: Workspace::default(),
+            documents: BTreeMap::new(),
+            versions: BTreeMap::new(),
+            unread: Vec::new(),
             views: HashMap::new(),
             channels: HashMap::new(),
             focus: Focus::Pane,
@@ -156,11 +392,16 @@ impl App {
             composer: String::new(),
             composer_at: 0,
             prompt: None,
-            search: None,
-            search_pick: None,
+            palette: None,
+            menu: None,
+            peek: None,
+            confirm: None,
+            panel: Panel::None,
+            find: None,
             sidebar_rows: Vec::new(),
             help: false,
             show_tools: false,
+            sides: HashMap::new(),
             notice: None,
             pending: HashMap::new(),
             chats: HashMap::new(),
@@ -168,10 +409,27 @@ impl App {
             last_list: Instant::now(),
             last_machines: Instant::now(),
             last_chat: Instant::now(),
+            last_docs: Instant::now(),
             last_refind: HashMap::new(),
             hits: Vec::new(),
             drag: None,
             selection: None,
+            selection_grid: None,
+            divider_drag: None,
+            pane_drag: None,
+            seen_owed: HashMap::new(),
+            where_written: HashMap::new(),
+            closing: std::collections::BTreeSet::new(),
+            hover: None,
+            writing: BTreeMap::new(),
+            write_again: BTreeMap::new(),
+            theme: "graphite".into(),
+            keys: crate::config::Keys::default(),
+            sidebar_open: true,
+            agents_open: true,
+            sidebar_width: 30,
+            folded: std::collections::BTreeSet::new(),
+            pane_rects: Vec::new(),
         }
     }
 
@@ -191,25 +449,65 @@ impl App {
         Ok(())
     }
 
-    /// Loads the terminals and the saved layout.
+    /// Loads the terminals, the machines and their documents, then this
+    /// screen's own choices.
     pub fn start(&mut self) {
+        // The person's own files: installed with defaults when missing, so
+        // they can be found and changed.
+        let config = match crate::config::home() {
+            Some(dir) => {
+                crate::config::Config::install_if_missing(&dir);
+                crate::config::Config::load_from(&dir)
+            }
+            None => crate::config::Config::default(),
+        };
+        self.keys = config.keys;
+        if let Some(theme) = config.settings.theme.clone()
+            && crate::theme::by_name(&theme).is_some()
+        {
+            self.theme = theme;
+        }
+        self.sidebar_open = config.settings.sidebar.unwrap_or(true);
+        self.agents_open = config.settings.agents.unwrap_or(true);
+        self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
+        if let Some(error) = config.errors.first() {
+            self.notice = Some(format!("{error} (the defaults are in use)"));
+        }
         let saved = self.load_saved();
         match self.core().call_sync("terminal.list", json!({"all": false})) {
             Ok(list) => {
                 self.absorb_list(&list);
-                if let Some(saved) = saved {
-                    self.restore(saved);
-                } else {
-                    self.group_by_folder();
-                }
-                self.attach_all();
+                self.absorb_machines(&list["machines"]);
             }
             Err(e) => self.notice = Some(format!("cannot list terminals: {}", e.message)),
         }
-        // The full machine records, not just the names the terminal list gives.
         if let Ok(list) = self.core().call_sync("machine.list", json!({})) {
             self.absorb_machines(&list["machines"]);
         }
+        // The shared document of this computer, then each connected machine's.
+        let local = self.read_doc_sync(None);
+        let mut machines: Vec<(String, Document)> = Vec::new();
+        for name in self.machine_names() {
+            if let Some(doc) = self.read_doc_sync(Some(&name)) {
+                machines.push((name, doc));
+            }
+        }
+        let local_doc = local.unwrap_or_default();
+        let mut ws = local_doc.workspace(&machines.iter().map(|(n, d)| (n.as_str(), d.clone())).collect::<Vec<_>>());
+        if ws.spaces.is_empty() {
+            ws = self.model.group_by_folder();
+        }
+        self.ws = ws;
+        if let Some(saved) = saved {
+            saved.apply(&mut self.ws);
+            self.theme = saved.theme.unwrap_or_else(|| self.theme.clone());
+            self.sidebar_open = saved.sidebar.unwrap_or(true);
+            self.agents_open = saved.agents.unwrap_or(true);
+            self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
+        }
+        // Spaces in the document whose terminals are gone are not shown.
+        self.prune_views();
+        self.attach_all();
         self.subscribe();
     }
 
@@ -218,8 +516,8 @@ impl App {
         self.core.as_ref().expect("connected")
     }
 
-    /// Hears every fact change (status, turn, title, exit) as it happens,
-    /// instead of only seeing what a poll catches.
+    /// Hears every fact change (status, turn, title, labels, exit) as it
+    /// happens, instead of only seeing what a poll catches.
     fn subscribe(&mut self) {
         let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Other);
@@ -230,13 +528,14 @@ impl App {
     /// both report them.
     fn absorb_machines(&mut self, list: &Value) {
         let Some(list) = list.as_array() else { return };
-        self.model.machines.clear();
+        let mut machines = BTreeMap::new();
         for record in list {
             let m = Machine::from_record(record);
             if !m.name.is_empty() {
-                self.model.machines.insert(m.name.clone(), m);
+                machines.insert(m.name.clone(), m);
             }
         }
+        self.model.machines = machines;
     }
 
     fn absorb_list(&mut self, list: &Value) {
@@ -246,78 +545,42 @@ impl App {
         }
     }
 
-    /// Terminals that are live but not in any space get one, so the list and
-    /// the window agree after `hc run` from elsewhere.
-    fn place_new(&mut self) {
-        let placed: Vec<String> =
-            self.model.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.iter().cloned()).collect();
-        let fresh: Vec<Terminal> =
-            self.model.terminals.values().filter(|t| t.live && !placed.contains(&t.address)).cloned().collect();
-        for t in fresh {
-            self.model.place(&t.address, t.label(), &t.cwd);
-            self.attach(&t.address);
-        }
+    /// The names of every machine the core reaches, temporary ones left out.
+    pub fn machine_names(&self) -> Vec<String> {
+        self.model.machines.values().filter(|m| !m.temporary).map(|m| m.name.clone()).collect()
     }
 
-    /// One space per folder on each machine, one tab per terminal, in the
-    /// order the core lists them.
-    fn group_by_folder(&mut self) {
-        let terminals: Vec<Terminal> = self.model.terminals.values().cloned().collect();
-        let mut order: Vec<(Option<String>, String)> = Vec::new();
-        for t in &terminals {
-            let key = (crate::model::machine_of(&t.address).map(str::to_owned), t.cwd.clone());
-            if !order.contains(&key) {
-                order.push(key);
-            }
-        }
-        if order.is_empty() {
-            return;
-        }
-        order.sort();
-        self.model.spaces.clear();
-        for (machine, folder) in order {
-            let mut space = crate::model::Space {
-                name: crate::model::folder_name(&folder),
-                folder: folder.clone(),
-                machine: machine.clone(),
-                tabs: Vec::new(),
-                active: 0,
-            };
-            for t in terminals
-                .iter()
-                .filter(|t| t.cwd == folder && crate::model::machine_of(&t.address).map(str::to_owned) == machine)
-            {
-                space.tabs.push(crate::model::Tab::new(t.label(), &t.address));
-            }
-            self.model.spaces.push(space);
-        }
-        self.model.active = 0;
-    }
-
-    fn restore(&mut self, saved: Saved) {
-        self.model.restore(saved);
-        // Terminals that are gone leave their tabs behind.
-        let live: Vec<String> = self.model.terminals.keys().cloned().collect();
-        for space in &mut self.model.spaces {
-            for tab in &mut space.tabs {
-                tab.panes.retain(|a| live.contains(a));
-                tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
-            }
-            space.tabs.retain(|t| !t.panes.is_empty());
-            space.active = space.active.min(space.tabs.len().saturating_sub(1));
-        }
-        self.model.spaces.retain(|s| !s.tabs.is_empty());
-        self.model.active = self.model.active.min(self.model.spaces.len().saturating_sub(1));
-        if self.model.spaces.is_empty() {
-            self.group_by_folder();
-        }
+    /// Reads a machine's shared document and holds it. None when the core
+    /// can't answer.
+    fn read_doc_sync(&mut self, machine: Option<&str>) -> Option<Document> {
+        let params = match machine {
+            Some(name) => json!({"name": DOC, "on": name}),
+            None => json!({"name": DOC}),
+        };
+        let reply = self.core().call_sync("doc.get", params).ok()?;
+        let version = reply["version"].as_u64().unwrap_or(0);
+        let doc = if reply["value"].is_null() {
+            Document::default()
+        } else {
+            serde_json::from_value(reply["value"].clone()).unwrap_or_default()
+        };
+        self.versions.insert(machine.map(str::to_owned), version);
+        self.documents.insert(machine.map(str::to_owned), doc.clone());
+        Some(doc)
     }
 
     fn attach_all(&mut self) {
-        let addresses: Vec<String> = self.model.ordered().iter().map(|t| t.address.clone()).collect();
+        let addresses = self.ws.addresses();
         for address in addresses {
             self.attach(&address);
         }
+    }
+
+    /// Drops the views and chats of terminals that are gone.
+    fn prune_views(&mut self) {
+        let live: Vec<String> = self.ws.addresses();
+        self.views.retain(|a, _| live.contains(a));
+        self.chats.retain(|a, _| live.contains(a));
     }
 
     /// Makes sure a view exists for `address` and is streaming.
@@ -348,8 +611,7 @@ impl App {
     }
 
     /// Why the chat has nothing to draw, when it has nothing: None once there
-    /// is a transcript with a turn in it. A program that failed on its screen
-    /// is what the chat says, since that is the news.
+    /// is a transcript with a turn in it.
     pub fn chat_missing(&mut self, address: &str) -> Option<chat::Missing> {
         let (agent, cwd) = {
             let t = self.model.terminals.get(address)?;
@@ -384,8 +646,7 @@ impl App {
                 None => return Vec::new(),
             }
         }
-        // A session the agent has left behind (a new session is a new file)
-        // is followed to the newest one; the scan is not on every poll.
+        // A session the agent has left behind is followed to the newest one.
         let look = self.last_refind.get(address).is_none_or(|at| at.elapsed() > Duration::from_secs(2));
         if look {
             self.last_refind.insert(address.into(), Instant::now());
@@ -406,10 +667,9 @@ impl App {
         blocks
     }
 
-    /// The composer's text, and where the cursor sits in a box `width` wide.
     /// The model the focused agent runs, as its transcript names it.
     pub fn focused_model(&self) -> Option<String> {
-        let address = self.model.focused_address()?;
+        let address = self.focused_address()?;
         self.chats.get(&address)?.model.clone()
     }
 
@@ -417,10 +677,52 @@ impl App {
         (self.composer.clone(), cursor_in(&self.composer, self.composer_at, width))
     }
 
-    /// Whether the composer draws the terminal's cursor: whenever it has the
-    /// keys, so an empty field still looks like it takes typing.
+    /// Whether the composer draws the cursor: whenever it has the keys.
     pub fn composer_has_cursor(&self) -> bool {
         self.focus == Focus::Composer
+    }
+
+    // ---- what is on screen ------------------------------------------------
+
+    pub fn focused_address(&self) -> Option<String> {
+        self.peek.as_ref().map(|p| p.address.clone()).or_else(|| self.ws.focused_address().map(str::to_owned))
+    }
+
+    pub fn focused_terminal(&self) -> Option<&Terminal> {
+        self.model.terminals.get(&self.focused_address()?)
+    }
+
+    pub fn space(&self) -> Option<&Space> {
+        self.ws.space()
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.space()?.tab()
+    }
+
+    /// The pane with the keys: the peek's, or the tab's focused one.
+    pub fn focused_pane(&self) -> Option<&Pane> {
+        if self.peek.is_some() {
+            return None;
+        }
+        self.ws.focused()
+    }
+
+    /// The terminal on the right: the peek's, or the focused pane's.
+    pub fn shown_address(&self) -> Option<String> {
+        self.focused_address()
+    }
+
+    /// The side (terminal or chat) the shown terminal is on.
+    pub fn right_side(&self) -> RightSide {
+        self.shown_address().and_then(|a| self.sides.get(&a).copied()).unwrap_or(self.right)
+    }
+
+    pub fn set_side(&mut self, side: RightSide) {
+        if let Some(address) = self.shown_address() {
+            self.sides.insert(address, side);
+        }
+        self.right = side;
     }
 
     // ---- core messages ---------------------------------------------------
@@ -449,6 +751,7 @@ impl App {
                     "status" => {
                         if let Some(t) = self.model.terminals.get_mut(&address) {
                             t.state = data["status"]["state"].as_str().unwrap_or_default().into();
+                            t.message = data["status"]["msg"].as_str().unwrap_or_default().into();
                             t.status_ms = now_ms();
                         }
                         true
@@ -466,6 +769,20 @@ impl App {
                         }
                         false
                     }
+                    "labels" => {
+                        if let Some(t) = self.model.terminals.get_mut(&address) {
+                            t.labels = data["labels"]
+                                .as_object()
+                                .map(|m| {
+                                    m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()
+                                })
+                                .unwrap_or_default();
+                        }
+                        // The label was this screen's write landing: it owes
+                        // nothing more, and a "done" just turned "idle".
+                        self.seen_owed.remove(&address);
+                        true
+                    }
                     "created" | "restarted" | "lost" | "finished" | "removed" => {
                         if let Some(record) = data["record"].as_object() {
                             let t = Terminal::from_record(&Value::Object(record.clone()));
@@ -473,12 +790,23 @@ impl App {
                         } else if let Some(t) = self.model.terminals.get_mut(&address) {
                             t.live = kind == "created" || kind == "restarted";
                         }
+                        if kind == "removed" || kind == "finished" || kind == "lost" {
+                            self.closing.remove(&address);
+                        }
                         if kind == "removed" {
                             self.views.remove(&address);
                             self.chats.remove(&address);
-                            self.model.remove(&address);
+                            self.model.terminals.remove(&address);
+                        }
+                        if kind == "created" || kind == "restarted" {
+                            self.adopt_new_terminals();
                         }
                         kind != "title"
+                    }
+                    "doc" => {
+                        // Another screen changed the structure: read it again.
+                        self.last_docs = Instant::now() - Duration::from_secs(11);
+                        true
                     }
                     _ => false,
                 }
@@ -541,7 +869,6 @@ impl App {
                         let channel = v["channel"].as_u64().unwrap_or(0) as u32;
                         view.attached(channel, v["automatic_input"].as_bool().unwrap_or(false));
                         self.channels.insert(channel, address);
-                        // The core answers with the size it now has.
                         let cols = v["terminal"]["cols"].as_u64().unwrap_or(0) as u16;
                         let rows = v["terminal"]["rows"].as_u64().unwrap_or(0) as u16;
                         if cols > 0 && rows > 0 {
@@ -557,18 +884,15 @@ impl App {
                     }
                 }
             }
-            Some(Pending::Run { folder }) => match result {
+            Some(Pending::Run { place }) => match result {
                 Ok(v) => {
-                    let record = &v;
-                    let t = Terminal::from_record(record);
+                    let t = Terminal::from_record(&v);
                     let address = t.address.clone();
                     if !address.is_empty() {
-                        // An unnamed terminal's tab is named after its folder.
-                        let name = t.name.clone();
-                        let folder = if t.cwd.is_empty() { folder } else { t.cwd.clone() };
                         self.model.terminals.insert(address.clone(), t);
-                        self.model.place(&address, &name, &folder);
+                        self.place_new(&address, &place);
                         self.attach(&address);
+                        self.ws.focus_address(&address);
                     }
                     true
                 }
@@ -583,7 +907,6 @@ impl App {
                         let name = v["name"].as_str().unwrap_or_default().to_string();
                         let state = v["state"].as_str().unwrap_or_default().to_string();
                         self.notice = Some(format!("added {name} ({state})"));
-                        // Its machines are listed again at once, so it shows.
                         self.last_machines = Instant::now() - Duration::from_secs(11);
                     }
                     Err(e) => self.notice = Some(format!("cannot add it: {}", e.message)),
@@ -594,14 +917,106 @@ impl App {
                 if let Ok(list) = result {
                     self.absorb_list(&list);
                     self.absorb_machines(&list["machines"]);
-                    self.place_new();
                 }
                 false
             }
             Some(Pending::Machines) => {
                 if let Ok(list) = result {
                     self.absorb_machines(&list["machines"]);
-                    self.place_new();
+                }
+                true
+            }
+            Some(Pending::ReadDoc { machine }) => {
+                if let Ok(v) = result {
+                    let version = v["version"].as_u64().unwrap_or(0);
+                    let doc = if v["value"].is_null() {
+                        Document::default()
+                    } else {
+                        serde_json::from_value(v["value"].clone()).unwrap_or_default()
+                    };
+                    self.apply_document(machine, doc, version);
+                }
+                true
+            }
+            Some(Pending::WriteDoc { machine, document }) => {
+                self.writing.insert(machine.clone(), false);
+                match result {
+                    Ok(v) => {
+                        let version = v["version"].as_u64().unwrap_or(0);
+                        self.versions.insert(machine.clone(), version);
+                        self.documents.insert(machine.clone(), document);
+                    }
+                    Err(e) => {
+                        self.notice = Some(format!("the layout did not save: {}", e.message));
+                        // Read it again: the screen must show what is shared.
+                        self.last_docs = Instant::now() - Duration::from_secs(11);
+                    }
+                }
+                if self.write_again.remove(&machine).unwrap_or(false) {
+                    self.save_document(machine);
+                }
+                true
+            }
+            Some(Pending::Label) => {
+                if let Err(e) = result {
+                    self.notice = Some(format!("the label did not save: {}", e.message));
+                }
+                false
+            }
+            Some(Pending::Listing { path }) => {
+                if let Ok(result) = result {
+                    let entries = crate::files::parse_listing(&crate::files::exec_text(&result));
+                    if let Panel::Files(panel) = &mut self.panel {
+                        if path == panel.folder {
+                            panel.root = entries;
+                            panel.error = None;
+                        } else {
+                            panel.open.insert(path, entries);
+                        }
+                    }
+                }
+                true
+            }
+            Some(Pending::FilePreview { path }) => {
+                if let Ok(result) = result {
+                    let text = crate::files::exec_text(&result);
+                    if let Panel::Files(panel) = &mut self.panel {
+                        panel.preview = Some((path, text));
+                    }
+                }
+                true
+            }
+            Some(Pending::Changes) => {
+                if let Ok(result) = result {
+                    let text = crate::files::exec_text(&result);
+                    let ok = crate::files::exec_ok(&result);
+                    if let Panel::Changes(panel) = &mut self.panel {
+                        if ok {
+                            panel.changes = crate::files::parse_status(&text);
+                            panel.error = None;
+                        } else {
+                            panel.changes.clear();
+                            panel.error = Some("not a git folder".into());
+                        }
+                    }
+                }
+                true
+            }
+            Some(Pending::Numstat) => {
+                if let Ok(result) = result {
+                    let text = crate::files::exec_text(&result);
+                    if let Panel::Changes(panel) = &mut self.panel {
+                        crate::files::apply_numstat(&mut panel.changes, &text);
+                    }
+                }
+                true
+            }
+            Some(Pending::Diff { path }) => {
+                if let Ok(result) = result {
+                    let text = crate::files::exec_text(&result);
+                    if let Panel::Changes(panel) = &mut self.panel {
+                        panel.preview = Some((path, text));
+                    }
                 }
                 true
             }
@@ -615,9 +1030,273 @@ impl App {
         }
     }
 
+    // ---- the shared document ---------------------------------------------
+
+    /// A machine's document arrived: its spaces replace that machine's in the
+    /// workspace, unless this screen has edits of its own waiting to land.
+    fn apply_document(&mut self, machine: Option<String>, doc: Document, version: u64) {
+        let unsent = self.documents.get(&machine).is_some_and(|old| *old != self.projected(machine.as_deref()));
+        if unsent && version != self.versions.get(&machine).copied().unwrap_or(0) {
+            // Someone else wrote while this screen had an edit in flight: this
+            // screen's own copy is what it shows until its write lands.
+            return;
+        }
+        self.versions.insert(machine.clone(), version);
+        self.documents.insert(machine.clone(), doc.clone());
+        let local = self.documents.get(&None).cloned().unwrap_or_default();
+        let machines: Vec<(String, Document)> = self
+            .documents
+            .iter()
+            .filter_map(|(m, d)| m.clone().map(|name| (name, d.clone())))
+            .collect();
+        let mut fresh = local.workspace(&machines.iter().map(|(n, d)| (n.as_str(), d.clone())).collect::<Vec<_>>());
+        if fresh.spaces.is_empty() {
+            fresh = self.model.group_by_folder();
+        }
+        // Keep this screen's own choices: focus, zoom, settled tabs, shown tab.
+        let saved = Saved::capture(&self.ws);
+        saved.apply(&mut fresh);
+        self.ws = fresh;
+        self.prune_views();
+        self.attach_all();
+    }
+
+    /// This screen's workspace as a document, for one machine.
+    fn projected(&self, machine: Option<&str>) -> Document {
+        let mut doc = self.documents.get(&machine.map(str::to_owned)).cloned().unwrap_or_default();
+        let spaces: Vec<Space> = self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine).cloned().collect();
+        doc.apply(machine, &self.ws, &Workspace { spaces, active: None });
+        doc
+    }
+
+    /// Writes a machine's document after an edit: applied to what was read,
+    /// so fields this build doesn't know survive. An edit made while a write
+    /// is in flight waits for its answer: the version it lands on is the
+    /// answer's.
+    /// Remembers that this screen is ending a terminal, so its `herdr.space`
+    /// label doesn't bring it back as a new pane while the core ends it.
+    pub(crate) fn closing(&mut self, address: &str) {
+        self.closing.insert(address.into());
+    }
+
+    pub(crate) fn save_document(&mut self, machine: Option<String>) {
+        if self.writing.get(&machine).copied().unwrap_or(false) {
+            self.write_again.insert(machine, true);
+            return;
+        }
+        let mut doc = self.documents.get(&machine).cloned().unwrap_or_default();
+        let spaces: Vec<Space> = self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine.as_deref()).cloned().collect();
+        let after = Workspace { spaces, active: None };
+        doc.apply(machine.as_deref(), &self.ws, &after);
+        if self.documents.get(&machine) == Some(&doc) {
+            // Nothing changed in the shared part (a focus or a zoom is this
+            // screen's alone): no write at all.
+            return;
+        }
+        self.documents.insert(machine.clone(), doc.clone());
+        let version = self.versions.get(&machine).copied().unwrap_or(0);
+        let tag = self.core().new_tag();
+        self.writing.insert(machine.clone(), true);
+        self.pending.insert(tag, Pending::WriteDoc { machine: machine.clone(), document: doc.clone() });
+        let params = match &machine {
+            Some(name) => json!({"name": DOC, "on": name, "version": version, "value": doc}),
+            None => json!({"name": DOC, "version": version, "value": doc}),
+        };
+        self.core().call(tag, "doc.set", params);
+    }
+
+    /// Asks for the documents that are due: a machine that just connected,
+    /// or every machine every few seconds (another screen may have edited).
+    fn poll_documents(&mut self) {
+        let due = self.last_docs.elapsed() > Duration::from_secs(4);
+        if due {
+            self.last_docs = Instant::now();
+        }
+        let mut wanted: Vec<Option<String>> = Vec::new();
+        for machine in std::iter::once(None).chain(self.machine_names().into_iter().map(Some)) {
+            if machine.is_some() && !self.model.machine(machine.as_deref()).is_some_and(Machine::connected) {
+                continue;
+            }
+            if !self.documents.contains_key(&machine) || due {
+                wanted.push(machine);
+            }
+        }
+        for machine in wanted {
+            let tag = self.core().new_tag();
+            self.pending.insert(tag, Pending::ReadDoc { machine: machine.clone() });
+            let params = match &machine {
+                Some(name) => json!({"name": DOC, "on": name}),
+                None => json!({"name": DOC}),
+            };
+            self.core().call(tag, "doc.get", params);
+        }
+    }
+
+    // ---- where terminals go ----------------------------------------------
+
+    /// A terminal the core says was created and this screen doesn't show: a
+    /// sub-agent, or one started elsewhere with `herdr.space`/`herdr.tab`.
+    fn adopt_new_terminals(&mut self) {
+        let placed: Vec<String> = self.ws.addresses();
+        let fresh: Vec<Terminal> = self
+            .model
+            .terminals
+            .values()
+            .filter(|t| t.live && !placed.contains(&t.address) && !self.closing.contains(&t.address))
+            .cloned()
+            .collect();
+        for t in fresh {
+            let Some(space) = t.labels.get("herdr.space").filter(|s| !s.is_empty()).cloned() else {
+                continue;
+            };
+            // A labeled terminal goes where its label says; a sub-agent has
+            // no label and no pane, and shows under its parent.
+            let machine = t.machine().map(str::to_owned);
+            let space_id = crate::workspace::qualify(&space, machine.as_deref());
+            let pane = Pane { id: crate::model::fresh_id("p"), terminal: t.address.clone(), size: Default::default(), name: String::new() };
+            if self.ws.space_by_id(&space_id).is_none() {
+                let folder = if t.cwd.is_empty() { crate::workspace::qualify(&space, None) } else { t.cwd.clone() };
+                let _ = folder;
+                let folder = t.cwd.clone();
+                let tab = Tab::new(&crate::model::fresh_id("tb"), "", pane);
+                let new_space = Space::new(&space_id, "", &folder, machine, tab);
+                self.ws.add_space(new_space);
+                self.save_document(t.machine().map(str::to_owned));
+            } else if let Some(space) = self.ws.space_by_id_mut(&space_id) {
+                let tab_id = t.labels.get("herdr.tab").filter(|s| !s.is_empty()).map(|tab| {
+                    crate::workspace::qualify(tab, t.machine())
+                });
+                match tab_id.and_then(|id| space.tabs.iter_mut().find(|tab| tab.id == id)) {
+                    Some(tab) => {
+                        if tab.root.get_pane(&pane.id).is_none() {
+                            let target = tab.focused.clone().unwrap_or_default();
+                            tab.root.split(&target, Axis::Row, crate::layout::Node::Pane(pane), &crate::model::fresh_id("s"));
+                        }
+                    }
+                    None => space.tabs.push(Tab::new(&crate::model::fresh_id("tb"), "", pane)),
+                }
+                self.save_document(t.machine().map(str::to_owned));
+            }
+            self.attach(&t.address);
+        }
+    }
+
+    /// Puts a just-started terminal where its request said.
+    pub(crate) fn place_new(&mut self, address: &str, place: &Place) {
+        let machine = crate::model::machine_of(address).map(str::to_owned);
+        let cwd = self.model.terminals.get(address).map(|t| t.cwd.clone()).unwrap_or_default();
+        let pane = Pane { id: crate::model::fresh_id("p"), terminal: address.into(), size: Default::default(), name: String::new() };
+        match place.clone() {
+            Place::NewSpace { name, folder, machine: on } => {
+                let folder = if cwd.is_empty() { folder } else { cwd };
+                let tab = Tab::new(&crate::model::fresh_id("tb"), "", pane);
+                let space = Space::new(&crate::model::fresh_id("sp"), &name, &folder, on.clone(), tab);
+                self.ws.add_space(space);
+                self.ws.active = self.ws.spaces.last().map(|s| s.id.clone());
+                self.save_document(on.or(machine));
+            }
+            Place::NewTab { space, name } => {
+                let tab = Tab::new(&crate::model::fresh_id("tb"), &name, pane);
+                let tab_id = tab.id.clone();
+                if let Some(space) = self.ws.space_by_id_mut(&space) {
+                    space.tabs.push(tab);
+                    space.active = Some(tab_id);
+                }
+                self.save_document(machine);
+            }
+            Place::Split { pane: target, axis } => {
+                if let Some(space) = self.ws.spaces.iter_mut().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&target).is_some()))
+                    && let Some(tab) = space.tabs.iter_mut().find(|t| t.root.get_pane(&target).is_some()) {
+                        let container = crate::model::fresh_id("s");
+                        let pane_id = pane.id.clone();
+                        tab.root.split(&target, axis, crate::layout::Node::Pane(pane), &container);
+                        tab.focused = Some(pane_id);
+                        tab.zoomed = None;
+                    }
+                self.save_document(machine);
+            }
+            Place::Keep { space } => {
+                // A kept sub-agent gets a tab on the space's machine, beside
+                // the space that was chosen.
+                let target = space.or_else(|| {
+                    self.ws
+                        .spaces
+                        .iter()
+                        .find(|s| s.machine.as_deref() == machine.as_deref())
+                        .map(|s| s.id.clone())
+                });
+                if let Some(space_id) = target
+                    && let Some(space) = self.ws.space_by_id_mut(&space_id)
+                {
+                    let tab = Tab::new(&crate::model::fresh_id("tb"), "", pane);
+                    let tab_id = tab.id.clone();
+                    space.tabs.push(tab);
+                    space.active = Some(tab_id);
+                    self.save_document(machine);
+                }
+            }
+        }
+    }
+
+    // ---- attention: seen and pinned --------------------------------------
+
+    /// Writes `herdr.seen=<turn>` for an agent a person is looking at, raising
+    /// it only (and setting it when missing), once per turn. This is what
+    /// turns "done" into "idle" on every client.
+    fn mark_seen(&mut self) {
+        let Some(address) = self.focused_address() else { return };
+        if !matches!(self.focus, Focus::Pane | Focus::Composer | Focus::Tabs) {
+            return;
+        }
+        let Some(t) = self.model.terminals.get(&address) else { return };
+        if !t.is_agent() || !t.live {
+            return;
+        }
+        let turn = t.turn;
+        let known = t.seen_turn();
+        let raise = known.is_none_or(|seen| turn > seen);
+        if !raise {
+            return;
+        }
+        if self.seen_owed.get(&address) == Some(&turn) {
+            return;
+        }
+        self.seen_owed.insert(address.clone(), turn);
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::Label);
+        self.core().call(tag, "terminal.label", json!({"terminal": address, "labels": {"herdr.seen": turn.to_string()}}));
+    }
+
+    /// Writes the `where` label (`space / tab`) each shown terminal is in, for
+    /// the core's picker and `hc ls`. Written only when it changes.
+    fn write_where(&mut self) {
+        let mut want: HashMap<String, String> = HashMap::new();
+        for space in &self.ws.spaces {
+            for tab in &space.tabs {
+                let place = format!("{} / {}", space.label(), tab.label(space));
+                for address in tab.addresses() {
+                    want.insert(address, place.clone());
+                }
+            }
+        }
+        for (address, place) in want {
+            if self.where_written.get(&address) == Some(&place) {
+                continue;
+            }
+            if !self.model.terminals.get(&address).is_some_and(|t| t.live) {
+                continue;
+            }
+            self.where_written.insert(address.clone(), place.clone());
+            let tag = self.core().new_tag();
+            self.pending.insert(tag, Pending::Label);
+            self.core().call(tag, "terminal.label", json!({"terminal": address, "labels": {"where": place}}));
+        }
+    }
+
     // ---- timers ----------------------------------------------------------
 
-    /// Work that happens on a clock: listing terminals, reading transcripts.
+    /// Work that happens on a clock: listing terminals, reading transcripts,
+    /// reading the shared document, writing labels.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         if self.core.is_none() {
@@ -635,9 +1314,17 @@ impl App {
             self.pending.insert(tag, Pending::Machines);
             self.core().call(tag, "machine.list", json!({}));
         }
-        if self.right == RightSide::Chat && self.last_chat.elapsed() > Duration::from_millis(700) {
+        self.poll_documents();
+        // Every pass: a new terminal is adopted at once, an agent being looked
+        // at is marked seen at once.
+        self.adopt_new_terminals();
+        self.mark_seen();
+        if self.last_docs.elapsed() > Duration::from_secs(3) {
+            self.write_where();
+        }
+        if self.right_side() == RightSide::Chat && self.last_chat.elapsed() > Duration::from_millis(700) {
             self.last_chat = Instant::now();
-            if let Some(address) = self.model.focused_address() {
+            if let Some(address) = self.focused_address() {
                 self.chat_blocks(&address);
                 changed = true;
             }
@@ -672,15 +1359,23 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.model.saved()) {
+        let mut saved = Saved::capture(&self.ws);
+        saved.versions = self
+            .versions
+            .iter()
+            .map(|(m, v)| (m.clone().unwrap_or_default(), *v))
+            .collect();
+        saved.theme = Some(self.theme.clone());
+        saved.sidebar = Some(self.sidebar_open);
+        saved.agents = Some(self.agents_open);
+        saved.sidebar_width = Some(self.sidebar_width);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, bytes);
         }
     }
 }
 
 impl Prompt {
-    /// The picked-out prefilled answer goes, the way a dialog clears one
-    /// before the next key lands.
     pub(crate) fn replace_selection(&mut self) {
         if self.select_all {
             self.text.clear();
@@ -741,7 +1436,6 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
             terminal.draw(|f| crate::ui::draw(f, &mut app))?;
             dirty = false;
         }
-        // A key, a resize or a mouse event for a moment; then the core's news.
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Key(key) => dirty |= app.key(key, None),

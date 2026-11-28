@@ -1,0 +1,281 @@
+//! The Files and Changes panels: the focused pane's folder, read through the
+//! core so a folder on another machine reads there (`file.read`,
+//! `machine.exec`). Pure parsing of what those calls give; the panel is a
+//! list of entries and a preview.
+//!
+//! Files are listed by a `machine.exec` of a small shell loop, so the same
+//! code reads a remote folder. A git status is one `machine.exec` of
+//! `git status --porcelain`; the diff is `git diff --stat` for the summary
+//! and `git diff` for a file.
+
+use serde_json::{Value, json};
+
+/// One row of the Files panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    /// A folder can be opened; a file shows its text.
+    pub dir: bool,
+    /// Under a folder opened from the root: its depth for the tree's indent.
+    pub depth: usize,
+}
+
+/// A folder's entries as the shell loop printed them: `d\0name\0f\0name\0…`.
+pub fn parse_listing(stdout: &str) -> Vec<Entry> {
+    let fields: Vec<&str> = stdout.split('\0').collect();
+    let mut out = Vec::new();
+    for pair in fields.chunks(2) {
+        if pair.len() < 2 {
+            break;
+        }
+        let (kind, name) = (pair[0], pair[1]);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Entry { name: name.to_string(), dir: kind == "d", depth: 0 });
+    }
+    out
+}
+
+/// The shell loop that lists a folder: folders first, `.git` left out, at most
+/// `LIMIT` entries, NUL-separated so a name with a newline survives.
+pub const LIST_SCRIPT: &str = r#"n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\0%s\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1""#;
+
+/// At most this many entries are listed.
+pub const LIMIT: usize = 500;
+
+/// The `machine.exec` call that lists `folder`, on `machine` (None: here).
+pub fn list_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    let mut params = json!({"argv": ["sh", "-c", LIST_SCRIPT, "files", folder]});
+    if let Some(machine) = machine {
+        params["on"] = json!(machine);
+    }
+    ("machine.exec", params)
+}
+
+/// The `machine.exec` call that reads `path`'s text, on `machine`.
+pub fn read_call(path: &str, machine: Option<&str>) -> (&'static str, Value) {
+    let mut params = json!({"path": path});
+    if let Some(machine) = machine {
+        params["on"] = json!(machine);
+    }
+    ("file.read", params)
+}
+
+/// One changed file, from `git status --porcelain`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// `M`, `A`, `D`, `R`, `?` ... as git wrote it.
+    pub status: String,
+    pub path: String,
+    /// A renamed file's old name.
+    pub was: Option<String>,
+    /// Additions and deletions, from `git diff --numstat` when known.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+impl Change {
+    /// The word the panel shows for the status.
+    pub fn word(&self) -> &'static str {
+        match self.status.chars().next().unwrap_or(' ') {
+            'M' => "modified",
+            'A' => "added",
+            'D' => "deleted",
+            'R' => "renamed",
+            'C' => "copied",
+            'U' => "conflict",
+            '?' => "untracked",
+            '!' => "ignored",
+            _ => "changed",
+        }
+    }
+
+    pub fn color_word(&self) -> &'static str {
+        match self.status.chars().next().unwrap_or(' ') {
+            'M' => "working",
+            'A' | '?' => "done",
+            'D' => "blocked",
+            'R' | 'C' => "accent",
+            _ => "muted",
+        }
+    }
+}
+
+/// `git status --porcelain=v1 -z` parsed: NUL-separated, a rename has its old
+/// and new names as two fields.
+pub fn parse_status(stdout: &str) -> Vec<Change> {
+    let mut out = Vec::new();
+    let fields: Vec<&str> = stdout.split('\0').filter(|f| !f.is_empty()).collect();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        if field.len() < 4 {
+            i += 1;
+            continue;
+        }
+        let status = field[..2].trim().to_string();
+        let path = field[3..].to_string();
+        let mut change = Change { status: status.clone(), path, was: None, added: None, removed: None };
+        if status.starts_with('R') || status.starts_with('C') {
+            i += 1;
+            if let Some(old) = fields.get(i) {
+                change.was = Some((*old).to_string());
+            }
+        }
+        out.push(change);
+        i += 1;
+    }
+    out
+}
+
+/// `git diff --numstat -z` folded into the status list, by new path.
+pub fn apply_numstat(changes: &mut [Change], stdout: &str) {
+    let fields: Vec<&str> = stdout.split('\0').filter(|f| !f.is_empty()).collect();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            i += 1;
+            continue;
+        };
+        // A rename's numstat has the old path as a further field.
+        let new_path = path.to_string();
+        if let Some(change) = changes.iter_mut().find(|c| c.path == new_path) {
+            change.added = added.parse().ok();
+            change.removed = removed.parse().ok();
+        }
+        i += 1;
+    }
+}
+
+/// The `machine.exec` call that runs `git` in `folder`, on `machine`.
+pub fn git_call(args: &[&str], folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    let mut argv = vec!["git".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let mut params = json!({"argv": argv, "cwd": folder});
+    if let Some(machine) = machine {
+        params["on"] = json!(machine);
+    }
+    ("machine.exec", params)
+}
+
+/// The `machine.exec` call that runs `git status` in `folder`.
+pub fn status_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    git_call(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], folder, machine)
+}
+
+/// The `machine.exec` call that runs `git diff --numstat` in `folder`.
+pub fn numstat_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    git_call(&["--no-optional-locks", "diff", "--numstat", "-z"], folder, machine)
+}
+
+/// The `machine.exec` call that shows one file's diff in `folder`.
+pub fn diff_call(path: &str, folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    git_call(&["--no-optional-locks", "diff", "--", path], folder, machine)
+}
+
+/// The `machine.exec` call that runs `git diff --stat` in `folder`.
+pub fn stat_call(folder: &str, machine: Option<&str>) -> (&'static str, Value) {
+    git_call(&["--no-optional-locks", "diff", "--stat"], folder, machine)
+}
+
+/// What an answer gives as text: a `machine.exec`'s base64 stdout, or a
+/// `file.read`'s text, which comes as it is.
+pub fn exec_text(result: &Value) -> String {
+    if let Some(plain) = result["text"].as_str() {
+        return plain.to_string();
+    }
+    let Some(encoded) = result["stdout"].as_str() else { return String::new() };
+    base64_decode(encoded).unwrap_or_default()
+}
+
+/// Whether the command it ran succeeded. A `file.read` has no code and is
+/// successful when it answered.
+pub fn exec_ok(result: &Value) -> bool {
+    match result.get("code") {
+        Some(Value::Null) => true,
+        Some(code) => code.as_i64() == Some(0),
+        None => true,
+    }
+}
+
+/// Base64, standard alphabet with padding.
+fn base64_decode(text: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        if byte == b'=' || byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value = ALPHABET.iter().position(|c| *c == byte)? as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_listing_splits_into_folders_and_files() {
+        let out = parse_listing("d\0src\0f\0README.md\0d\0tests\0");
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], Entry { name: "src".into(), dir: true, depth: 0 });
+        assert_eq!(out[1], Entry { name: "README.md".into(), dir: false, depth: 0 });
+        assert!(parse_listing("").is_empty());
+        // A name with a newline survives, since the fields are NUL-separated.
+        let out = parse_listing("f\0a\nb\0");
+        assert_eq!(out[0].name, "a\nb");
+    }
+
+    #[test]
+    fn a_git_status_gives_each_change_its_word() {
+        let changes = parse_status(" M src/main.rs\0?? notes.txt\0R  new.rs\0old.rs\0");
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].path, "src/main.rs");
+        assert_eq!(changes[0].word(), "modified");
+        assert_eq!(changes[1].word(), "untracked");
+        assert_eq!(changes[2].word(), "renamed");
+        assert_eq!(changes[2].was.as_deref(), Some("old.rs"));
+    }
+
+    #[test]
+    fn numstat_counts_land_on_their_files() {
+        let mut changes = parse_status(" M a.rs\0 M b.rs\0");
+        apply_numstat(&mut changes, "3\t1\ta.rs\0-\t-\tb.rs\0");
+        assert_eq!((changes[0].added, changes[0].removed), (Some(3), Some(1)));
+        assert_eq!(changes[1].added, None, "a binary file has no count");
+    }
+
+    #[test]
+    fn an_exec_answer_decodes_its_text() {
+        let result = json!({"code": 0, "stdout": "aGVsbG8="});
+        assert_eq!(exec_text(&result), "hello");
+        assert!(exec_ok(&result));
+        assert!(!exec_ok(&json!({"code": 1, "stdout": ""})));
+        // A file.read gives its text as it is, with no code.
+        let read = json!({"text": "line one\n", "first": 1, "last": 1, "lines": 1});
+        assert_eq!(exec_text(&read), "line one\n");
+        assert!(exec_ok(&read));
+    }
+
+    #[test]
+    fn the_listing_call_runs_on_the_right_machine() {
+        let (method, params) = list_call("/repo", Some("vps"));
+        assert_eq!(method, "machine.exec");
+        assert_eq!(params["on"], "vps");
+        assert_eq!(params["argv"][0], "sh");
+        let (_, here) = list_call("/repo", None);
+        assert!(here.get("on").is_none());
+    }
+}

@@ -152,6 +152,22 @@ impl View {
         self.dirty = true;
     }
 
+    /// Scrolls the viewport so a grid row (0 the live screen's top, negative
+    /// above it) is in view.
+    pub fn scroll_to_line(&mut self, line: i32) {
+        self.screen.scroll_to_line(line);
+        self.offset = self.screen.viewport_offset();
+        self.dirty = true;
+    }
+
+    /// Selects the whole screen and history; returns the range it marked.
+    pub fn select_all(&mut self) -> Option<((u16, u16), (u16, u16))> {
+        let range = self.screen.select_all();
+        self.offset = self.screen.viewport_offset();
+        self.dirty = true;
+        range
+    }
+
     /// Marks a selection in the frame; `None` clears it.
     pub fn select(&mut self, range: Option<((u16, u16), (u16, u16))>) {
         self.screen.set_selection(range);

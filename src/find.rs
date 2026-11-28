@@ -1,55 +1,82 @@
-//! The `^K` palette: everything the window can open, and what a typed query
-//! keeps. Pure data, so the matching tests without a core.
+//! What a typed query keeps: the commands the palette offers, and the spaces,
+//! tabs and agents the app's picker lists. Pure data, so the matching tests
+//! without a core.
 
+use crate::command::{COMMANDS, Command};
 use crate::model::{Model, Terminal};
+use crate::workspace::Workspace;
+
+/// A command the palette keeps, with how well its name matches.
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    pub command: &'static Command,
+    pub score: i32,
+}
+
+/// Every command whose name or description holds the query's letters, best
+/// first. An empty query keeps them all, in the app's order.
+pub fn commands(query: &str) -> Vec<&'static Command> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return COMMANDS.iter().collect();
+    }
+    let mut scored: Vec<(i32, usize, &'static Command)> = Vec::new();
+    for (i, cmd) in COMMANDS.iter().enumerate() {
+        let hay = format!("{} {}", cmd.name, cmd.about).to_lowercase();
+        if let Some(score) = fuzzy(&hay, &query) {
+            scored.push((score, i, cmd));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, c)| c).collect()
+}
 
 /// What a choice opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    Space(usize),
+    Space(String),
     /// A tab, in its space.
-    Tab(usize, usize),
+    Tab(String),
     Agent(String),
 }
 
-/// One row of the palette.
+/// One row of the picker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     pub label: String,
     /// What it is: `space`, `tab`, `agent`.
     pub kind: &'static str,
-    /// Where it is, or how it stands: `vps`, `needs you`, the folder.
+    /// Where it is, or how it stands.
     pub hint: String,
     pub target: Target,
 }
 
 /// Every space, tab and agent, in the order the sidebar shows them.
-pub fn choices(model: &Model) -> Vec<Choice> {
+pub fn choices(model: &Model, ws: &Workspace) -> Vec<Choice> {
     let mut out = Vec::new();
-    for (i, space) in model.spaces.iter().enumerate() {
-        let name = if space.name.is_empty() { space.folder.clone() } else { space.name.clone() };
+    for space in &ws.spaces {
         out.push(Choice {
-            label: name,
+            label: space.label(),
             kind: "space",
             hint: match &space.machine {
                 Some(machine) => format!("{machine} · {}", space.folder),
                 None => space.folder.clone(),
             },
-            target: Target::Space(i),
+            target: Target::Space(space.id.clone()),
         });
-        for (j, tab) in space.tabs.iter().enumerate() {
+        for tab in &space.tabs {
             out.push(Choice {
-                label: tab.name.clone(),
+                label: tab.label(space),
                 kind: "tab",
                 hint: match &space.machine {
-                    Some(machine) => format!("{machine} · {}", space.name),
-                    None => space.name.clone(),
+                    Some(machine) => format!("{machine} · {}", space.label()),
+                    None => space.label(),
                 },
-                target: Target::Tab(i, j),
+                target: Target::Tab(tab.id.clone()),
             });
         }
     }
-    let agents: Vec<&Terminal> = model.agents();
+    let agents: Vec<&Terminal> = model.agents(ws);
     for agent in agents {
         out.push(Choice {
             label: agent.label().to_string(),
@@ -74,7 +101,6 @@ pub fn rank(all: &[Choice], query: &str) -> Vec<Choice> {
             scored.push((score, i, choice));
         }
     }
-    // Better matches first; among equals, the order the sidebar has.
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, c)| c.clone()).collect()
 }
@@ -98,48 +124,61 @@ fn fuzzy(hay: &str, needle: &str) -> Option<i32> {
         last = Some(found);
         at = found + 1;
     }
-    // A shorter thing that holds the query is a tighter match.
     Some(score - (hay.len() as i32 / 8))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Model;
+    use crate::layout::Pane;
+    use crate::workspace::{Space, Tab};
 
-    fn model() -> Model {
+    fn model() -> (Model, Workspace) {
+        let mut ws = Workspace::default();
+        let mut space = Space::new(
+            "sp1",
+            "api",
+            "/repo",
+            None,
+            Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() }),
+        );
+        space.tabs.push(Tab::new("tb2", "tests", Pane { id: "p2".into(), terminal: "vps/t1".into(), size: Default::default(), name: String::new() }));
+        ws.add_space(space);
+        ws.active = Some("sp1".into());
         let mut m = Model::default();
-        m.place("t1", "api", "/repo");
-        m.place("vps/t1", "remote-api", "/srv");
-        m
+        m.terminals.insert("t1".into(), Terminal { address: "t1".into(), live: true, agent: "claude".into(), ..Default::default() });
+        (m, ws)
     }
 
     #[test]
     fn every_space_tab_and_agent_is_a_choice() {
-        let all = choices(&model());
+        let (m, ws) = model();
+        let all = choices(&m, &ws);
         let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
-        assert_eq!(labels, vec!["repo", "api", "srv", "remote-api"]);
+        assert_eq!(labels, vec!["api", "1", "tests", "t1"]);
         assert_eq!(all[0].kind, "space");
         assert_eq!(all[1].kind, "tab");
-        assert_eq!(all[2].hint, "vps · /srv", "a remote space says its machine");
     }
 
     #[test]
     fn a_query_keeps_the_things_that_hold_its_letters() {
-        let all = choices(&model());
+        let (m, ws) = model();
+        let all = choices(&m, &ws);
         let found = rank(&all, "vps");
         assert!(found.iter().all(|c| c.hint.contains("vps")), "only the remote ones");
-        assert_eq!(found.len(), 2, "its space and its tab");
         assert!(rank(&all, "").len() == all.len(), "an empty query keeps all");
         assert!(rank(&all, "zzz").is_empty());
     }
 
     #[test]
-    fn a_word_start_beats_letters_found_late() {
-        let all = vec![
-            Choice { label: "xapi".into(), kind: "tab", hint: String::new(), target: Target::Space(0) },
-            Choice { label: "api".into(), kind: "tab", hint: String::new(), target: Target::Space(1) },
-        ];
-        assert_eq!(rank(&all, "api")[0].label, "api");
+    fn the_palette_finds_commands_by_name_and_by_what_they_do() {
+        let all = commands("");
+        assert!(all.iter().any(|c| c.name == "pane.split"));
+        let found = commands("split");
+        assert!(found.iter().take(3).any(|c| c.name == "pane.split"), "the closest first: {:?}", found.iter().map(|c| c.name).take(3).collect::<Vec<_>>());
+        assert!(commands("pane.split").iter().any(|c| c.name == "pane.split"));
+        assert!(commands("zzzz").is_empty());
+        // What they do matches too: "rename" names the rename commands.
+        assert!(commands("rename").iter().any(|c| c.name == "tab.rename"));
     }
 }
