@@ -45,7 +45,14 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn from_record(v: &Value) -> Terminal {
-        let program = v["argv"][0].as_str().unwrap_or_default();
+        let argv: Vec<String> = v["argv"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        let program = crate::programs::unwrap_launch_argv(&argv)
+            .unwrap_or_else(|| argv.first().map(String::as_str).unwrap_or_default());
         let agent = v["status"]["app"]
             .as_str()
             .filter(|a| !a.is_empty())

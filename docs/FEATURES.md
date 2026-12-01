@@ -85,7 +85,7 @@ that needs the core to know something new is a core change, not one here.
 | 61 | `app.whats_new` | — | **desktop** (release notes after an update) |
 | 62 | `app.feedback` | message, from | **desktop** (sends to the vendor) |
 | 63 | `app.palette` | — | **done**, each command's key shown |
-| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the sidebar's footer too |
+| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the sidebar's footer and the window's menu too |
 | 65 | `app.check_updates` | — | **desktop** |
 | 66 | `app.update_core` | — | **desktop** (the core's own `hc update`) |
 | 67 | `app.reset` | — | **done**, with the reserved `ctrl-alt-shift-escape` |
@@ -95,6 +95,8 @@ that needs the core to know something new is a core change, not one here.
 | 71 | `app.zoom_reset` | — | **desktop** |
 | 72 | `app.update` | — | **desktop** |
 | 73 | `app.quit` | — | **done** |
+| — | `app.detach` | — | **done**, from the window's menu: the core keeps the programs, the window leaves (as `^Q`) |
+| — | `app.reload_config` | — | **done**, from the window's menu: `keys.json` and `settings.json` read again; a broken file keeps what was in force |
 | 74 | `app.hide` | — | **desktop** (macOS) |
 | 75 | `app.hide_others` | — | **desktop** (macOS) |
 | 76 | `app.show_all` | — | **desktop** (macOS) |
@@ -131,6 +133,8 @@ Commands this window adds because a terminal needs them (not in the app):
 | ctrl-shift-k | `mod.open:picker` | **done** as ^K (`app.picker`) |
 | ctrl-shift-p | `app.palette` | **done** (^P too) |
 | ctrl-, | `app.settings` | **done** |
+| (menu only) | `app.reload_config` | **done** from the window's menu; bind it in `keys.json` (e.g. `ctrl-shift-r`) to reach it by key |
+| (menu only) | `app.detach` | **done** from the window's menu; `^Q` does the same |
 | ctrl-shift-o / ctrl-shift-e | `pane.split:right` / `:down` | **done** |
 | ctrl-shift-w | `tab.close` | **done** |
 | ctrl-shift-x | `pane.close` | **done** |
@@ -191,8 +195,11 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 ### 4.1 Sidebar chrome (`workspace-chrome`)
 - Brand (logo + "Herdr"), search button (picker), sidebar toggle — **done**
   as a title band (`▤ Herdr`, then the agent count and `^P ^B`); the rail
-  (narrow) mode is **desktop** look. There is no Spaces/Agents tab: the
-  spaces and their agents share the one list, as the app's sidebar has them.
+  (narrow) mode is **desktop** look.
+- The sidebar is two stacked sections, as the app draws it: **spaces** on
+  top, the **agents** panel under them, split by a hairline. The spaces
+  section holds only space rows; its agents are the panel's, not rows under
+  it. `^B` walks the spaces; `→` steps into the agents panel, `←` back.
 - Footer: Settings, Add machine, update dot — **done** (`⚙ Settings`,
   `+ Add machine`; the update dot is **desktop**).
 - The app folds the sidebar to a rail by width; here `^B` hides it — **done**.
@@ -219,15 +226,15 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 
 ### 4.3 Agents (`agents` mod) — the list this window is judged by
 The app gives the agents their own block under the spaces, in the same
-sidebar. This window does the same: each space's agents are numbered rows
-under it, with no separate tab.
-- A row per agent: program glyph, its number in the space, name, the machine
-  for a remote agent, status mark, age. The app's per-program SVG icons are
+sidebar. This window does the same: the panel below the spaces lists every
+live agent the core reports, whether or not a space holds its pane.
+- A row per agent: program glyph, name, its space (and the machine for a
+  remote agent), status mark, age. The app's per-program SVG icons are
   **desktop** (image assets); a glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
-- Order inside a space: pinned first, then what needs you, then by when it
-  last changed. The band at the top counts the agents and how many need you.
+- Sections by what the agent needs: Needs you, Done, Working, Idle; pinned
+  agents first. The band at the top counts the agents and how many need you.
 - Pinned agents first; a pin/unpin button on hover — **done**.
 - Sub-agents: a tree under the parent with ├/└ lines and depth, the fold
   chevron (folded: the count, colored by the most urgent child); a parent
@@ -235,9 +242,9 @@ under it, with no separate tab.
   (one with a pane) shows once, in the tree, unless pinned — **done**.
 - Click a row: focus its pane, or peek a terminal with no pane — **done**.
 - Empty state: "no agent status yet" — **done**.
-- The app's separate **Priority** / **Grouped by space** sort is **not here**:
-  with each agent under its space, grouping by space is the only order that
-  reads; the one list still orders by urgency inside each space.
+- **Priority** / **Grouped by space** sort, from the header's `⇅` button —
+  **done**. Grouped puts an agent with no space under its own "No space"
+  group, so a pane closed by hand still shows somewhere.
 
 ### 4.4 Tabs (`tabs` mod)
 - A pill per tab: program icon, name, spinner/dot, `Z` when zoomed, `×` on
@@ -287,8 +294,10 @@ under it, with no separate tab.
 - Tab: Rename, New tab, Close — **done**.
 - Space: Rename, New worktree, Open worktree, Remove worktree, Close —
   **done**.
-- Window: New space, Keybinds, Theme graphite / ink / moss / atom-one-dark —
-  **done**.
+- Window: the app's global menu — Settings, Keybinds, Reload config,
+  Detach — then New space and Theme graphite / ink / moss / atom-one-dark —
+  **done**, in that order. Reload config rereads `keys.json` and
+  `settings.json`; Detach leaves the core running and quits, as `^Q`.
 
 ### 4.10 Files panel (`files` mod)
 - A lazy tree of the focused pane's folder, read on its machine; folders

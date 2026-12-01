@@ -47,11 +47,20 @@ pub fn decode_header(h: &[u8; HEADER]) -> Result<(u32, u8, usize), String> {
 #[derive(Debug, Clone, Default)]
 pub struct RpcError {
     pub message: String,
+    pub kind: Option<String>,
 }
 
 impl RpcError {
     pub fn from_json(v: &Value) -> RpcError {
-        RpcError { message: v["message"].as_str().unwrap_or_default().into() }
+        RpcError {
+            message: v["message"].as_str().unwrap_or_default().into(),
+            kind: v["data"]["kind"].as_str().map(Into::into),
+        }
+    }
+
+    /// The core's own word that a terminal (or other named thing) is gone.
+    pub fn is_not_found(&self) -> bool {
+        self.kind.as_deref() == Some("not_found") || self.message.starts_with("no terminal ")
     }
 }
 
@@ -152,7 +161,7 @@ impl Core {
         self.pending.lock().unwrap().insert(tag, tx);
         self.call(tag, method, params);
         rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| RpcError { message: format!("{method} did not answer") })?
+            .map_err(|_| RpcError { message: format!("{method} did not answer"), kind: None })?
     }
 
     pub fn new_tag(&self) -> u64 {
@@ -258,5 +267,25 @@ mod tests {
         let mut header = [0u8; HEADER];
         header[5..9].copy_from_slice(&(MAX_PAYLOAD as u32 + 1).to_le_bytes());
         assert!(decode_header(&header).is_err());
+    }
+
+    #[test]
+    fn rpc_error_parses_kind_and_detects_not_found() {
+        let err = RpcError::from_json(&json!({
+            "message": "no terminal \"t26\"",
+            "data": {"kind": "not_found"}
+        }));
+        assert_eq!(err.message, "no terminal \"t26\"");
+        assert_eq!(err.kind.as_deref(), Some("not_found"));
+        assert!(err.is_not_found());
+
+        let msg_only = RpcError { message: "no terminal \"t9\"".into(), kind: None };
+        assert!(msg_only.is_not_found());
+
+        let other = RpcError::from_json(&json!({
+            "message": "permission denied",
+            "data": {"kind": "denied"}
+        }));
+        assert!(!other.is_not_found());
     }
 }

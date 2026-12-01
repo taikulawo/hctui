@@ -12,19 +12,25 @@ use crate::command::Action;
 
 /// Where the files live: `$XDG_CONFIG_HOME/herdr-tui`, else `~/.config/herdr-tui`.
 pub fn home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("HERDR_TUI_HOME") {
+    home_in(&std::env::vars_os().collect::<Vec<_>>())
+}
+
+/// `home`, read from a given environment: the one the window was connected
+/// with, so a test's scratch home keeps its files apart from the machine's.
+pub fn home_in(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
+    let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    if let Some(dir) = var("HERDR_TUI_HOME") {
         return Some(PathBuf::from(dir));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-    })?;
+    let base =
+        var("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("herdr-tui"))
 }
 
 /// `keys.json`: sections of `key -> action`, the way the app writes it.
 /// `global` works everywhere; `terminal` only while a terminal has the keys,
 /// and wins over `global` there.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Keys {
     pub global: BTreeMap<String, Binding>,
@@ -37,7 +43,11 @@ pub struct Keys {
 #[serde(untagged)]
 pub enum Binding {
     Text(String),
-    Object { command: String, #[serde(default)] args: BTreeMap<String, serde_json::Value> },
+    Object {
+        command: String,
+        #[serde(default)]
+        args: BTreeMap<String, serde_json::Value>,
+    },
 }
 
 impl Keys {
@@ -157,6 +167,12 @@ impl Config {
         }
     }
 
+    /// Whether `file` (`keys.json`, `settings.json`) read cleanly. A broken
+    /// file is named by its error, and what was in force stays.
+    pub fn loaded(&self, file: &str) -> bool {
+        !self.errors.iter().any(|e| e.starts_with(file))
+    }
+
     /// Writes a default `keys.json` and `settings.json` when there are none,
     /// so a person can find and change them, as the app installs its own.
     pub fn install_if_missing(dir: &Path) {
@@ -192,6 +208,7 @@ pub const DEFAULT_KEYS: &str = r#"{
     "ctrl-shift-f": "terminal.search",
     "ctrl-shift-p": "app.palette",
     "ctrl-,": "app.settings",
+    "ctrl-shift-r": "app.reload_config",
     "ctrl-pageup": "tab.prev",
     "ctrl-pagedown": "tab.next",
     "ctrl-shift-pageup": "space.prev",
@@ -258,7 +275,11 @@ mod tests {
     #[test]
     fn a_key_file_binds_commands_in_the_apps_format() {
         let dir = temp("keys");
-        std::fs::write(dir.join("keys.json"), r#"{"global":{"ctrl-shift-l":"tab.new"},"terminal":{"ctrl-shift-l":"pane.split:right"}}"#).unwrap();
+        std::fs::write(
+            dir.join("keys.json"),
+            r#"{"global":{"ctrl-shift-l":"tab.new"},"terminal":{"ctrl-shift-l":"pane.split:right"}}"#,
+        )
+        .unwrap();
         let config = Config::load_from(&dir);
         assert!(config.errors.is_empty());
         // In a terminal the terminal section wins.

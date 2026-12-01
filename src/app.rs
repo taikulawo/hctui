@@ -79,6 +79,10 @@ pub enum Hit {
     CloseTab(String),
     /// An agent's pin button, drawn while the pointer is over its row.
     PinAgent(String),
+    /// The agents panel's sort button: cycles priority / grouped by space.
+    AgentsSort,
+    /// A group's fold chevron in the agents panel.
+    FoldGroup(String),
     /// A machine's header: show or hide its spaces.
     MachineHeader(Option<String>),
     /// The `quit` button at the status line's right end.
@@ -115,6 +119,16 @@ pub enum Hit {
     /// A click on the peek's "go to" button, when the terminal has a pane.
     PeekGo,
     PeekClose,
+    /// The `? help` hint on the status line.
+    Help,
+    /// A section tab in the settings sheet.
+    SettingsTab(String),
+    /// A theme choice in the settings sheet.
+    SettingsTheme(String),
+    /// The sounds toggle in the settings sheet.
+    SettingsSounds,
+    /// The reload-config button in the settings sheet.
+    SettingsReload,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -145,8 +159,14 @@ pub(crate) enum Pending {
     },
     List,
     Machines,
-    /// A label write: seen or pinned.
-    Label,
+    /// A label write: seen, pinned, where or right-click.
+    Label {
+        address: String,
+    },
+    /// Ending a terminal when its pane/tab/space closes or on `terminal.kill`.
+    Kill {
+        address: String,
+    },
     /// The Files panel's listing, for a folder.
     Listing {
         path: String,
@@ -302,9 +322,7 @@ impl NewMenu {
     pub fn action(&self, pick: usize) -> Option<Action> {
         match self.rows().into_iter().nth(pick)? {
             NewRow::Terminal => Some(Action::new("tab.new").with("argv", serde_json::json!([]))),
-            NewRow::Agent(agent, _) => {
-                Some(Action::new("tab.new").with("argv", serde_json::json!(agent.run)))
-            }
+            NewRow::Agent(agent, _) => Some(Action::new("tab.new").with("argv", serde_json::json!(agent.run))),
             NewRow::NewSpace => Some(Action::new("space.new")),
             NewRow::NewWorktree => Some(Action::new("worktree.new")),
             NewRow::OpenWorktree => Some(Action::new("worktree.open")),
@@ -466,6 +484,16 @@ pub struct App {
     pub sides: HashMap<String, RightSide>,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
+    /// When the current notice appeared, so transient notices clear cleanly.
+    notice_at: Option<Instant>,
+    /// The bounding rect of the topmost open overlay, so clicking outside it
+    /// dismisses the overlay.
+    pub overlay_rect: Option<Rect>,
+    /// Whether at least one `terminal.list` snapshot has been received.
+    pub listed: bool,
+    /// Terminals freshly started by this screen, protected briefly from being
+    /// pruned before the core's list includes them.
+    born: HashMap<String, Instant>,
     /// The shown space's folder's git branch, when it is in a repo.
     pub branch: Option<String>,
     /// Each space's folder's branch, by space id, for the row's tail.
@@ -528,14 +556,27 @@ pub struct App {
     pub theme: String,
     /// The person's `keys.json`: what each key does.
     pub keys: crate::config::Keys,
+    /// Where `keys.json` and `settings.json` live: the environment the window
+    /// was connected with, so a test's scratch home stays apart from the
+    /// machine's.
+    pub config_home: Option<std::path::PathBuf>,
+    /// The `HOME` from the environment this window connected with, so
+    /// transcript discovery stays inside a test's scratch home.
+    pub home: Option<std::path::PathBuf>,
     /// The parts of the window that can be hidden.
     pub sidebar_open: bool,
     pub agents_open: bool,
     pub sidebar_width: u16,
     /// The machines whose sidebar group is folded.
     pub folded: std::collections::BTreeSet<String>,
+    /// How the agents panel groups its rows: priority sections, or by space.
+    pub agents_sort: crate::agents::Sort,
+    /// The groups and agents folded in the agents panel, by `agents::Line` key.
+    pub folded_agents_list: std::collections::BTreeSet<String>,
     /// The row with the pointer, for the pin button that shows on hover.
     pub agents_hover: Option<String>,
+    /// The agents panel's rows as last drawn, top to bottom: what ↑↓ walk.
+    pub agents_rows: Vec<Hit>,
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
@@ -596,6 +637,10 @@ impl App {
             show_tools: false,
             sides: HashMap::new(),
             notice: None,
+            notice_at: None,
+            overlay_rect: None,
+            listed: false,
+            born: HashMap::new(),
             branch: None,
             space_branches: std::collections::BTreeMap::new(),
             branch_turn: 0,
@@ -627,11 +672,16 @@ impl App {
             write_again: BTreeMap::new(),
             theme: "graphite".into(),
             keys: crate::config::Keys::default(),
+            config_home: None,
+            home: None,
             sidebar_open: true,
             agents_open: true,
             sidebar_width: 30,
             folded: std::collections::BTreeSet::new(),
+            agents_sort: crate::agents::Sort::Priority,
+            folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
+            agents_rows: Vec::new(),
             sidebar_scroll: 0,
             ssh_config: None,
             recent_spaces: Vec::new(),
@@ -652,8 +702,37 @@ impl App {
         tx: std::sync::mpsc::Sender<Msg>,
         env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Result<(), String> {
+        // The same environment the core runs in names this screen's files, so
+        // a test's scratch home keeps its `keys.json`/`settings.json` apart
+        // from the machine's.
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = env.into_iter().collect();
+        self.config_home = crate::config::home_in(&env);
+        self.home = env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| std::path::PathBuf::from(v));
         self.core = Some(Core::connect_with(tx, env)?);
         Ok(())
+    }
+
+    /// Reads the person's files and puts what they say into the window. The
+    /// theme and the parts of the window show only when the file that holds
+    /// them (`settings.json`) read; a key file that read cleanly replaces the
+    /// keys even if the settings file did not.
+    fn apply_config(&mut self, config: crate::config::Config) -> crate::config::Config {
+        if config.loaded("keys.json") {
+            self.keys = config.keys.clone();
+        }
+        if config.loaded("settings.json") {
+            if let Some(theme) = config.settings.theme.clone()
+                && crate::theme::by_name(&theme).is_some()
+            {
+                self.theme = theme;
+            }
+            self.sidebar_open = config.settings.sidebar.unwrap_or(true);
+            self.agents_open = config.settings.agents.unwrap_or(true);
+            self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
+            self.sounds = config.settings.sounds.unwrap_or(true);
+            self.worktree_dir = config.settings.worktrees.as_ref().and_then(|w| w.directory.clone());
+        }
+        config
     }
 
     /// Loads the terminals, the machines and their documents, then this
@@ -661,35 +740,29 @@ impl App {
     pub fn start(&mut self) {
         // The person's own files: installed with defaults when missing, so
         // they can be found and changed.
-        let config = match crate::config::home() {
+        let config = match self.config_home.clone().or_else(crate::config::home) {
             Some(dir) => {
                 crate::config::Config::install_if_missing(&dir);
                 crate::config::Config::load_from(&dir)
             }
             None => crate::config::Config::default(),
         };
-        self.keys = config.keys;
-        if let Some(theme) = config.settings.theme.clone()
-            && crate::theme::by_name(&theme).is_some()
-        {
-            self.theme = theme;
-        }
-        self.sidebar_open = config.settings.sidebar.unwrap_or(true);
-        self.agents_open = config.settings.agents.unwrap_or(true);
-        self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
-        self.sounds = config.settings.sounds.unwrap_or(true);
-        self.worktree_dir = config.settings.worktrees.as_ref().and_then(|w| w.directory.clone());
+        let config = self.apply_config(config);
         if let Some(error) = config.errors.first() {
             self.notice = Some(format!("{error} (the defaults are in use)"));
         }
         let saved = self.load_saved();
-        match self.core().call_sync("terminal.list", json!({"all": false})) {
+        let listed = match self.core().call_sync("terminal.list", json!({"all": false})) {
             Ok(list) => {
-                self.absorb_list(&list);
                 self.absorb_machines(&list["machines"]);
+                self.absorb_list(&list);
+                true
             }
-            Err(e) => self.notice = Some(format!("cannot list terminals: {}", e.message)),
-        }
+            Err(e) => {
+                self.notice = Some(format!("cannot list terminals: {}", e.message));
+                false
+            }
+        };
         if let Ok(list) = self.core().call_sync("machine.list", json!({})) {
             self.absorb_machines(&list["machines"]);
         }
@@ -712,16 +785,56 @@ impl App {
             self.theme = saved.theme.unwrap_or_else(|| self.theme.clone());
             self.sidebar_open = saved.sidebar.unwrap_or(true);
             self.agents_open = saved.agents.unwrap_or(true);
+            if let Some(sort) = saved.agents_sort.as_deref().and_then(crate::agents::Sort::from_id) {
+                self.agents_sort = sort;
+            }
             self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
             self.space_panels = saved.panels;
         }
         // Spaces in the document whose terminals are gone are not shown.
+        self.listed = listed;
+        if listed {
+            self.prune_dead_panes();
+            self.prune_unknown_panes();
+        }
         self.prune_views();
         self.attach_all();
         self.subscribe();
         // A coding agent opens on its chat, whose box takes the keys.
         if self.focused_terminal().is_some_and(Terminal::is_agent) {
             self.focus = Focus::Composer;
+        }
+    }
+
+    /// Shows a transient message on the status line.
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some(msg.into());
+        self.notice_at = Some(Instant::now());
+    }
+
+    /// Reconciles a terminal the core says no longer exists (`not_found`):
+    /// marks it dead, drops any pane still naming it, and saves the document.
+    pub(crate) fn mark_terminal_gone(&mut self, address: &str) {
+        if let Some(t) = self.model.terminals.get_mut(address) {
+            t.live = false;
+        }
+        self.closing.remove(address);
+        self.born.remove(address);
+        let mut panes: Vec<(String, Option<String>)> = Vec::new();
+        for space in &self.ws.spaces {
+            for tab in &space.tabs {
+                for pane in tab.root.panes() {
+                    if pane.terminal == address {
+                        panes.push((pane.id.clone(), space.machine.clone()));
+                    }
+                }
+            }
+        }
+        for (pane, machine) in panes {
+            self.ws.remove_pane(&pane);
+            if self.core.is_some() {
+                self.save_document(machine);
+            }
         }
     }
 
@@ -753,9 +866,35 @@ impl App {
     }
 
     fn absorb_list(&mut self, list: &Value) {
-        for record in list["terminals"].as_array().into_iter().flatten() {
+        let Some(records) = list["terminals"].as_array() else { return };
+        let mut seen = std::collections::HashSet::with_capacity(records.len());
+        for record in records {
             let t = Terminal::from_record(record);
+            seen.insert(t.address.clone());
+            self.born.remove(&t.address);
             self.model.terminals.insert(t.address.clone(), t);
+        }
+        // Any terminal previously marked live on a reachable machine that is
+        // absent from a full `terminal.list` snapshot has already ended/reaped.
+        let now = Instant::now();
+        self.born.retain(|_, when| now.duration_since(*when) < Duration::from_secs(5));
+        let vanished: Vec<String> = self
+            .model
+            .terminals
+            .iter()
+            .filter(|(addr, t)| {
+                if !t.live || seen.contains(*addr) || self.born.contains_key(*addr) {
+                    return false;
+                }
+                let machine = t.machine();
+                machine.is_none() || self.model.machine(machine).is_some_and(Machine::connected)
+            })
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for addr in vanished {
+            if let Some(t) = self.model.terminals.get_mut(&addr) {
+                t.live = false;
+            }
         }
     }
 
@@ -792,7 +931,11 @@ impl App {
 
     /// Drops the views and chats of terminals that are gone.
     fn prune_views(&mut self) {
-        let live: Vec<String> = self.ws.addresses();
+        let mut live: Vec<String> = self.ws.addresses();
+        live.extend(self.showing.values().cloned());
+        if let Some(peek) = &self.peek {
+            live.push(peek.address.clone());
+        }
         self.views.retain(|a, _| live.contains(a));
         self.chats.retain(|a, _| live.contains(a));
     }
@@ -824,36 +967,95 @@ impl App {
         view
     }
 
+    /// Observed error detail for a terminal: the core's status message (when
+    /// error/blocked) and any error line currently drawn on its screen.
+    fn terminal_error(&mut self, address: &str, include_status_msg: bool) -> Option<String> {
+        let status_msg = if include_status_msg {
+            self.model
+                .terminals
+                .get(address)
+                .map(|t| t.message.trim().to_string())
+                .filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        let screen_err = self.views.get_mut(address).and_then(|view| {
+            let screen = view.frame().lines().join("\n");
+            chat::failure(&screen)
+        });
+        match (status_msg, screen_err) {
+            (Some(msg), Some(err)) => {
+                let m = msg.to_lowercase();
+                let e = err.to_lowercase();
+                if e.contains(&m) {
+                    Some(err)
+                } else if m.contains(&e) {
+                    Some(msg)
+                } else {
+                    Some(format!("{msg}\n{err}"))
+                }
+            }
+            (None, Some(err)) => Some(err),
+            (Some(msg), None) => Some(msg),
+            (None, None) => None,
+        }
+    }
+
+    /// Observed interactive confirmation / review / approval prompt currently
+    /// shown on the terminal's live screen.
+    fn terminal_prompt(&mut self, address: &str, blocked: bool) -> Option<String> {
+        self.views.get_mut(address).and_then(|view| {
+            let screen = view.frame().lines().join("\n");
+            chat::pending_prompt(&screen, blocked)
+        })
+    }
+
     /// Why the chat has nothing to draw, when it has nothing: None once there
     /// is a transcript with a turn in it.
     pub fn chat_missing(&mut self, address: &str) -> Option<chat::Missing> {
-        let (agent, cwd) = {
+        let (agent, cwd, state) = {
             let t = self.model.terminals.get(address)?;
-            (t.agent.clone(), t.cwd.clone())
+            (t.agent.clone(), t.cwd.clone(), t.state.clone())
         };
         if let Some(transcript) = self.chats.get(address)
             && !transcript.blocks.is_empty()
         {
             return None;
         }
-        // What the program printed that reads as an error: the reason a chat
-        // is empty is usually on the terminal, not in a file.
-        if let Some(view) = self.views.get_mut(address) {
-            let screen = view.frame().lines().join("\n");
-            if let Some(failure) = chat::failure(&screen) {
-                return Some(chat::Missing::Failed { what: failure });
-            }
+        let needs_you = matches!(state.as_str(), "error" | "blocked");
+        // An interactive confirmation/trust prompt on screen (for example
+        // Codex's "Hooks need review" right after launch) is why the chat has
+        // no turns yet — show it instead of an empty pane.
+        if state != "error"
+            && let Some(prompt) = self.terminal_prompt(address, state == "blocked")
+        {
+            return Some(chat::Missing::Prompt { what: prompt });
         }
-        Some(chat::Transcript::missing(&agent, &cwd))
+        // What the program printed (or reported via status) that reads as an
+        // error: the reason a chat is empty is usually on the terminal, not in
+        // a file.
+        if let Some(failure) = self.terminal_error(address, needs_you) {
+            return Some(chat::Missing::Failed { what: failure });
+        }
+        let missing = match &self.home {
+            Some(home) => chat::Transcript::missing_with(&agent, &cwd, home),
+            None => chat::Transcript::missing(&agent, &cwd),
+        };
+        Some(missing)
     }
 
     pub fn chat_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
         let Some(t) = self.model.terminals.get(address) else {
             return Vec::new();
         };
-        let (agent, cwd) = (t.agent.clone(), t.cwd.clone());
+        let (agent, cwd, state, blocked_for, status_ms) =
+            (t.agent.clone(), t.cwd.clone(), t.state.clone(), t.blocked_for.clone(), t.status_ms);
         if !self.chats.contains_key(address) {
-            match Transcript::find(&agent, &cwd) {
+            let found = match &self.home {
+                Some(home) => Transcript::find_with(&agent, &cwd, home),
+                None => Transcript::find(&agent, &cwd),
+            };
+            match found {
                 Some(t) => {
                     self.chats.insert(address.into(), t);
                 }
@@ -864,19 +1066,56 @@ impl App {
         let look = self.last_refind.get(address).is_none_or(|at| at.elapsed() > Duration::from_secs(2));
         if look {
             self.last_refind.insert(address.into(), Instant::now());
+            let home = self.home.clone();
             if let Some(transcript) = self.chats.get_mut(address) {
-                transcript.refind(&agent, &cwd);
+                match &home {
+                    Some(home) => {
+                        transcript.refind_with(&agent, &cwd, home);
+                    }
+                    None => {
+                        transcript.refind(&agent, &cwd);
+                    }
+                }
             }
         }
         let transcript = self.chats.get_mut(address).expect("just found");
         transcript.poll();
         let mut blocks = if self.show_tools { transcript.blocks.clone() } else { chat::blocks(&transcript.blocks) };
-        // A finished turn gets its time, as the app stamps it.
-        if let Some(t) = self.model.terminals.get(address)
-            && t.state != "working"
-            && t.status_ms > 0
-        {
-            blocks.push(ChatBlock::Time(chat::clock(t.status_ms)));
+        // Surface an active confirmation prompt, error, or block on screen even
+        // when earlier turns (or a prior session in the same folder) exist.
+        let needs_you = matches!(state.as_str(), "error" | "blocked");
+        let unanswered_user = state != "working" && matches!(blocks.last(), Some(ChatBlock::User(_)));
+        if !blocks.is_empty() && state != "working" {
+            if state != "error"
+                && let Some(prompt) = self.terminal_prompt(address, state == "blocked")
+            {
+                blocks.push(ChatBlock::Prompt(prompt));
+            } else if needs_you || unanswered_user {
+                if let Some(err) = self.terminal_error(address, needs_you) {
+                    let norm = |s: &str| s.trim().trim_start_matches('■').trim().to_lowercase();
+                    let dup = matches!(blocks.last(), Some(ChatBlock::Error(prev)) if {
+                        let p = norm(prev);
+                        let e = norm(&err);
+                        p == e || p.contains(&e) || e.contains(&p)
+                    });
+                    if !dup {
+                        blocks.push(ChatBlock::Error(err));
+                    }
+                } else if needs_you && !matches!(blocks.last(), Some(ChatBlock::Error(_))) {
+                    let fallback = match blocked_for.as_deref() {
+                        Some(kind) => format!("Needs you ({kind}) · ^T to open terminal"),
+                        None if state == "error" => "Agent reported an error · ^T to open terminal".into(),
+                        None => "Needs you · ^T to open terminal".into(),
+                    };
+                    blocks.push(ChatBlock::Error(fallback));
+                }
+            }
+        }
+        // A finished turn gets its time, as the app stamps it. Only stamp when
+        // there is content, so an empty transcript still falls through to
+        // `chat_missing` (which reports startup/screen errors).
+        if !blocks.is_empty() && state != "working" && status_ms > 0 {
+            blocks.push(ChatBlock::Time(chat::clock(status_ms)));
         }
         blocks
     }
@@ -937,36 +1176,15 @@ impl App {
         self.focused_address()
     }
 
-    /// The agents list as it is drawn: the sort, the folded groups, the trees.
-    /// A space's agents as its row's numbered list: parents only, most urgent
-    /// first, a kept sub-agent under its parent unless pinned.
-    pub fn space_agents(&self, space: &crate::workspace::Space) -> Vec<&Terminal> {
-        if !self.agents_open {
-            return Vec::new();
-        }
-        let listed: Vec<&Terminal> = space
-            .tabs
-            .iter()
-            .flat_map(|tab| tab.addresses())
-            .filter_map(|a| self.model.terminals.get(&a))
-            .filter(|t| t.is_agent())
-            .collect();
-        let nested: std::collections::BTreeSet<String> = listed
-            .iter()
-            .flat_map(|a| self.model.children(&a.address).into_iter().map(|(k, _)| k.address.clone()))
-            .collect();
-        let mut agents: Vec<&Terminal> = listed.into_iter().filter(|t| t.pinned() || !nested.contains(&t.address)).collect();
-        let urgency = |a: &Terminal| {
-            self.model.children(&a.address).iter().map(|(k, _)| k.kid_priority()).fold(a.priority(), u8::max)
-        };
-        agents.sort_by_key(|t| (!t.pinned(), std::cmp::Reverse(urgency(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms))));
-        agents
-    }
-
     /// Every agent, in the order the sidebar numbers them across spaces:
     /// pinned first, then by urgency. ↑↓ and `agent.next`/`prev` walk it.
     pub fn agent_order(&self) -> Vec<String> {
-        crate::agents::order(&self.model, &self.ws)
+        self.agents_list().order
+    }
+
+    /// The agents panel as it is drawn: the sort, the folded groups, the trees.
+    pub fn agents_list(&self) -> crate::agents::List {
+        crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list, &self.folded_agents)
     }
 
     /// The side (terminal or chat) the shown terminal is on.
@@ -1047,7 +1265,9 @@ impl App {
                             t.labels = data["labels"]
                                 .as_object()
                                 .map(|m| {
-                                    m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()
+                                    m.iter()
+                                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                                        .collect()
                                 })
                                 .unwrap_or_default();
                         }
@@ -1167,8 +1387,12 @@ impl App {
                         true
                     }
                     Err(e) => {
-                        self.notice = Some(format!("cannot show {address}: {}", e.message));
-                        view.ended = Some(e.message);
+                        view.ended = Some(e.message.clone());
+                        if e.is_not_found() {
+                            self.mark_terminal_gone(&address);
+                        } else {
+                            self.set_notice(format!("cannot show {address}: {}", e.message));
+                        }
                         true
                     }
                 }
@@ -1178,6 +1402,7 @@ impl App {
                     let t = Terminal::from_record(&v);
                     let address = t.address.clone();
                     if !address.is_empty() {
+                        self.born.insert(address.clone(), Instant::now());
                         self.model.terminals.insert(address.clone(), t);
                         self.place_new(&address, &place);
                         self.attach(&address);
@@ -1194,7 +1419,7 @@ impl App {
                     true
                 }
                 Err(e) => {
-                    self.notice = Some(format!("cannot start it: {}", e.message));
+                    self.set_notice(format!("cannot start it: {}", e.message));
                     true
                 }
             },
@@ -1203,19 +1428,23 @@ impl App {
                     Ok(v) => {
                         let name = v["name"].as_str().unwrap_or_default().to_string();
                         let state = v["state"].as_str().unwrap_or_default().to_string();
-                        self.notice = Some(format!("added {name} ({state})"));
+                        self.set_notice(format!("added {name} ({state})"));
                         self.last_machines = Instant::now() - Duration::from_secs(11);
                     }
-                    Err(e) => self.notice = Some(format!("cannot add it: {}", e.message)),
+                    Err(e) => self.set_notice(format!("cannot add it: {}", e.message)),
                 }
                 true
             }
             Some(Pending::List) => {
                 if let Ok(list) = result {
-                    self.absorb_list(&list);
+                    self.listed = true;
                     self.absorb_machines(&list["machines"]);
+                    self.absorb_list(&list);
+                    // A pane whose terminal this list doesn't name is gone.
+                    self.prune_dead_panes();
+                    self.prune_unknown_panes();
                 }
-                false
+                true
             }
             Some(Pending::Machines) => {
                 if let Ok(list) = result {
@@ -1254,9 +1483,25 @@ impl App {
                 }
                 true
             }
-            Some(Pending::Label) => {
+            Some(Pending::Label { address }) => {
                 if let Err(e) = result {
-                    self.notice = Some(format!("the label did not save: {}", e.message));
+                    if e.is_not_found() {
+                        self.mark_terminal_gone(&address);
+                    } else {
+                        self.set_notice(format!("the label did not save: {}", e.message));
+                    }
+                    return true;
+                }
+                false
+            }
+            Some(Pending::Kill { address }) => {
+                if let Err(e) = result {
+                    if e.is_not_found() {
+                        self.mark_terminal_gone(&address);
+                    } else {
+                        self.set_notice(e.message);
+                    }
+                    return true;
                 }
                 false
             }
@@ -1334,18 +1579,15 @@ impl App {
                     self.notice = Some(format!("git add failed: {}", crate::files::exec_text(result).trim()));
                     return true;
                 }
-                self.exec(
-                    json!(["git", "commit", "-m", message]),
-                    &folder,
-                    machine.as_deref(),
-                    Pending::Commit,
-                );
+                self.exec(json!(["git", "commit", "-m", message]), &folder, machine.as_deref(), Pending::Commit);
                 true
             }
             Some(Pending::Commit) => {
                 match &result {
                     Ok(result) if result["code"].as_i64() == Some(0) => self.notice = Some("committed".into()),
-                    Ok(result) => self.notice = Some(format!("commit failed: {}", crate::files::exec_text(result).trim())),
+                    Ok(result) => {
+                        self.notice = Some(format!("commit failed: {}", crate::files::exec_text(result).trim()))
+                    }
                     Err(e) => self.notice = Some(format!("commit failed: {}", e.message)),
                 }
                 // Read the changes again, whatever happened.
@@ -1384,7 +1626,13 @@ impl App {
                         crate::worktree::exists_argv(&folder, &branch),
                         &folder,
                         machine.as_deref(),
-                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: false },
+                        Pending::WorktreeBranch {
+                            folder: folder.clone(),
+                            machine: machine.clone(),
+                            path,
+                            branch,
+                            exists: false,
+                        },
                     );
                     return true;
                 } else if !exists && result["code"].as_i64() != Some(0) {
@@ -1393,7 +1641,13 @@ impl App {
                         crate::worktree::add_argv(&folder, &path, &branch, false),
                         &folder,
                         machine.as_deref(),
-                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: true },
+                        Pending::WorktreeBranch {
+                            folder: folder.clone(),
+                            machine: machine.clone(),
+                            path,
+                            branch,
+                            exists: true,
+                        },
                     );
                     return true;
                 } else if !exists {
@@ -1402,13 +1656,24 @@ impl App {
                         crate::worktree::add_argv(&folder, &path, &branch, true),
                         &folder,
                         machine.as_deref(),
-                        Pending::WorktreeBranch { folder: folder.clone(), machine: machine.clone(), path, branch, exists: true },
+                        Pending::WorktreeBranch {
+                            folder: folder.clone(),
+                            machine: machine.clone(),
+                            path,
+                            branch,
+                            exists: true,
+                        },
                     );
                     return true;
                 }
                 // The `worktree add` finished: open a space there.
                 if result["code"].as_i64() == Some(0) {
-                    let place = Place::NewSpace { name: String::new(), folder: path.clone(), machine: machine.clone(), focus: true };
+                    let place = Place::NewSpace {
+                        name: String::new(),
+                        folder: path.clone(),
+                        machine: machine.clone(),
+                        focus: true,
+                    };
                     let _ = self.spawn_terminal(Vec::new(), None, path, machine, place);
                 } else {
                     self.notice = Some(format!("worktree add failed: {}", crate::files::exec_text(&result).trim()));
@@ -1434,7 +1699,9 @@ impl App {
                                 );
                                 let action = match self.ws.spaces.iter().find(|s| s.folder == c.path) {
                                     Some(space) => Action::new("space.select").with("id", space.id.clone()),
-                                    None => Action::new("space.new").with("folder", c.path.clone()).with("machine", machine.clone().unwrap_or_default()),
+                                    None => Action::new("space.new")
+                                        .with("folder", c.path.clone())
+                                        .with("machine", machine.clone().unwrap_or_default()),
                                 };
                                 (label, action)
                             })
@@ -1450,18 +1717,25 @@ impl App {
                 if let Ok(v) = result {
                     // The snapshot's terminals are the whole set as the core
                     // sees it now.
-                    self.absorb_list(&json!({"terminals": v["terminals"]}));
+                    if v["terminals"].is_array() {
+                        self.listed = true;
+                        self.absorb_list(&json!({"terminals": v["terminals"]}));
+                        self.prune_dead_panes();
+                        self.prune_unknown_panes();
+                    }
                     self.events_channel = v["channel"].as_u64().map(|c| c as u32);
                 }
                 false
             }
             Some(Pending::Programs) => {
                 if let Ok(result) = result
+                    && crate::files::exec_ok(&result)
                     && let Some(menu) = self.new_menu.as_mut()
                 {
                     let text = crate::files::exec_text(&result);
-                    let have: std::collections::BTreeSet<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                    menu.agents = crate::programs::with_installed(|program| have.contains(program));
+                    if let Some(have) = crate::programs::parse_installed(&text) {
+                        menu.agents = crate::programs::with_installed(|program| have.contains(program));
+                    }
                 }
                 true
             }
@@ -1485,8 +1759,10 @@ impl App {
                 true
             }
             Some(Pending::Other) => {
-                if let Err(e) = result {
-                    self.notice = Some(e.message);
+                if let Err(e) = result
+                    && !e.is_not_found()
+                {
+                    self.set_notice(e.message);
                 }
                 true
             }
@@ -1499,6 +1775,20 @@ impl App {
     /// A machine's document arrived: its spaces replace that machine's in the
     /// workspace, unless this screen has edits of its own waiting to land.
     fn apply_document(&mut self, machine: Option<String>, doc: Document, version: u64) {
+        if self.writing.get(&machine).copied().unwrap_or(false)
+            || self.write_again.get(&machine).copied().unwrap_or(false)
+        {
+            return;
+        }
+        if self.versions.get(&machine).is_some_and(|&cur| version < cur) {
+            return;
+        }
+        if !self.ws.spaces.is_empty()
+            && self.versions.get(&machine) == Some(&version)
+            && self.documents.get(&machine) == Some(&doc)
+        {
+            return;
+        }
         let unsent = self.documents.get(&machine).is_some_and(|old| *old != self.projected(machine.as_deref()));
         if unsent && version != self.versions.get(&machine).copied().unwrap_or(0) {
             // Someone else wrote while this screen had an edit in flight: this
@@ -1508,11 +1798,8 @@ impl App {
         self.versions.insert(machine.clone(), version);
         self.documents.insert(machine.clone(), doc.clone());
         let local = self.documents.get(&None).cloned().unwrap_or_default();
-        let machines: Vec<(String, Document)> = self
-            .documents
-            .iter()
-            .filter_map(|(m, d)| m.clone().map(|name| (name, d.clone())))
-            .collect();
+        let machines: Vec<(String, Document)> =
+            self.documents.iter().filter_map(|(m, d)| m.clone().map(|name| (name, d.clone()))).collect();
         let mut fresh = local.workspace(&machines.iter().map(|(n, d)| (n.as_str(), d.clone())).collect::<Vec<_>>());
         if fresh.spaces.is_empty() {
             fresh = self.model.group_by_folder();
@@ -1521,6 +1808,10 @@ impl App {
         let saved = Saved::capture(&self.ws);
         saved.apply(&mut fresh);
         self.ws = fresh;
+        if self.listed {
+            self.prune_dead_panes();
+            self.prune_unknown_panes();
+        }
         self.prune_views();
         self.attach_all();
     }
@@ -1549,7 +1840,8 @@ impl App {
             return;
         }
         let mut doc = self.documents.get(&machine).cloned().unwrap_or_default();
-        let spaces: Vec<Space> = self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine.as_deref()).cloned().collect();
+        let spaces: Vec<Space> =
+            self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine.as_deref()).cloned().collect();
         let after = Workspace { spaces, active: None };
         doc.apply(machine.as_deref(), &self.ws, &after);
         if self.documents.get(&machine) == Some(&doc) {
@@ -1617,7 +1909,12 @@ impl App {
             // no label and no pane, and shows under its parent.
             let machine = t.machine().map(str::to_owned);
             let space_id = crate::workspace::qualify(&space, machine.as_deref());
-            let pane = Pane { id: crate::model::fresh_id("p"), terminal: t.address.clone(), size: Default::default(), name: String::new() };
+            let pane = Pane {
+                id: crate::model::fresh_id("p"),
+                terminal: t.address.clone(),
+                size: Default::default(),
+                name: String::new(),
+            };
             if self.ws.space_by_id(&space_id).is_none() {
                 let folder = if t.cwd.is_empty() { crate::workspace::qualify(&space, None) } else { t.cwd.clone() };
                 let _ = folder;
@@ -1627,14 +1924,21 @@ impl App {
                 self.ws.add_space(new_space);
                 self.save_document(t.machine().map(str::to_owned));
             } else if let Some(space) = self.ws.space_by_id_mut(&space_id) {
-                let tab_id = t.labels.get("herdr.tab").filter(|s| !s.is_empty()).map(|tab| {
-                    crate::workspace::qualify(tab, t.machine())
-                });
+                let tab_id = t
+                    .labels
+                    .get("herdr.tab")
+                    .filter(|s| !s.is_empty())
+                    .map(|tab| crate::workspace::qualify(tab, t.machine()));
                 match tab_id.and_then(|id| space.tabs.iter_mut().find(|tab| tab.id == id)) {
                     Some(tab) => {
                         if tab.root.get_pane(&pane.id).is_none() {
                             let target = tab.focused.clone().unwrap_or_default();
-                            tab.root.split(&target, Axis::Row, crate::layout::Node::Pane(pane), &crate::model::fresh_id("s"));
+                            tab.root.split(
+                                &target,
+                                Axis::Row,
+                                crate::layout::Node::Pane(pane),
+                                &crate::model::fresh_id("s"),
+                            );
                         }
                     }
                     None => space.tabs.push(Tab::new(&crate::model::fresh_id("tb"), "", pane)),
@@ -1645,11 +1949,83 @@ impl App {
         }
     }
 
+    /// A pane whose program ended: its terminal is finished or gone from the
+    /// core. The app closes such a pane (only a kept shell stays, restarted
+    /// under the same address); left in place, its header would read
+    /// "starting…" forever. A pane a person closed is already ending, so its
+    /// address is in `closing` and it waits for the core's `removed` instead.
+    /// A terminal the core never reported is left to `prune_unknown_panes`.
+    fn prune_dead_panes(&mut self) {
+        let mut dead: Vec<(String, Option<String>)> = Vec::new();
+        for space in &self.ws.spaces {
+            for tab in &space.tabs {
+                for pane in tab.root.panes() {
+                    let address = &pane.terminal;
+                    let finished = !address.is_empty()
+                        && !self.closing.contains(address)
+                        && self.model.terminals.get(address).is_some_and(|t| !t.live);
+                    if finished {
+                        dead.push((pane.id.clone(), space.machine.clone()));
+                    }
+                }
+            }
+        }
+        for (pane, machine) in dead {
+            self.ws.remove_pane(&pane);
+            if self.core.is_some() {
+                self.save_document(machine);
+            }
+        }
+    }
+
+    /// A pane whose terminal the core never reported at all: a document that
+    /// names a terminal this core doesn't have (a screen that outlived a
+    /// restart, a hand-edited document). The app drops such a pane; it is not
+    /// kept drawing "starting…". Only run right after a fresh `terminal.list`
+    /// (which names every live terminal, on every connected machine): a
+    /// terminal merely not heard of yet would otherwise be dropped, and a pane
+    /// on a machine that isn't connected has no list to judge it by.
+    fn prune_unknown_panes(&mut self) {
+        let now = Instant::now();
+        self.born.retain(|_, when| now.duration_since(*when) < Duration::from_secs(5));
+        let mut unknown: Vec<(String, Option<String>)> = Vec::new();
+        for space in &self.ws.spaces {
+            let reachable = space.machine.is_none()
+                || self.model.machine(space.machine.as_deref()).is_some_and(Machine::connected);
+            if !reachable {
+                continue;
+            }
+            for tab in &space.tabs {
+                for pane in tab.root.panes() {
+                    let address = &pane.terminal;
+                    let missing = !address.is_empty()
+                        && !self.closing.contains(address)
+                        && !self.born.contains_key(address)
+                        && !self.model.terminals.contains_key(address);
+                    if missing {
+                        unknown.push((pane.id.clone(), space.machine.clone()));
+                    }
+                }
+            }
+        }
+        for (pane, machine) in unknown {
+            self.ws.remove_pane(&pane);
+            if self.core.is_some() {
+                self.save_document(machine);
+            }
+        }
+    }
+
     /// Puts a just-started terminal where its request said.
     pub(crate) fn place_new(&mut self, address: &str, place: &Place) {
         let machine = crate::model::machine_of(address).map(str::to_owned);
         let cwd = self.model.terminals.get(address).map(|t| t.cwd.clone()).unwrap_or_default();
-        let pane = Pane { id: crate::model::fresh_id("p"), terminal: address.into(), size: Default::default(), name: String::new() };
+        let pane = Pane {
+            id: crate::model::fresh_id("p"),
+            terminal: address.into(),
+            size: Default::default(),
+            name: String::new(),
+        };
         match place.clone() {
             Place::NewSpace { name, folder, machine: on, focus } => {
                 let folder = if cwd.is_empty() { folder } else { cwd };
@@ -1674,25 +2050,23 @@ impl App {
                 self.save_document(machine);
             }
             Place::Split { pane: target, axis } => {
-                if let Some(space) = self.ws.spaces.iter_mut().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&target).is_some()))
-                    && let Some(tab) = space.tabs.iter_mut().find(|t| t.root.get_pane(&target).is_some()) {
-                        let container = crate::model::fresh_id("s");
-                        let pane_id = pane.id.clone();
-                        tab.root.split(&target, axis, crate::layout::Node::Pane(pane), &container);
-                        tab.focused = Some(pane_id);
-                        tab.zoomed = None;
-                    }
+                if let Some(space) =
+                    self.ws.spaces.iter_mut().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&target).is_some()))
+                    && let Some(tab) = space.tabs.iter_mut().find(|t| t.root.get_pane(&target).is_some())
+                {
+                    let container = crate::model::fresh_id("s");
+                    let pane_id = pane.id.clone();
+                    tab.root.split(&target, axis, crate::layout::Node::Pane(pane), &container);
+                    tab.focused = Some(pane_id);
+                    tab.zoomed = None;
+                }
                 self.save_document(machine);
             }
             Place::Keep { space } => {
                 // A kept sub-agent gets a tab on the space's machine, beside
                 // the space that was chosen.
                 let target = space.or_else(|| {
-                    self.ws
-                        .spaces
-                        .iter()
-                        .find(|s| s.machine.as_deref() == machine.as_deref())
-                        .map(|s| s.id.clone())
+                    self.ws.spaces.iter().find(|s| s.machine.as_deref() == machine.as_deref()).map(|s| s.id.clone())
                 });
                 if let Some(space_id) = target
                     && let Some(space) = self.ws.space_by_id_mut(&space_id)
@@ -1742,7 +2116,8 @@ impl App {
         if blocked {
             // Needing you brings a settled tab back, as the app's alert does.
             if let Some(tab) = self.ws.pane_of(address).map(|p| p.id.clone())
-                && let Some(space) = self.ws.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&tab).is_some()))
+                && let Some(space) =
+                    self.ws.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.get_pane(&tab).is_some()))
                 && let Some(tab) = space.tabs.iter().find(|t| t.root.get_pane(&tab).is_some())
                 && tab.settled.is_some()
             {
@@ -1760,11 +2135,8 @@ impl App {
                 Some(format!("{} / {}", space.label(), tab.label(space)))
             })
             .unwrap_or_default();
-        let (title, detail) = if blocked {
-            (format!("{name} needs you"), place)
-        } else {
-            (format!("{name} finished"), place)
-        };
+        let (title, detail) =
+            if blocked { (format!("{name} needs you"), place) } else { (format!("{name} finished"), place) };
         self.toast = Some(Toast { title, detail, address: address.into(), blocked, until: now_ms() + 8_000 });
     }
 
@@ -1791,8 +2163,12 @@ impl App {
         }
         self.seen_owed.insert(address.clone(), turn);
         let tag = self.core().new_tag();
-        self.pending.insert(tag, Pending::Label);
-        self.core().call(tag, "terminal.label", json!({"terminal": address, "labels": {"herdr.seen": turn.to_string()}}));
+        self.pending.insert(tag, Pending::Label { address: address.clone() });
+        self.core().call(
+            tag,
+            "terminal.label",
+            json!({"terminal": address, "labels": {"herdr.seen": turn.to_string()}}),
+        );
     }
 
     /// Writes the `where` label (`space / tab`) each shown terminal is in, for
@@ -1816,7 +2192,7 @@ impl App {
             }
             self.where_written.insert(address.clone(), place.clone());
             let tag = self.core().new_tag();
-            self.pending.insert(tag, Pending::Label);
+            self.pending.insert(tag, Pending::Label { address: address.clone() });
             self.core().call(tag, "terminal.label", json!({"terminal": address, "labels": {"where": place}}));
         }
     }
@@ -1828,6 +2204,20 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         self.remember_panel();
+        // A transient status notice clears after a few seconds.
+        if self.notice.is_some() {
+            match self.notice_at {
+                None => self.notice_at = Some(Instant::now()),
+                Some(at) if at.elapsed() > Duration::from_secs(8) => {
+                    self.notice = None;
+                    self.notice_at = None;
+                    changed = true;
+                }
+                _ => {}
+            }
+        } else {
+            self.notice_at = None;
+        }
         if self.core.is_none() {
             return changed;
         }
@@ -1844,7 +2234,9 @@ impl App {
         }
         // The branch changes rarely and costs a `git` run: once in a while,
         // and never while an earlier answer is still coming.
-        if self.last_branch.elapsed() > Duration::from_secs(10) && !self.pending.values().any(|p| matches!(p, Pending::Branch { .. })) {
+        if self.last_branch.elapsed() > Duration::from_secs(10)
+            && !self.pending.values().any(|p| matches!(p, Pending::Branch { .. }))
+        {
             self.last_branch = Instant::now();
             self.poll_branch();
         }
@@ -1855,9 +2247,10 @@ impl App {
             self.core().call(tag, "machine.list", json!({}));
         }
         self.poll_documents();
-        // Every pass: a new terminal is adopted at once, an agent being looked
-        // at is marked seen at once.
+        // Every pass: a new terminal is adopted at once, a pane whose program
+        // ended is closed, an agent being looked at is marked seen at once.
         self.adopt_new_terminals();
+        self.prune_dead_panes();
         self.mark_seen();
         if self.last_docs.elapsed() > Duration::from_secs(3) {
             self.write_where();
@@ -1874,6 +2267,21 @@ impl App {
 
     pub fn quitting(&self) -> bool {
         self.quit
+    }
+
+    /// `app.reload_config`: reads `keys.json` and `settings.json` again and
+    /// puts what they now say into the window, without a restart. The answer
+    /// is the core's word for it — a broken file keeps what was in force and
+    /// is named, as the app reports its last good version.
+    pub fn reload_config(&mut self) -> String {
+        let Some(dir) = self.config_home.clone().or_else(crate::config::home) else {
+            return "no config folder to read".into();
+        };
+        let config = self.apply_config(crate::config::Config::load_from(&dir));
+        match config.errors.first() {
+            Some(error) => format!("{error}; what was in force stays"),
+            None => "config reloaded".into(),
+        }
     }
 
     // ---- saving ----------------------------------------------------------
@@ -1900,14 +2308,11 @@ impl App {
             let _ = std::fs::create_dir_all(dir);
         }
         let mut saved = Saved::capture(&self.ws);
-        saved.versions = self
-            .versions
-            .iter()
-            .map(|(m, v)| (m.clone().unwrap_or_default(), *v))
-            .collect();
+        saved.versions = self.versions.iter().map(|(m, v)| (m.clone().unwrap_or_default(), *v)).collect();
         saved.theme = Some(self.theme.clone());
         saved.sidebar = Some(self.sidebar_open);
         saved.agents = Some(self.agents_open);
+        saved.agents_sort = Some(self.agents_sort.id().into());
         saved.sidebar_width = Some(self.sidebar_width);
         saved.panels = self.space_panels.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
@@ -1934,6 +2339,24 @@ impl Prompt {
         if let Some(prev) = self.text[..self.cursor].chars().next_back() {
             self.cursor -= prev.len_utf8();
             self.text.remove(self.cursor);
+        }
+    }
+
+    pub(crate) fn delete(&mut self) {
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        }
+    }
+
+    pub(crate) fn move_left(&mut self) {
+        if let Some(prev) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= prev.len_utf8();
+        }
+    }
+
+    pub(crate) fn move_right(&mut self) {
+        if let Some(next) = self.text[self.cursor..].chars().next() {
+            self.cursor += next.len_utf8();
         }
     }
 }
@@ -2014,5 +2437,246 @@ mod tests {
         assert_eq!(cursor_in("hello world", 11, 20), (11, 0));
         assert_eq!(cursor_in("hello world", 11, 5), (1, 2), "a 5-column box wraps twice");
         assert_eq!(cursor_in("a\nb", 3, 5), (1, 1), "a newline starts a row");
+    }
+
+    #[test]
+    fn a_broken_settings_file_leaves_the_window_as_it_was() {
+        // Reload puts a file's word into the window only when it read: a
+        // broken `settings.json` keeps the theme and the parts shown, as the
+        // app keeps its last good version.
+        let mut app = App::new();
+        app.theme = "ink".into();
+        app.sidebar_open = false;
+        let keys: crate::config::Keys =
+            serde_json::from_str(r#"{"global":{"ctrl-shift-r":"app.reload_config"}}"#).unwrap();
+        let config = crate::config::Config {
+            keys: keys.clone(),
+            settings: crate::config::Settings { theme: Some("moss".into()), ..Default::default() },
+            errors: vec!["settings.json: expected value".into()],
+        };
+        let config = app.apply_config(config);
+        assert_eq!(app.theme, "ink", "the broken settings file changed nothing");
+        assert!(!app.sidebar_open, "nor the parts shown");
+        assert_eq!(app.keys.global.len(), 1, "a keys file that read still applies");
+        assert!(!config.loaded("settings.json"));
+        assert!(config.loaded("keys.json"));
+    }
+
+    #[test]
+    fn a_reload_puts_a_clean_file_into_the_window() {
+        let mut app = App::new();
+        app.theme = "graphite".into();
+        let config = crate::config::Config {
+            settings: crate::config::Settings {
+                theme: Some("moss".into()),
+                sidebar: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.apply_config(config);
+        assert_eq!(app.theme, "moss");
+        assert!(!app.sidebar_open);
+    }
+
+    #[test]
+    fn stale_or_vanished_terminals_reconcile_without_notice() {
+        let mut app = App::new();
+        let pane_live = Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() };
+        let pane_gone = Pane { id: "p2".into(), terminal: "t26".into(), size: Default::default(), name: String::new() };
+        let mut space = Space::new("sp1", "repo", "/tmp/repo", None, Tab::new("tb1", "one", pane_live));
+        space.tabs.push(Tab::new("tb2", "two", pane_gone));
+        app.ws.add_space(space);
+        app.model.terminals.insert("t1".into(), Terminal { address: "t1".into(), live: true, ..Default::default() });
+        app.model.terminals.insert("t26".into(), Terminal { address: "t26".into(), live: true, ..Default::default() });
+        app.views.insert("t26".into(), View::new("t26", 80, 24));
+
+        // 1. A fresh terminal.list without t26 marks t26 dead and prunes its pane.
+        app.absorb_list(&json!({"terminals": [{"address": "t1", "state": "live", "cwd": "/tmp/repo"}]}));
+        assert!(!app.model.terminals["t26"].live, "vanished terminal is marked dead");
+        app.prune_dead_panes();
+        assert!(app.ws.pane_of("t26").is_none(), "dead pane is removed");
+        assert!(app.ws.pane_of("t1").is_some(), "live pane stays");
+
+        // 2. Pending::Attach, Pending::Label, Pending::Kill, and Pending::Other
+        //    answering not_found never surface `no terminal "t26"` in app.notice.
+        let not_found = || Err(RpcError { message: "no terminal \"t26\"".into(), kind: Some("not_found".into()) });
+        for (tag, pending) in [
+            (1, Pending::Attach { address: "t26".into() }),
+            (2, Pending::Label { address: "t26".into() }),
+            (3, Pending::Kill { address: "t26".into() }),
+            (4, Pending::Other),
+        ] {
+            app.pending.insert(tag, pending);
+            app.reply(tag, not_found());
+            assert!(app.notice.is_none(), "not_found must not flash in status bar (tag {tag})");
+        }
+
+        // 3. A stale document arriving after `listed == true` drops unknown t26.
+        app.listed = true;
+        app.model.terminals.remove("t26");
+        let stale: Document = serde_json::from_value(json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "repo",
+                "folder": "/tmp/repo",
+                "tabs": [
+                    {"id": "tb1", "name": "one", "root": {"type": "block", "id": "p1", "content": {"terminal": "t1"}}},
+                    {"id": "tb2", "name": "two", "root": {"type": "block", "id": "p2", "content": {"terminal": "t26"}}}
+                ]
+            }]
+        }))
+        .unwrap();
+        app.apply_document(None, stale, 2);
+        assert!(app.ws.pane_of("t1").is_some(), "live t1 stays after applying doc");
+        assert!(app.ws.pane_of("t26").is_none(), "stale doc cannot re-introduce missing t26");
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn prompt_and_composer_handle_multibyte_utf8_cursor_movement() {
+        let mut app = App::new();
+        app.focus = Focus::Composer;
+        for ch in "你好世界".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(ch), crossterm::event::KeyModifiers::NONE), None);
+        }
+        assert_eq!(app.composer, "你好世界");
+        app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Char('!'), crossterm::event::KeyModifiers::NONE), None);
+        assert_eq!(app.composer, "你好!世界");
+        app.key(KeyEvent::new(KeyCode::Home, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Delete, crossterm::event::KeyModifiers::NONE), None);
+        assert_eq!(app.composer, "好!世界");
+
+        app.open_prompt("Rename", "中文标题", "hint", Ask::Rename(Rename::Tab("tb1".into())));
+        app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Backspace, crossterm::event::KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().unwrap().text, "中文题");
+    }
+
+    #[test]
+    fn chat_blocks_surfaces_terminal_screen_and_status_errors_after_prior_turns() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"earlier answer"}]}}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"Text","text":"你好"}]}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        app.home = Some(dir.clone());
+        app.model.terminals.insert(
+            "t1p".into(),
+            Terminal {
+                address: "t1p".into(),
+                agent: "codex".into(),
+                state: "error".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                live: true,
+                status_ms: 1_700_000_000_000,
+                ..Default::default()
+            },
+        );
+        app.chats.insert("t1p".into(), Transcript::open(path.clone()));
+        let mut view = View::new("t1p", 100, 24);
+        view.screen.write(b"\r\n\xe2\x96\xa0 Missing environment variable: `SUPER_RELAY_KEY`.\r\n");
+        app.views.insert("t1p".into(), view);
+
+        let blocks = app.chat_blocks("t1p");
+        assert!(
+            blocks.iter().any(|b| matches!(b, ChatBlock::Error(m) if m.contains("SUPER_RELAY_KEY"))),
+            "screen error is surfaced even after earlier turns: {blocks:?}"
+        );
+
+        // If the transcript itself records the same error, do not duplicate it.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(
+                    f,
+                    r#"{{"type":"event_msg","payload":{{"type":"error","message":"Missing environment variable: `SUPER_RELAY_KEY`."}}}}"#
+                )
+            })
+            .unwrap();
+        let blocks = app.chat_blocks("t1p");
+        let err_count = blocks.iter().filter(|b| matches!(b, ChatBlock::Error(_))).count();
+        assert_eq!(err_count, 1, "transcript error and screen error must not duplicate: {blocks:?}");
+
+        // Status message alone (without a screen error line) is also shown.
+        app.views.insert("t1p".into(), View::new("t1p", 100, 24));
+        app.model.terminals.get_mut("t1p").unwrap().state = "blocked".into();
+        app.model.terminals.get_mut("t1p").unwrap().message = "Permission required: run git push".into();
+        app.chats.get_mut("t1p").unwrap().blocks.pop();
+        let blocks = app.chat_blocks("t1p");
+        assert!(
+            blocks.iter().any(|b| matches!(b, ChatBlock::Error(m) if m.contains("Permission required"))),
+            "core status.msg is shown in chat mode: {blocks:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_surfaces_pending_confirmation_prompt_when_empty_and_after_prior_turns() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::new();
+        app.home = Some(dir.clone());
+        app.model.terminals.insert(
+            "t2p".into(),
+            Terminal {
+                address: "t2p".into(),
+                agent: "codex".into(),
+                state: "blocked".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                live: true,
+                ..Default::default()
+            },
+        );
+        let mut view = View::new("t2p", 100, 24);
+        view.screen.write(
+            b"Hooks need review\r\n> 1. Review hooks\r\n  2. Trust all and continue\r\nenter confirm \xc2\xb7 esc skip\r\n",
+        );
+        app.views.insert("t2p".into(), view);
+
+        // Brand-new codex with no rollout file yet: chat_missing surfaces the prompt instead of empty/no session.
+        assert!(app.chat_blocks("t2p").is_empty());
+        let missing = app.chat_missing("t2p").expect("missing reason");
+        assert!(
+            matches!(missing, chat::Missing::Prompt { ref what } if what.contains("Hooks need review") && what.contains("Trust all and continue")),
+            "empty chat surfaces pending confirmation prompt: {missing:?}"
+        );
+
+        // Even when a prior rollout exists in the same folder, chat_blocks appends ChatBlock::Prompt.
+        let path = dir.join("prior.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"Text","text":"codex"}]}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        app.chats.insert("t2p".into(), Transcript::open(path));
+        let blocks = app.chat_blocks("t2p");
+        assert!(
+            blocks.iter().any(|b| matches!(b, ChatBlock::Prompt(p) if p.contains("Hooks need review"))),
+            "chat_blocks surfaces pending confirmation prompt after prior turns: {blocks:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

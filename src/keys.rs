@@ -7,9 +7,7 @@
 //! need them. The app takes ctrl+shift+letter, ctrl+alt, alt+arrows, and the
 //! few unmodified keys it documents.
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::json;
 
 use crate::app::{App, Ask, Focus, Hit, RightSide};
@@ -65,7 +63,8 @@ impl App {
             return true;
         }
         if self.settings_open {
-            // The settings sheet: ←/→ switch sections, Esc closes.
+            // The settings sheet: ←/→ switch sections, ↑/↓ pick a theme in Look,
+            // Space toggles sounds in Alerts, `r` rereads the files, Esc closes.
             const SECTIONS: &[&str] = &["look", "alerts", "machines"];
             let at = SECTIONS.iter().position(|s| *s == self.settings_section).unwrap_or(0);
             match key.code {
@@ -75,6 +74,25 @@ impl App {
                 }
                 KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                     self.settings_section = SECTIONS[(at + 1) % SECTIONS.len()].into();
+                }
+                KeyCode::Up | KeyCode::Char('k') if self.settings_section == "look" => {
+                    let themes = crate::theme::THEMES;
+                    let idx = themes.iter().position(|(n, _)| *n == self.theme).unwrap_or(0);
+                    let prev = themes[(idx + themes.len() - 1) % themes.len()].0;
+                    self.theme = prev.into();
+                }
+                KeyCode::Down | KeyCode::Char('j') if self.settings_section == "look" => {
+                    let themes = crate::theme::THEMES;
+                    let idx = themes.iter().position(|(n, _)| *n == self.theme).unwrap_or(0);
+                    let next = themes[(idx + 1) % themes.len()].0;
+                    self.theme = next.into();
+                }
+                KeyCode::Char(' ') if self.settings_section == "alerts" => {
+                    self.sounds = !self.sounds;
+                }
+                KeyCode::Char('r') if !ctrl => {
+                    let msg = self.reload_config();
+                    self.set_notice(msg);
                 }
                 _ => {}
             }
@@ -226,6 +244,7 @@ impl App {
         if key.code == KeyCode::Enter {
             return self.submit_prompt();
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let prompt = self.prompt.as_mut().expect("checked");
         match key.code {
             KeyCode::Esc => self.prompt = None,
@@ -234,9 +253,42 @@ impl App {
                 prompt.backspace();
                 prompt.error = None;
             }
-            KeyCode::Left => prompt.cursor = prompt.cursor.saturating_sub(1),
-            KeyCode::Right => prompt.cursor = (prompt.cursor + 1).min(prompt.text.len()),
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Delete => {
+                prompt.replace_selection();
+                prompt.delete();
+                prompt.error = None;
+            }
+            KeyCode::Left => {
+                prompt.select_all = false;
+                prompt.move_left();
+            }
+            KeyCode::Right => {
+                prompt.select_all = false;
+                prompt.move_right();
+            }
+            KeyCode::Home => {
+                prompt.select_all = false;
+                prompt.cursor = 0;
+            }
+            KeyCode::End => {
+                prompt.select_all = false;
+                prompt.cursor = prompt.text.len();
+            }
+            KeyCode::Char('a') if ctrl => {
+                prompt.select_all = false;
+                prompt.cursor = 0;
+            }
+            KeyCode::Char('e') if ctrl => {
+                prompt.select_all = false;
+                prompt.cursor = prompt.text.len();
+            }
+            KeyCode::Char('u') if ctrl => {
+                prompt.text.clear();
+                prompt.cursor = 0;
+                prompt.select_all = false;
+                prompt.error = None;
+            }
+            KeyCode::Char(c) if !ctrl => {
                 prompt.replace_selection();
                 prompt.insert(c);
                 prompt.error = None;
@@ -260,6 +312,7 @@ impl App {
         } else {
             crate::find::picker(&self.model, &self.ws, &query, show_earlier).len()
         };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.palette = None,
             KeyCode::Tab if commands => {
@@ -274,64 +327,25 @@ impl App {
                     p.pick = 0;
                 }
             }
-            KeyCode::Up => {
-                if let Some(p) = self.palette.as_mut() {
-                    p.pick = p.pick.saturating_sub(1);
+            KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
+                if let Some(p) = self.palette.as_mut()
+                    && count > 0
+                {
+                    p.pick = if p.pick == 0 { count - 1 } else { p.pick - 1 };
                 }
             }
-            KeyCode::Down => {
-                if let Some(p) = self.palette.as_mut() {
-                    p.pick = (p.pick + 1).min(count.saturating_sub(1));
+            KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl => {
+                if let Some(p) = self.palette.as_mut()
+                    && count > 0
+                {
+                    p.pick = (p.pick + 1) % count;
                 }
             }
             KeyCode::Enter => {
                 let pick = palette.pick.min(count.saturating_sub(1));
-                if commands {
-                    self.palette = None;
-                    let found = crate::find::commands(&query);
-                    let Some(cmd) = found.get(pick) else { return true };
-                    let action = Action::new(cmd.name);
-                    // A command with required arguments asks for them.
-                    let needs = !cmd.missing(&action.args).is_empty();
-                    if needs {
-                        self.ask(Ask::Command(action.name.clone()), action.clone());
-                        return true;
-                    }
-                    return self.run_action(action);
-                }
-                let rows = crate::find::picker(&self.model, &self.ws, &query, show_earlier);
-                let Some(row) = rows.get(pick).cloned() else { return true };
-                match row {
-                    crate::find::PickerRow::Earlier { shown, .. } => {
-                        // The fold opens and closes in place, as the app's does.
-                        if let Some(p) = self.palette.as_mut() {
-                            p.show_earlier = !shown;
-                            p.pick = pick;
-                        }
-                        return true;
-                    }
-                    crate::find::PickerRow::Space { space, .. } => {
-                        self.palette = None;
-                        self.switch_space(space);
-                        self.focus = Focus::Pane;
-                    }
-                    crate::find::PickerRow::Tab { tab, .. } => {
-                        self.palette = None;
-                        self.ws.select_tab(&tab);
-                        self.open_focused();
-                        self.focus = Focus::Pane;
-                    }
-                    crate::find::PickerRow::NewTab => {
-                        self.palette = None;
-                        return self.run_action(Action::new("tab.new"));
-                    }
-                    crate::find::PickerRow::NewSpace { machine } => {
-                        self.palette = None;
-                        return self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
-                    }
-                }
+                return self.palette_activate(pick);
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('d') if ctrl => {
                 // Ctrl+d closes the picked tab, as the app's picker does.
                 if !commands
                     && let Some(crate::find::PickerRow::Tab { tab, .. }) =
@@ -344,17 +358,31 @@ impl App {
             KeyCode::Backspace => {
                 let mut query = query.clone();
                 query.pop();
-                let at = crate::find::default_pick(&crate::find::picker(&self.model, &self.ws, &query, show_earlier), &self.ws);
+                let at = if commands {
+                    0
+                } else {
+                    crate::find::default_pick(
+                        &crate::find::picker(&self.model, &self.ws, &query, show_earlier),
+                        &self.ws,
+                    )
+                };
                 if let Some(p) = self.palette.as_mut() {
                     p.query = query;
                     p.pick = at;
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !ctrl => {
                 let mut query = query.clone();
                 query.push(c);
                 // With a query the picker opens on the first matching tab.
-                let at = crate::find::default_pick(&crate::find::picker(&self.model, &self.ws, &query, show_earlier), &self.ws);
+                let at = if commands {
+                    0
+                } else {
+                    crate::find::default_pick(
+                        &crate::find::picker(&self.model, &self.ws, &query, show_earlier),
+                        &self.ws,
+                    )
+                };
                 if let Some(p) = self.palette.as_mut() {
                     p.query = query;
                     p.pick = at;
@@ -363,6 +391,60 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Runs or opens row `pick` of the currently open palette or picker.
+    fn palette_activate(&mut self, pick: usize) -> bool {
+        let Some(palette) = self.palette.as_ref() else { return false };
+        let commands = palette.commands;
+        let query = palette.query.clone();
+        let show_earlier = palette.show_earlier;
+        if commands {
+            self.palette = None;
+            let found = crate::find::commands(&query);
+            let Some(cmd) = found.get(pick) else { return true };
+            let action = Action::new(cmd.name);
+            // A command with required arguments asks for them.
+            let needs = !cmd.missing(&action.args).is_empty();
+            if needs {
+                self.ask(Ask::Command(action.name.clone()), action.clone());
+                return true;
+            }
+            return self.run_action(action);
+        }
+        let rows = crate::find::picker(&self.model, &self.ws, &query, show_earlier);
+        let Some(row) = rows.get(pick).cloned() else { return true };
+        match row {
+            crate::find::PickerRow::Earlier { shown, .. } => {
+                // The fold opens and closes in place, as the app's does.
+                if let Some(p) = self.palette.as_mut() {
+                    p.show_earlier = !shown;
+                    p.pick = pick;
+                }
+                true
+            }
+            crate::find::PickerRow::Space { space, .. } => {
+                self.palette = None;
+                self.switch_space(space);
+                self.focus = Focus::Pane;
+                true
+            }
+            crate::find::PickerRow::Tab { tab, .. } => {
+                self.palette = None;
+                self.ws.select_tab(&tab);
+                self.open_focused();
+                self.focus = Focus::Pane;
+                true
+            }
+            crate::find::PickerRow::NewTab => {
+                self.palette = None;
+                self.run_action(Action::new("tab.new"))
+            }
+            crate::find::PickerRow::NewSpace { machine } => {
+                self.palette = None;
+                self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()))
+            }
+        }
     }
 
     /// A confirm dialog: Enter says yes, Esc cancels.
@@ -389,14 +471,18 @@ impl App {
         let rows = menu.rows().len();
         match key.code {
             KeyCode::Esc => self.new_menu = None,
-            KeyCode::Up => {
-                if let Some(m) = self.new_menu.as_mut() {
-                    m.pick = m.pick.saturating_sub(1);
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(m) = self.new_menu.as_mut()
+                    && rows > 0
+                {
+                    m.pick = if m.pick == 0 { rows - 1 } else { m.pick - 1 };
                 }
             }
-            KeyCode::Down => {
-                if let Some(m) = self.new_menu.as_mut() {
-                    m.pick = (m.pick + 1).min(rows.saturating_sub(1));
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = self.new_menu.as_mut()
+                    && rows > 0
+                {
+                    m.pick = (m.pick + 1) % rows;
                 }
             }
             KeyCode::Char(c @ '1'..='9') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -431,12 +517,17 @@ impl App {
 
     fn menu_key(&mut self, key: KeyEvent) -> bool {
         let Some(menu) = self.menu.as_mut() else { return false };
+        let len = menu.items.len();
         match key.code {
             KeyCode::Esc => self.menu = None,
-            KeyCode::Up => menu.pick = menu.pick.saturating_sub(1),
-            KeyCode::Down => menu.pick = (menu.pick + 1).min(menu.items.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                menu.pick = if menu.pick == 0 { len - 1 } else { menu.pick - 1 };
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                menu.pick = (menu.pick + 1) % len;
+            }
             KeyCode::Enter => {
-                let pick = menu.pick.min(menu.items.len().saturating_sub(1));
+                let pick = menu.pick.min(len.saturating_sub(1));
                 let action = menu.items.get(pick).map(|(_, a)| a.clone());
                 self.menu = None;
                 if let Some(action) = action {
@@ -521,8 +612,25 @@ impl App {
             KeyCode::Tab => self.focus = Focus::Pane,
             KeyCode::Esc => self.focus = Focus::Pane,
             KeyCode::Backspace => self.composer_backspace(),
-            KeyCode::Left => self.composer_at = self.composer_at.saturating_sub(1),
-            KeyCode::Right => self.composer_at = (self.composer_at + 1).min(self.composer.len()),
+            KeyCode::Delete => {
+                if self.composer_at < self.composer.len() {
+                    self.composer.remove(self.composer_at);
+                }
+            }
+            KeyCode::Left => {
+                if let Some(prev) = self.composer[..self.composer_at].chars().next_back() {
+                    self.composer_at -= prev.len_utf8();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(next) = self.composer[self.composer_at..].chars().next() {
+                    self.composer_at += next.len_utf8();
+                }
+            }
+            KeyCode::Home => self.composer_at = 0,
+            KeyCode::End => self.composer_at = self.composer.len(),
+            KeyCode::Char('a') if ctrl => self.composer_at = 0,
+            KeyCode::Char('e') if ctrl => self.composer_at = self.composer.len(),
             KeyCode::Char('u') if ctrl => {
                 self.composer.clear();
                 self.composer_at = 0;
@@ -561,7 +669,8 @@ impl App {
     /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
     /// the keyboard, →/← go on to the tabs or back to the pane.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
-        let rows = self.sidebar_rows.clone();
+        // ↑↓ walk the agents panel; ←/→ go back to the pane or on to the tabs.
+        let rows = self.agents_rows.clone();
         match key.code {
             KeyCode::Esc => {
                 self.focus = Focus::Pane;
@@ -584,43 +693,104 @@ impl App {
         let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
-            KeyCode::Down | KeyCode::Char('j') => self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
-            KeyCode::Enter => {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
+            }
+            KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
+                Hit::AgentRow(address) | Hit::SubRow(address) => {
+                    self.show_agent(&address);
+                    self.focus = Focus::Pane;
+                }
+                Hit::FoldGroup(key) => {
+                    self.toggle_group(&key);
+                }
+                _ => {}
+            },
+            KeyCode::Char(' ') => {
+                // Space folds a group header or an agent's sub-agents.
                 match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                    Hit::AgentRow(address) | Hit::SubRow(address) => {
-                        self.show_agent(&address);
-                        self.focus = Focus::Pane;
+                    Hit::AgentRow(address) => {
+                        self.toggle_folded_agent(&address);
                     }
-                    Hit::Space(id) => {
-                        self.switch_space(id);
-                        self.focus = Focus::Pane;
-                    }
-                    Hit::MachineHeader(machine) => {
-                        self.toggle_machine(machine);
+                    Hit::FoldGroup(key) => {
+                        self.toggle_group(&key);
                     }
                     _ => {}
                 }
             }
-            KeyCode::Char(' ') => {
-                // Space on an agent folds its sub-agents away or back.
-                if let Some(Hit::AgentRow(address)) = self.sidebar_cursor.clone() {
-                    self.toggle_folded_agent(&address);
+            KeyCode::Char('p') => {
+                if let Hit::AgentRow(address) | Hit::SubRow(address) =
+                    self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                {
+                    let pinned = self.model.terminals.get(&address).is_some_and(crate::model::Terminal::pinned);
+                    self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", !pinned));
                 }
+            }
+            KeyCode::Char('s') => {
+                self.agents_sort = self.agents_sort.next();
             }
             _ => {}
         }
         true
     }
 
+    /// The spaces section: ↑↓ walk its rows, Enter opens the space, →/← move
+    /// between the sidebar's two sections.
+    fn spaces_key(&mut self, key: KeyEvent) -> bool {
+        let rows = self.sidebar_rows.clone();
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = Focus::Pane;
+                return true;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if !self.agents_rows.is_empty() {
+                    self.focus = Focus::Agents;
+                    self.sidebar_cursor =
+                        self.focused_address().map(Hit::AgentRow).or_else(|| self.agents_rows.first().cloned());
+                } else {
+                    self.focus = Focus::Tabs;
+                    self.tab_cursor = self.tab().map(|t| t.id.clone());
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if rows.is_empty() {
+            return true;
+        }
+        let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
+            }
+            KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
+                Hit::Space(id) => {
+                    self.switch_space(id);
+                    self.focus = Focus::Pane;
+                }
+                Hit::MachineHeader(machine) => {
+                    self.toggle_machine(machine);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        true
+    }
+
     fn sidebar_key(&mut self, key: KeyEvent) -> bool {
-        self.agents_key(key)
+        self.spaces_key(key)
     }
 
     fn tabs_key(&mut self, key: KeyEvent) -> bool {
         let count = self.space().map_or(0, |s| s.tabs.len());
         match key.code {
             KeyCode::Esc => self.focus = Focus::Pane,
-            KeyCode::Left if self.tab_cursor.as_deref() == self.space().and_then(|s| s.tabs.first()).map(|t| t.id.as_str()) => {
+            KeyCode::Left
+                if self.tab_cursor.as_deref() == self.space().and_then(|s| s.tabs.first()).map(|t| t.id.as_str()) =>
+            {
                 self.focus = Focus::Agents;
                 self.sidebar_cursor = self.focused_address().map(Hit::AgentRow);
             }
@@ -704,14 +874,59 @@ impl App {
             MouseEventKind::ScrollUp => self.wheel(ev, true, mods),
             MouseEventKind::ScrollDown => self.wheel(ev, false, mods),
             MouseEventKind::Moved => {
+                let prev = self.hover;
                 self.hover = Some((ev.column, ev.row));
-                // A pin button shows on the agents row under the pointer.
-                let over = self.at(ev.column, ev.row).and_then(|h| match h {
-                    Hit::AgentRow(address) => Some(address),
+                let hit = self.at(ev.column, ev.row);
+                // Hovering a context menu, new-tab menu, or palette moves the
+                // selection highlight smoothly with the pointer.
+                if let Some(menu) = self.menu.as_mut() {
+                    if let Some(Hit::Menu(i)) = hit
+                        && i < menu.items.len()
+                        && menu.pick != i
+                    {
+                        menu.pick = i;
+                        return true;
+                    }
+                    return false;
+                }
+                if let Some(menu) = self.new_menu.as_mut() {
+                    let len = menu.rows().len();
+                    if let Some(Hit::NewMenuRow(i)) = hit
+                        && i < len
+                        && menu.pick != i
+                    {
+                        menu.pick = i;
+                        return true;
+                    }
+                    return false;
+                }
+                if let Some(palette) = self.palette.as_mut() {
+                    if let Some(Hit::Menu(i)) = hit
+                        && palette.pick != i
+                    {
+                        palette.pick = i;
+                        return true;
+                    }
+                    return false;
+                }
+                if self.settings_open {
+                    let prev_hit = prev.and_then(|(x, y)| self.at(x, y));
+                    return hit != prev_hit;
+                }
+                // A pin button and hover highlight show on the agents row under
+                // the pointer, including when hovering its pin/fold buttons.
+                let over = match &hit {
+                    Some(Hit::AgentRow(address) | Hit::SubRow(address) | Hit::PinAgent(address) | Hit::FoldAgent(address)) => {
+                        Some(address.clone())
+                    }
                     _ => None,
-                });
+                };
+                let changed = self.agents_hover != over;
                 self.agents_hover = over;
-                false
+                let prev_hit = prev.and_then(|(x, y)| self.at(x, y));
+                let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
+                let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
+                changed || header_hover || plus_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
@@ -735,24 +950,60 @@ impl App {
     /// The program's mouse first when it asked for it and shift doesn't take
     /// it back; otherwise the viewport walks history.
     fn wheel(&mut self, ev: MouseEvent, up: bool, mods: vt::Mods) -> bool {
+        // When an overlay menu or palette is open, wheel walks its rows instead
+        // of scrolling the pane underneath.
+        if let Some(menu) = self.menu.as_mut() {
+            let len = menu.items.len();
+            if len > 0 {
+                menu.pick = if up {
+                    if menu.pick == 0 { len - 1 } else { menu.pick - 1 }
+                } else {
+                    (menu.pick + 1) % len
+                };
+            }
+            return true;
+        }
+        if let Some(menu) = self.new_menu.as_mut() {
+            let len = menu.rows().len();
+            if len > 0 {
+                menu.pick = if up {
+                    if menu.pick == 0 { len - 1 } else { menu.pick - 1 }
+                } else {
+                    (menu.pick + 1) % len
+                };
+            }
+            return true;
+        }
+        if self.palette.is_some() {
+            let key = KeyEvent::new(if up { KeyCode::Up } else { KeyCode::Down }, KeyModifiers::NONE);
+            return self.palette_key(key);
+        }
+        if self.help || self.settings_open || self.prompt.is_some() || self.confirm.is_some() {
+            return true;
+        }
         // Over the tab bar, the wheel switches tabs, as the app's tab bar does.
-        if self
-            .hits
-            .iter()
-            .any(|(h, r)| matches!(h, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab) && r.contains((ev.column, ev.row).into()))
-        {
+        if self.hits.iter().any(|(h, r)| {
+            matches!(h, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab) && r.contains((ev.column, ev.row).into())
+        }) {
             return self.run_action(Action::new(if up { "tab.prev" } else { "tab.next" }));
         }
         let pane = self.pane_at(ev.column, ev.row);
         let Some(pane) = pane else { return false };
-        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        let address = self
+            .ws
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find_map(|t| t.root.get_pane(&pane))
+            .map(|p| p.terminal.clone());
         let Some(address) = address else { return false };
         let plain = mods == vt::Mods::default();
         let to_program = plain && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
         let core = self.core.as_ref();
         let Some(view) = self.views.get_mut(&address) else { return false };
         if to_program {
-            let Some(area) = self.hits.iter().rev().find(|(h, _)| h == &Hit::Pane(pane.clone())).map(|(_, r)| *r) else {
+            let Some(area) = self.hits.iter().rev().find(|(h, _)| h == &Hit::Pane(pane.clone())).map(|(_, r)| *r)
+            else {
                 return false;
             };
             let event = vt::Mouse {
@@ -774,17 +1025,118 @@ impl App {
 
     /// The pane under a point, from the last frame.
     fn pane_at(&self, x: u16, y: u16) -> Option<String> {
-        self.hits
-            .iter()
-            .rev()
-            .find(|(h, r)| matches!(h, Hit::Pane(_)) && r.contains((x, y).into()))
-            .map(|(h, _)| match h {
+        self.hits.iter().rev().find(|(h, r)| matches!(h, Hit::Pane(_)) && r.contains((x, y).into())).map(|(h, _)| {
+            match h {
                 Hit::Pane(id) => id.clone(),
                 _ => unreachable!(),
-            })
+            }
+        })
     }
 
     fn click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        let inside_overlay = self.overlay_rect.is_some_and(|r| r.contains((x, y).into()));
+        // Topmost overlays take clicks first; clicking outside dismisses them.
+        if self.help {
+            self.help = false;
+            self.help_filter.clear();
+            return true;
+        }
+        if self.settings_open {
+            match self.at(x, y) {
+                Some(Hit::SettingsTab(section)) => {
+                    self.settings_section = section;
+                }
+                Some(Hit::SettingsTheme(name)) => {
+                    self.run_action(Action::new("app.theme").with("name", name));
+                }
+                Some(Hit::SettingsSounds) => {
+                    self.sounds = !self.sounds;
+                }
+                Some(Hit::SettingsReload) => {
+                    let msg = self.reload_config();
+                    self.set_notice(msg);
+                }
+                Some(Hit::MachineConnect(name)) => {
+                    self.run_action(Action::new("machine.connect").with("machine", name));
+                }
+                Some(Hit::AddMachine) => {
+                    self.settings_open = false;
+                    self.ask(Ask::Machine, Action::new("machine.add"));
+                }
+                _ if !inside_overlay => {
+                    self.settings_open = false;
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.prompt.is_some() {
+            return match self.at(x, y) {
+                Some(Hit::DialogOk) => self.submit_prompt(),
+                Some(Hit::DialogCancel) => {
+                    self.prompt = None;
+                    true
+                }
+                Some(Hit::DialogField) => true,
+                _ if !inside_overlay => {
+                    self.prompt = None;
+                    true
+                }
+                _ => true,
+            };
+        }
+        if self.confirm.is_some() {
+            return match self.at(x, y) {
+                Some(Hit::DialogOk) => self.confirm_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                Some(Hit::DialogCancel) => {
+                    self.confirm = None;
+                    true
+                }
+                _ if !inside_overlay => {
+                    self.confirm = None;
+                    true
+                }
+                _ => true,
+            };
+        }
+        if self.palette.is_some() {
+            return match self.at(x, y) {
+                Some(Hit::Menu(i)) => self.palette_activate(i),
+                _ if !inside_overlay => {
+                    self.palette = None;
+                    true
+                }
+                _ => true,
+            };
+        }
+        if self.new_menu.is_some() {
+            return match self.at(x, y) {
+                Some(Hit::NewMenuRow(i)) => {
+                    let action = self.new_menu.as_ref().and_then(|m| m.action(i));
+                    self.new_menu = None;
+                    action.map(|a| self.run_action(a)).unwrap_or(false)
+                }
+                _ if !inside_overlay => {
+                    self.new_menu = None;
+                    true
+                }
+                _ => true,
+            };
+        }
+        if self.menu.is_some() {
+            return match self.at(x, y) {
+                Some(Hit::Menu(i)) => {
+                    let action = self.menu.as_ref().and_then(|m| m.items.get(i)).map(|(_, a)| a.clone());
+                    self.menu = None;
+                    action.map(|a| self.run_action(a)).unwrap_or(false)
+                }
+                _ if !inside_overlay => {
+                    self.menu = None;
+                    true
+                }
+                _ => true,
+            };
+        }
         // A second press on the same spot within 400ms is a double-click: on a
         // tab it renames it, as the app's tab bar does.
         let now = std::time::Instant::now();
@@ -792,9 +1144,7 @@ impl App {
             .last_press
             .is_some_and(|(at, when)| at == (x, y) && now.duration_since(when) < std::time::Duration::from_millis(400));
         self.last_press = Some(((x, y), now));
-        if double
-            && let Some(Hit::Tab(id)) = self.at(x, y)
-        {
+        if double && let Some(Hit::Tab(id)) = self.at(x, y) {
             return self.run_action(Action::new("tab.rename").with("id", id));
         }
         // A click on a divider starts dragging it.
@@ -804,12 +1154,23 @@ impl App {
         }
         match self.at(x, y) {
             Some(Hit::Pane(pane)) => {
-                let area = self.hits.iter().rev().find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into())).map(|(_, r)| *r);
+                let area = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into()))
+                    .map(|(_, r)| *r);
                 let Some(area) = area else { return false };
                 let cell = (x - area.x, y - area.y);
                 let _ = self.focus_pane(&pane);
                 self.focus = Focus::Pane;
-                let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+                let address = self
+                    .ws
+                    .spaces
+                    .iter()
+                    .flat_map(|s| s.tabs.iter())
+                    .find_map(|t| t.root.get_pane(&pane))
+                    .map(|p| p.terminal.clone());
                 // Ctrl+click: an address under the pointer peeks that terminal,
                 // a URL opens with the system, as the app's links do.
                 if mods.ctrl
@@ -823,7 +1184,8 @@ impl App {
                 if takes_mouse && mods == vt::Mods::default() {
                     let Some(address) = address else { return false };
                     let Some(view) = self.views.get(&address) else { return false };
-                    let event = vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
+                    let event =
+                        vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
                     let bytes = view.mouse(event);
                     view.input(self.core(), &bytes);
                     return true;
@@ -944,6 +1306,11 @@ impl App {
                 true
             }
             Some(Hit::FoldAgent(address)) => self.toggle_folded_agent(&address),
+            Some(Hit::FoldGroup(key)) => self.toggle_group(&key),
+            Some(Hit::AgentsSort) => {
+                self.agents_sort = self.agents_sort.next();
+                true
+            }
             Some(Hit::PinAgent(address)) => {
                 let pinned = self.model.terminals.get(&address).is_none_or(|t| !t.pinned());
                 self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", pinned))
@@ -954,7 +1321,9 @@ impl App {
                 true
             }
             Some(Hit::Settings) => self.run_action(Action::new("app.settings")),
-            Some(Hit::MachineConnect(machine)) => self.run_action(Action::new("machine.connect").with("machine", machine)),
+            Some(Hit::MachineConnect(machine)) => {
+                self.run_action(Action::new("machine.connect").with("machine", machine))
+            }
             Some(Hit::PanelFiles) => self.run_action(Action::new("panel.files")),
             Some(Hit::PanelChanges) => self.run_action(Action::new("panel.changes")),
             Some(Hit::PanelClose) => {
@@ -1015,6 +1384,11 @@ impl App {
             }
             Some(Hit::CommitField) => self.run_action(Action::new("panel.commit")),
             Some(Hit::CommitButton) => self.run_action(Action::new("panel.commit")),
+            Some(Hit::Help) => {
+                self.help = !self.help;
+                true
+            }
+            Some(Hit::SettingsTab(_) | Hit::SettingsTheme(_) | Hit::SettingsSounds | Hit::SettingsReload) => true,
             Some(Hit::Divider(..)) => true,
             None => false,
         }
@@ -1058,7 +1432,11 @@ impl App {
         if let Some(range) = crate::links::path(&row, at.min(row.len())) {
             let path = row[range].to_string();
             let cwd = self.model.terminals.get(source).map(|t| t.cwd.clone()).unwrap_or_default();
-            let full = if path.starts_with('/') || cwd.is_empty() { path } else { format!("{}/{path}", cwd.trim_end_matches('/')) };
+            let full = if path.starts_with('/') || cwd.is_empty() {
+                path
+            } else {
+                format!("{}/{path}", cwd.trim_end_matches('/'))
+            };
             self.notice = Some(format!("opening {full}"));
             open_path(&full);
             return true;
@@ -1074,6 +1452,14 @@ impl App {
         true
     }
 
+    /// Folds a group in the agents panel away, or back.
+    pub(crate) fn toggle_group(&mut self, key: &str) -> bool {
+        if !self.folded_agents_list.remove(key) {
+            self.folded_agents_list.insert(key.into());
+        }
+        true
+    }
+
     fn toggle_machine(&mut self, machine: Option<String>) -> bool {
         let key = machine.unwrap_or_default();
         if !self.folded.remove(&key) {
@@ -1082,9 +1468,37 @@ impl App {
         true
     }
 
-    /// A right-click: the pane header's menu, or the terminal's own menu when
-    /// the program asked for the mouse (Shift+right-click is always ours).
+    /// A right-click: the context menu for the target under the pointer, or the
+    /// program's own menu when `herdr.right-click=program` and the program takes
+    /// the mouse (Shift+right-click is always Herdr's menu).
     fn right_click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        // Right-clicking while a non-menu overlay is open closes it.
+        if self.help || self.settings_open || self.prompt.is_some() || self.confirm.is_some() || self.palette.is_some()
+            || self.new_menu.is_some()
+        {
+            self.help = false;
+            self.help_filter.clear();
+            self.settings_open = false;
+            self.prompt = None;
+            self.confirm = None;
+            self.palette = None;
+            self.new_menu = None;
+            return true;
+        }
+        // If a context menu is already open, close it first; clicking inside it
+        // just dismisses it, while clicking elsewhere opens the new target's menu.
+        if self.menu.is_some() {
+            let inside = self.overlay_rect.is_some_and(|r| r.contains((x, y).into()));
+            self.menu = None;
+            if inside {
+                return true;
+            }
+        }
+        // An agent row in the agents panel: open/peek, pin/unpin, keep/park, kill.
+        if let Some(Hit::AgentRow(address) | Hit::SubRow(address)) = self.at(x, y) {
+            self.open_agent_menu(&address, x, y);
+            return true;
+        }
         // A machine's header: reconnect, rename or forget it.
         if let Some(Hit::MachineHeader(machine)) = self.at(x, y)
             && let Some(name) = machine
@@ -1094,34 +1508,48 @@ impl App {
                 ("Rename".to_string(), Action::new("machine.rename").with("machine", name.clone())),
                 ("Forget".to_string(), Action::new("machine.rm").with("machine", name.clone())),
             ];
-            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            let at = ratatui::layout::Rect { x, y, width: 22, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: name, items, pick: 0, at });
             return true;
         }
         if let Some(pane) = self.pane_at(x, y) {
-            let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
-            // Shift+right-click is always the window's, as the app says: the
-            // program's menu is for a plain right-click only.
+            let address = self
+                .ws
+                .spaces
+                .iter()
+                .flat_map(|s| s.tabs.iter())
+                .find_map(|t| t.root.get_pane(&pane))
+                .map(|p| p.terminal.clone());
+            // Right-click opens Herdr's menu by default (as herdr-app does);
+            // only terminals opted in with `herdr.right-click=program` forward
+            // plain right-clicks to a mouse-tracking program. Shift+right-click
+            // is always Herdr's menu.
+            let to_program = address
+                .as_ref()
+                .and_then(|a| self.model.terminals.get(a))
+                .is_some_and(|t| t.labels.get("herdr.right-click").is_some_and(|v| v == "program"));
             let takes_mouse = !mods.shift
+                && to_program
                 && address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
             if takes_mouse
                 && let (Some(address), Some(area)) = (
                     address.clone(),
                     self.hits.iter().rev().find(|(h, _)| *h == Hit::Pane(pane.clone())).map(|(_, r)| *r),
-                ) {
-                    let event = vt::Mouse {
-                        action: vt::Action::Press,
-                        button: vt::Button::Right,
-                        x: x.saturating_sub(area.x),
-                        y: y.saturating_sub(area.y),
-                        mods: vt::Mods::default(),
-                    };
-                    if let Some(view) = self.views.get(&address) {
-                        let bytes = view.mouse(event);
-                        view.input(self.core(), &bytes);
-                    }
-                    return true;
+                )
+            {
+                let event = vt::Mouse {
+                    action: vt::Action::Press,
+                    button: vt::Button::Right,
+                    x: x.saturating_sub(area.x),
+                    y: y.saturating_sub(area.y),
+                    mods: vt::Mods::default(),
+                };
+                if let Some(view) = self.views.get(&address) {
+                    let bytes = view.mouse(event);
+                    view.input(self.core(), &bytes);
                 }
+                return true;
+            }
             self.open_pane_menu(&pane, x, y);
             return true;
         }
@@ -1133,7 +1561,7 @@ impl App {
                 ("New tab".to_string(), Action::new("tab.new").with("space", space.unwrap_or_default())),
                 ("Close".to_string(), Action::new("tab.close").with("id", id)),
             ];
-            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 22, height: items.len() as u16 + 2 };
+            let at = ratatui::layout::Rect { x, y, width: 22, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Tab".into(), items, pick: 0, at });
             return true;
         }
@@ -1141,15 +1569,23 @@ impl App {
         if let Some(Hit::Space(id)) = self.at(x, y) {
             let mut items = vec![
                 ("Rename".to_string(), Action::new("space.rename").with("id", id.clone())),
-                ("New worktree".to_string(), Action::new("worktree.new").with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default())),
-                ("Open worktree".to_string(), Action::new("worktree.open").with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default())),
+                (
+                    "New worktree".to_string(),
+                    Action::new("worktree.new")
+                        .with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default()),
+                ),
+                (
+                    "Open worktree".to_string(),
+                    Action::new("worktree.open")
+                        .with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default()),
+                ),
             ];
             // A linked worktree can be removed; the main checkout cannot.
             if self.is_worktree_space(&id) {
                 items.push(("Remove worktree".to_string(), Action::new("worktree.remove").with("space", id.clone())));
             }
             items.push(("Close".to_string(), Action::new("space.close").with("id", id)));
-            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 26, height: items.len() as u16 + 2 };
+            let at = ratatui::layout::Rect { x, y, width: 26, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Space".into(), items, pick: 0, at });
             return true;
         }
@@ -1158,25 +1594,68 @@ impl App {
             self.open_pane_menu(&pane, x, y);
             return true;
         }
-        // The window itself: a new space, the keys, a theme.
+        // The window itself: the app's global menu first (settings, keybinds,
+        // reload config, detach), then what makes a space and picks a theme.
         if self.at(x, y).is_none() {
-            let items = vec![
-                ("New space".to_string(), Action::new("space.new")),
+            let mut items = vec![
+                ("Settings".to_string(), Action::new("app.settings")),
                 ("Keybinds".to_string(), Action::new("app.help")),
-                ("Theme: graphite".to_string(), Action::new("app.theme").with("name", "graphite")),
-                ("Theme: ink".to_string(), Action::new("app.theme").with("name", "ink")),
-                ("Theme: moss".to_string(), Action::new("app.theme").with("name", "moss")),
-                ("Theme: atom one dark".to_string(), Action::new("app.theme").with("name", "atom-one-dark")),
+                ("Reload config".to_string(), Action::new("app.reload_config")),
+                ("Detach".to_string(), Action::new("app.detach")),
+                ("New space".to_string(), Action::new("space.new")),
             ];
-            let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 24, height: items.len() as u16 + 2 };
+            for (name, label) in [
+                ("graphite", "Theme: graphite"),
+                ("ink", "Theme: ink"),
+                ("moss", "Theme: moss"),
+                ("atom-one-dark", "Theme: atom one dark"),
+            ] {
+                items.push((label.to_string(), Action::new("app.theme").with("name", name)));
+            }
+            let at = ratatui::layout::Rect { x, y, width: 24, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Herdr".into(), items, pick: 0, at });
             return true;
         }
         false
     }
 
+    fn open_agent_menu(&mut self, address: &str, x: u16, y: u16) {
+        let Some(term) = self.model.terminals.get(address) else { return };
+        let title = term.display().to_string();
+        let pinned = term.pinned();
+        let has_pane = self.ws.pane_of(address).is_some();
+        let mut items = vec![
+            if has_pane {
+                ("Open".to_string(), Action::new("pane.focus").with("terminal", address))
+            } else {
+                ("Peek".to_string(), Action::new("terminal.peek").with("terminal", address))
+            },
+            (
+                if pinned { "Unpin".to_string() } else { "Pin".to_string() },
+                Action::new("terminal.pin").with("terminal", address).with("pinned", !pinned),
+            ),
+        ];
+        if !has_pane {
+            items.push(("Keep as tab".to_string(), Action::new("terminal.keep").with("terminal", address)));
+        } else if let Some(parent) = term.parent.as_ref().and_then(|p| self.model.terminals.get(p)) {
+            items.push((
+                format!("Send back to {}", parent.display()),
+                Action::new("terminal.park").with("terminal", address),
+            ));
+        }
+        items.push(("Kill".to_string(), Action::new("terminal.kill").with("terminal", address)));
+        let at = ratatui::layout::Rect { x, y, width: 26, height: items.len() as u16 + 2 };
+        self.menu = Some(crate::app::Menu { title, items, pick: 0, at });
+    }
+
     fn open_pane_menu(&mut self, pane: &str, x: u16, y: u16) {
-        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(pane)).map(|p| p.terminal.clone());
+        let address = self
+            .ws
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find_map(|t| t.root.get_pane(pane))
+            .map(|p| p.terminal.clone());
         let mut items = vec![
             ("Rename".to_string(), Action::new("pane.rename").with("pane", pane)),
             ("Split right".to_string(), Action::new("pane.split").with("direction", "right").with("pane", pane)),
@@ -1189,13 +1668,19 @@ impl App {
             let to_program = term.labels.get("herdr.right-click").is_some_and(|v| v == "program");
             let label = if to_program { "Use Herdr right-click menu" } else { "Send right-clicks to pane" };
             let to = if to_program { "menu" } else { "program" };
-            items.push((label.to_string(), Action::new("terminal.right_click").with("terminal", term.address.clone()).with("to", to)));
+            items.push((
+                label.to_string(),
+                Action::new("terminal.right_click").with("terminal", term.address.clone()).with("to", to),
+            ));
             if let Some(parent) = term.parent.as_ref().and_then(|p| self.model.terminals.get(p)) {
-                items.push((format!("Send back to {}", parent.display()), Action::new("terminal.park").with("terminal", term.address.clone())));
+                items.push((
+                    format!("Send back to {}", parent.display()),
+                    Action::new("terminal.park").with("terminal", term.address.clone()),
+                ));
             }
         }
         items.push(("Close pane".to_string(), Action::new("pane.close").with("pane", pane)));
-        let at = ratatui::layout::Rect { x: x.min(60), y: y.min(20), width: 30, height: items.len() as u16 + 2 };
+        let at = ratatui::layout::Rect { x, y, width: 30, height: items.len() as u16 + 2 };
         self.menu = Some(crate::app::Menu { title: "Pane".into(), items, pick: 0, at });
     }
 
@@ -1227,12 +1712,24 @@ impl App {
             return true;
         }
         let Some((pane, start)) = self.drag.clone() else { return false };
-        let Some(area) = self.hits.iter().rev().find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into())).map(|(_, r)| *r) else {
+        let Some(area) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into()))
+            .map(|(_, r)| *r)
+        else {
             return false;
         };
         let end = (x.saturating_sub(area.x), y.saturating_sub(area.y));
         self.selection = Some((start, end));
-        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        let address = self
+            .ws
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find_map(|t| t.root.get_pane(&pane))
+            .map(|p| p.terminal.clone());
         if let Some(address) = address
             && let Some(view) = self.views.get_mut(&address)
         {
@@ -1274,9 +1771,12 @@ impl App {
         if let Some((from, _)) = self.pane_drag.take() {
             // The drop point is the last drag position; over another pane's
             // body they swap, over nothing it was a click.
-            let Some(target) = self.hits.iter().rev().find(|(h, r)| {
-                matches!(h, Hit::Pane(_)) && r.contains(self.hover.unwrap_or((0, 0)).into())
-            }) else {
+            let Some(target) = self
+                .hits
+                .iter()
+                .rev()
+                .find(|(h, r)| matches!(h, Hit::Pane(_)) && r.contains(self.hover.unwrap_or((0, 0)).into()))
+            else {
                 return false;
             };
             let Hit::Pane(target) = target.0.clone() else { return false };
@@ -1285,9 +1785,16 @@ impl App {
             }
             return false;
         }
+        let drag = self.drag.take();
         let Some(range) = self.selection.take() else { return false };
-        let Some((pane, _)) = self.drag.take() else { return false };
-        let address = self.ws.spaces.iter().flat_map(|s| s.tabs.iter()).find_map(|t| t.root.get_pane(&pane)).map(|p| p.terminal.clone());
+        let Some((pane, _)) = drag else { return false };
+        let address = self
+            .ws
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find_map(|t| t.root.get_pane(&pane))
+            .map(|p| p.terminal.clone());
         let Some(address) = address else { return false };
         let Some(view) = self.views.get(&address) else { return false };
         let text = view.selection_text(range);
@@ -1393,7 +1900,13 @@ pub(crate) fn bell() {
 pub(crate) fn open_path(path: &str) {
     let path = path.to_owned();
     std::thread::spawn(move || {
-        let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "cmd" } else { "xdg-open" };
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "cmd"
+        } else {
+            "xdg-open"
+        };
         let mut command = std::process::Command::new(program);
         if cfg!(windows) {
             command.args(["/c", "start", ""]);
@@ -1405,7 +1918,13 @@ pub(crate) fn open_path(path: &str) {
 pub(crate) fn open_url(url: &str) {
     let url = url.to_owned();
     std::thread::spawn(move || {
-        let program = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "cmd" } else { "xdg-open" };
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "cmd"
+        } else {
+            "xdg-open"
+        };
         let mut command = std::process::Command::new(program);
         if cfg!(windows) {
             command.args(["/c", "start", ""]);
@@ -1614,5 +2133,111 @@ mod tests {
         assert_eq!(at(Hit::AgentRow("t1".into()), 5, 8), None, "past it");
         assert_eq!(at(Hit::Pane("p1".into()), 40, 20), Some(hits[3].1));
         assert_eq!(at(Hit::Pane("p1".into()), 10, 20), None, "over the sidebar");
+    }
+
+    #[test]
+    fn context_menu_hover_updates_pick_and_click_outside_closes() {
+        let mut app = App::new();
+        let rect = ratatui::layout::Rect { x: 10, y: 5, width: 22, height: 5 };
+        app.overlay_rect = Some(rect);
+        app.menu = Some(crate::app::Menu {
+            title: "Pane".into(),
+            items: vec![
+                ("Rename".into(), Action::new("pane.rename")),
+                ("Zoom".into(), Action::new("pane.zoom")),
+                ("Close pane".into(), Action::new("pane.close")),
+            ],
+            pick: 0,
+            at: rect,
+        });
+        app.hits = vec![
+            (Hit::Pane("p1".into()), ratatui::layout::Rect { x: 0, y: 0, width: 100, height: 40 }),
+            (Hit::Menu(0), ratatui::layout::Rect { x: 11, y: 6, width: 20, height: 1 }),
+            (Hit::Menu(1), ratatui::layout::Rect { x: 11, y: 7, width: 20, height: 1 }),
+            (Hit::Menu(2), ratatui::layout::Rect { x: 11, y: 8, width: 20, height: 1 }),
+        ];
+
+        // Hovering row 2 moves pick and returns true so the frame redraws.
+        let moved = app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 15,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(moved, "hover change must trigger redraw");
+        assert_eq!(app.menu.as_ref().unwrap().pick, 2);
+
+        // Wheel wraps around inside the menu.
+        let scrolled = app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 15,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(scrolled);
+        assert_eq!(app.menu.as_ref().unwrap().pick, 0, "scroll down wraps to 0");
+
+        // Clicking outside overlay_rect dismisses the menu cleanly.
+        let clicked = app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(clicked);
+        assert!(app.menu.is_none(), "clicking outside closes the context menu");
+    }
+
+    #[test]
+    fn settings_dialog_is_interactive_by_keyboard_and_mouse() {
+        let mut app = App::new();
+        app.settings_open = true;
+        app.settings_section = "look".into();
+        app.theme = "graphite".into();
+        app.overlay_rect = Some(ratatui::layout::Rect { x: 10, y: 5, width: 66, height: 16 });
+        app.hits = vec![
+            (Hit::SettingsTab("alerts".into()), ratatui::layout::Rect { x: 20, y: 7, width: 8, height: 1 }),
+            (Hit::SettingsTheme("ink".into()), ratatui::layout::Rect { x: 20, y: 9, width: 5, height: 1 }),
+            (Hit::SettingsSounds, ratatui::layout::Rect { x: 12, y: 11, width: 30, height: 1 }),
+        ];
+
+        // Click theme pill -> switches theme.
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 21,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.theme, "ink");
+
+        // Click Alerts tab, then click Sounds toggle.
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 21,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.settings_section, "alerts");
+        assert!(app.sounds);
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 11,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.sounds, "clicking sounds row toggles it");
+
+        // Space also toggles sounds in Alerts section.
+        app.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), None);
+        assert!(app.sounds);
+
+        // Clicking outside closes settings.
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.settings_open, "clicking outside closes settings");
     }
 }
