@@ -5,7 +5,7 @@ mod common;
 
 use common::{Session, Window, agent_line, marker};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use herdr_tui::app::{Focus, RightSide};
+use hctui::app::{Focus, RightSide};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -140,7 +140,7 @@ fn the_quit_button_and_ctrl_q_both_leave_with_the_programs_running() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::Quit)
+        .find(|(h, _)| *h == hctui::app::Hit::Quit)
         .map(|(_, r)| *r)
         .expect("the quit button is drawn");
     assert!(window.row(quit.y).contains("quit"), "it says what it does");
@@ -218,7 +218,7 @@ fn the_new_space_dialog_refuses_a_folder_that_isnt_there() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::NewSpace)
+        .find(|(h, _)| *h == hctui::app::Hit::NewSpace)
         .map(|(_, r)| *r)
         .expect("+ New space is drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x + 1, plus.y);
@@ -251,7 +251,7 @@ fn a_click_opens_a_tab() {
     let mut window = Window::open(&session);
     window.until("the first tab", |w| w.screen().contains("first screen"));
     // The second tab, in the order the bar draws them.
-    let tab = window.app.hits.iter().filter(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).nth(1).map(|(_, r)| *r);
+    let tab = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))).nth(1).map(|(_, r)| *r);
     let tab = tab.expect("the second tab is drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), tab.x + 1, tab.y);
     window.until("the second tab", |w| w.screen().contains("second screen"));
@@ -288,7 +288,7 @@ fn a_drag_over_the_pane_selects_text() {
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.contains_key(&address));
     let pane =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     let y = pane.y;
     window.mouse(MouseEventKind::Down(MouseButton::Left), pane.x, y);
     window.mouse(MouseEventKind::Drag(MouseButton::Left), pane.x + 5, y);
@@ -308,7 +308,7 @@ fn shift_wheel_walks_history_and_the_plain_wheel_goes_to_the_program() {
     let mut window = Window::open(&session);
     window.until("the output", |w| w.screen().contains("200"));
     let pane =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     window.mouse_with(MouseEventKind::ScrollUp, pane.x + 2, pane.y + 2, KeyModifiers::SHIFT);
     window.until("history", |w| w.app.views[&address].offset > 0);
     let scrolled = window.app.views[&address].offset;
@@ -342,11 +342,11 @@ fn a_program_that_takes_the_mouse_gets_the_click() {
     session.wait_live(&address);
     let mut window = Window::open(&session);
     window.until("the pane to take the mouse", |w| {
-        w.app.views.get(&address).is_some_and(herdr_tui::term::View::takes_mouse)
+        w.app.views.get(&address).is_some_and(hctui::term::View::takes_mouse)
     });
     window.chord(KeyCode::Char('t'), CTRL);
     let pane =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), pane.x + 1, pane.y);
     // The press at cell (1,0) is `ESC [ < 0 ; 2 ; 1 M`, echoed back.
     session.wait_text(&address, "<0;2;1M");
@@ -397,7 +397,7 @@ fn the_agents_panel_lists_every_agent_by_priority() {
     let order = window.app.agent_order();
     assert_eq!(order.first().map(String::as_str), Some(blocked.as_str()), "blocked first");
     // Both agent rows are drawn in the panel.
-    let rows = window.app.hits.iter().filter(|(h, _)| matches!(h, herdr_tui::app::Hit::AgentRow(_))).count();
+    let rows = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::AgentRow(_))).count();
     assert_eq!(rows, 2, "both agents are listed: {screen}");
 }
 
@@ -415,7 +415,7 @@ fn an_agent_with_no_space_still_shows_in_the_panel() {
     let screen = window.screen();
     assert!(screen.contains("Agents"), "the panel's header: {screen}");
     assert!(
-        window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(loose.clone())),
+        window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(loose.clone())),
         "the agent with no space is drawn: {screen}"
     );
 }
@@ -429,21 +429,21 @@ fn an_agents_sub_agents_fold_under_it_in_the_sidebar() {
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
     window
-        .until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
+        .until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(child.clone())));
     window.resize(110, 40);
     // The chevron folds the child away, and it comes back.
     let fold = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::FoldAgent(parent.clone()))
         .map(|(_, r)| *r)
         .expect("the chevron");
     window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
     assert!(window.app.folded_agents.contains(&parent), "the parent is folded");
     window.draw();
     assert!(
-        !window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())),
+        !window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(child.clone())),
         "the child's row is gone"
     );
 }
@@ -454,17 +454,17 @@ fn the_tab_bars_plus_opens_the_new_tab_menu() {
     let folder = session.root.join("home");
     session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("here")], "here");
     let mut window = Window::open(&session);
-    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
-    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
     let menu = window.app.new_menu.as_ref().expect("the new-tab menu opened");
     let rows = menu.rows();
-    assert!(matches!(rows.first(), Some(herdr_tui::app::NewRow::Terminal)), "the terminal comes first");
-    assert!(matches!(rows.last(), Some(herdr_tui::app::NewRow::OpenWorktree)), "open worktree last");
-    assert!(rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::NewSpace)), "a new space is offered");
-    assert!(rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::NewWorktree)), "and a new worktree");
+    assert!(matches!(rows.first(), Some(hctui::app::NewRow::Terminal)), "the terminal comes first");
+    assert!(matches!(rows.last(), Some(hctui::app::NewRow::OpenWorktree)), "open worktree last");
+    assert!(rows.iter().any(|r| matches!(r, hctui::app::NewRow::NewSpace)), "a new space is offered");
+    assert!(rows.iter().any(|r| matches!(r, hctui::app::NewRow::NewWorktree)), "and a new worktree");
     assert!(
-        rows.iter().any(|r| matches!(r, herdr_tui::app::NewRow::Agent(a, _) if a.key == "claude")),
+        rows.iter().any(|r| matches!(r, hctui::app::NewRow::Agent(a, _) if a.key == "claude")),
         "the agents the app's table knows are offered"
     );
     window.draw();
@@ -478,8 +478,8 @@ fn the_new_tab_menus_terminal_row_starts_a_shell_without_asking() {
     let folder = session.root.join("home");
     session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
     let mut window = Window::open(&session);
-    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
-    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
     // Enter on the first row (the terminal) starts a shell; it never asks.
     window.press(KeyCode::Enter, NONE);
@@ -494,12 +494,12 @@ fn the_new_tab_menus_digit_starts_an_installed_agent() {
     let folder = session.root.join("home");
     session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
     let mut window = Window::open(&session);
-    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab));
-    let plus = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
     // Pretend `claude` is installed, and press 1: it starts it in a new tab.
     let menu = window.app.new_menu.as_mut().expect("the menu");
-    menu.agents = herdr_tui::programs::with_installed(|program| program == "claude");
+    menu.agents = hctui::programs::with_installed(|program| program == "claude");
     window.press(KeyCode::Char('1'), NONE);
     assert!(window.app.new_menu.is_none(), "the menu closed");
     // The core runs the agent's argv. `claude` isn't installed here, so it
@@ -553,7 +553,7 @@ fn an_agent_that_starts_needing_you_raises_a_toast() {
     window.draw();
     assert!(window.screen().contains("needs you"), "the toast is drawn");
     // Clicking it goes to the agent and closes the toast.
-    let area = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Toast).map(|(_, r)| *r).unwrap();
+    let area = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Toast).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), area.x + 2, area.y);
     assert!(window.app.toast.is_none(), "the toast closed");
 }
@@ -580,17 +580,17 @@ fn a_machine_that_needs_a_login_shows_the_command() {
     window.until("the space", |w| w.screen().contains("This computer"));
     window.app.model.machines.insert(
         "vps".into(),
-        herdr_tui::model::Machine { name: "vps".into(), state: "needs_login".into(), ..Default::default() },
+        hctui::model::Machine { name: "vps".into(), state: "needs_login".into(), ..Default::default() },
     );
     // Room for the machine's group below the space.
     window.resize(110, 44);
     // The machine's group and its login line are drawn, even if below the fold.
     assert!(
-        window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::MachineHeader(Some("vps".into()))),
+        window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::MachineHeader(Some("vps".into()))),
         "the machine's header is drawn"
     );
     let copy_hit =
-        window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineLogin("vps".into())).map(|(_, r)| *r);
+        window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::MachineLogin("vps".into())).map(|(_, r)| *r);
     assert!(copy_hit.is_some(), "the login command and its copy button are drawn");
 }
 
@@ -602,7 +602,7 @@ fn a_machine_whose_programs_stop_at_logout_warns() {
     window.until("the space", |w| w.screen().contains("This computer"));
     window.app.model.machines.insert(
         "box".into(),
-        herdr_tui::model::Machine {
+        hctui::model::Machine {
             name: "box".into(),
             state: "connected".into(),
             keeps_running_after_logout: Some(false),
@@ -611,7 +611,7 @@ fn a_machine_whose_programs_stop_at_logout_warns() {
     );
     window.draw();
     assert!(
-        window.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::MachineLogout(_))),
+        window.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::MachineLogout(_))),
         "the warning is drawn"
     );
 }
@@ -626,7 +626,7 @@ fn a_send_binding_types_into_the_program() {
     window.until("the pane attached", |w| w.app.views.get(&address).is_some_and(|v| v.channel.is_some()));
     window.chord(KeyCode::Char('t'), CTRL);
     // `send:<text>` types text the key names, not a command.
-    window.app.run_action(herdr_tui::command::Action::new("__send").with("text", "typed by send"));
+    window.app.run_action(hctui::command::Action::new("__send").with("text", "typed by send"));
     window.pump();
     session.wait_text(&address, "typed by send");
 }
@@ -652,7 +652,7 @@ fn the_settings_sheet_shows_look_alerts_and_machines() {
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
-    window.app.run_action(herdr_tui::command::Action::new("app.settings"));
+    window.app.run_action(hctui::command::Action::new("app.settings"));
     window.draw();
     assert!(window.app.settings_open, "the settings sheet is open");
     let screen = window.screen();
@@ -677,10 +677,10 @@ fn the_settings_sheet_reloads_the_files_with_r() {
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
-    window.app.run_action(herdr_tui::command::Action::new("app.settings"));
+    window.app.run_action(hctui::command::Action::new("app.settings"));
     window.draw();
     assert!(window.screen().contains("reload config"), "the sheet says the key: {}", window.screen());
-    let config_dir = session.root.join("config").join("herdr-tui");
+    let config_dir = session.root.join("config").join("hctui");
     std::fs::write(config_dir.join("settings.json"), r#"{"theme":"ink"}"#).unwrap();
     window.press(KeyCode::Char('r'), NONE);
     assert_eq!(window.app.theme, "ink", "`r` reread the file");
@@ -695,15 +695,15 @@ fn reload_config_reads_the_keys_and_settings_files_again() {
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
     // The person edits settings.json while the window runs.
-    let config_dir = session.root.join("config").join("herdr-tui");
+    let config_dir = session.root.join("config").join("hctui");
     std::fs::write(config_dir.join("settings.json"), r#"{"theme":"moss","sidebar":false}"#).unwrap();
-    window.app.run_action(herdr_tui::command::Action::new("app.reload_config"));
+    window.app.run_action(hctui::command::Action::new("app.reload_config"));
     assert_eq!(window.app.theme, "moss", "the theme the file now names");
     assert!(!window.app.sidebar_open, "and the part it now hides");
     assert_eq!(window.app.notice.as_deref(), Some("config reloaded"));
     // A broken file keeps what was in force and says why.
     std::fs::write(config_dir.join("settings.json"), "{not json").unwrap();
-    window.app.run_action(herdr_tui::command::Action::new("app.reload_config"));
+    window.app.run_action(hctui::command::Action::new("app.reload_config"));
     assert_eq!(window.app.theme, "moss", "the broken file changed nothing");
     let notice = window.app.notice.clone().unwrap_or_default();
     assert!(notice.contains("settings.json"), "the file is named: {notice}");
@@ -716,7 +716,7 @@ fn detach_leaves_the_core_and_its_programs_running() {
     let mut window = Window::open(&session);
     window.until("the terminal", |w| w.screen().contains("stays"));
     // The window's own menu, as a person opens it: Detach is one of the rows.
-    window.app.run_action(herdr_tui::command::Action::new("app.detach"));
+    window.app.run_action(hctui::command::Action::new("app.detach"));
     assert!(window.app.quitting(), "the window leaves");
     // What it leaves behind is the core's: the program keeps running.
     session.wait_live(&address);
@@ -729,7 +729,7 @@ fn the_wheel_over_the_tab_bar_switches_tabs() {
     let (_one, _two) = two_tabs(&session);
     let mut window = Window::open(&session);
     window.until("the first tab", |w| w.screen().contains("first screen"));
-    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
     let before = window.app.ws.space().and_then(|s| s.active.clone());
     window.mouse(MouseEventKind::ScrollDown, tab.x + 1, tab.y);
     let after = window.app.ws.space().and_then(|s| s.active.clone());
@@ -741,8 +741,8 @@ fn a_double_click_on_a_tab_asks_for_a_new_name() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     let mut window = Window::open(&session);
-    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))));
-    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))));
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
     // Two presses in the same spot, close in time. They go straight to the
     // app: a pump between them can take longer than a double click may.
     let at = |kind| crossterm::event::MouseEvent { kind, column: tab.x + 1, row: tab.y, modifiers: NONE };
@@ -758,8 +758,8 @@ fn dragging_a_tab_onto_another_reorders_them() {
     let (_one, _two) = two_tabs(&session);
     let mut window = Window::open(&session);
     window.until("both tabs", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
-    let tabs: Vec<(herdr_tui::app::Hit, ratatui::layout::Rect)> =
-        window.app.hits.iter().filter(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).cloned().collect();
+    let tabs: Vec<(hctui::app::Hit, ratatui::layout::Rect)> =
+        window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))).cloned().collect();
     let (first, second) = (tabs[0].1, tabs[1].1);
     let first_id = window.app.ws.space().unwrap().tabs[0].id.clone();
     // Press the first tab, drag to the second, release.
@@ -783,12 +783,12 @@ fn a_ctrl_click_on_a_terminal_address_peeks_it() {
         w.app.views.get_mut(&parent).is_some_and(|v| v.frame().lines().iter().any(|l| l.contains(&child)))
     });
     // Focus the parent's pane, so its screen is the one shown.
-    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", parent.clone()));
+    window.app.run_action(hctui::command::Action::new("pane.focus").with("terminal", parent.clone()));
     window.pump();
     window.draw();
     // Find the address's cell on the parent's screen, then ctrl-click it.
     let pane =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     let (row_at, col) = {
         let view = window.app.views.get_mut(&parent).unwrap();
         let frame = view.frame();
@@ -818,9 +818,9 @@ fn a_word_selection_takes_the_whole_word() {
     let address = session.run_showing(&["sh", "-c", "printf 'alpha beta gamma\\n'; sleep 60"], "alpha beta gamma");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.get_mut(&address).is_some_and(|v| v.frame().line(0).contains("beta")));
-    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", address.clone()));
+    window.app.run_action(hctui::command::Action::new("pane.focus").with("terminal", address.clone()));
     window.app.run_action(
-        herdr_tui::command::Action::new("terminal.select")
+        hctui::command::Action::new("terminal.select")
             .with("terminal", address.clone())
             .with("at", serde_json::json!({"row": 0, "col": 8}))
             .with("mode", "word"),
@@ -830,7 +830,7 @@ fn a_word_selection_takes_the_whole_word() {
     let view = window.app.views.get_mut(&address).unwrap();
     let (anchor, end) = window.app.selection_grid.expect("a selection");
     assert_eq!(view.screen.text_grid_mode(anchor, end, "word"), "beta");
-    window.app.run_action(herdr_tui::command::Action::new("terminal.copy"));
+    window.app.run_action(hctui::command::Action::new("terminal.copy"));
     assert_eq!(window.app.notice.as_deref(), Some("copied 4 characters"), "the whole word is copied");
 }
 
@@ -842,7 +842,7 @@ fn a_tab_made_without_focus_is_added_but_not_shown() {
     window.until("the first tab", |w| w.screen().contains("first screen"));
     let active = window.app.ws.space().and_then(|s| s.active.clone());
     window.app.run_action(
-        herdr_tui::command::Action::new("tab.new")
+        hctui::command::Action::new("tab.new")
             .with("argv", serde_json::json!(["sh", "-c", &marker("quiet screen")]))
             .with("focus", false),
     );
@@ -861,7 +861,7 @@ fn a_space_made_without_focus_does_not_take_the_window() {
     window.until("the space", |w| w.screen().contains("first screen"));
     let active = window.app.ws.active.clone();
     window.app.run_action(
-        herdr_tui::command::Action::new("space.new")
+        hctui::command::Action::new("space.new")
             .with("folder", "/tmp")
             .with("argv", serde_json::json!(["sh", "-c", &marker("background space")]))
             .with("focus", false),
@@ -886,11 +886,11 @@ fn a_terminal_can_be_shown_in_a_pane_and_the_pane_goes_back() {
         .and_then(|t| t.root.panes().first().map(|p| p.id.clone()))
         .expect("a pane");
     window.app.run_action(
-        herdr_tui::command::Action::new("terminal.show").with("terminal", two.clone()).with("pane", pane.clone()),
+        hctui::command::Action::new("terminal.show").with("terminal", two.clone()).with("pane", pane.clone()),
     );
     window.until("the other terminal's screen", |w| w.screen().contains("second screen"));
     // No terminal named: the pane goes back to the one it had.
-    window.app.run_action(herdr_tui::command::Action::new("terminal.show").with("pane", pane.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.show").with("pane", pane.clone()));
     window.until("the first terminal again", |w| w.screen().contains("first screen"));
     assert!(!window.screen().contains("second screen"));
 }
@@ -907,11 +907,11 @@ fn a_ctrl_click_on_a_file_path_opens_it() {
     window.until("the path", |w| {
         w.app.views.get_mut(&address).is_some_and(|v| v.frame().line(0).contains("src/main.rs"))
     });
-    window.app.run_action(herdr_tui::command::Action::new("pane.focus").with("terminal", address.clone()));
+    window.app.run_action(hctui::command::Action::new("pane.focus").with("terminal", address.clone()));
     window.pump();
     window.draw();
     let pane =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     let (row_at, col) = {
         let view = window.app.views.get_mut(&address).unwrap();
         let frame = view.frame();
@@ -964,7 +964,7 @@ fn a_keys_file_object_binding_runs_its_command() {
     // The app's object form binds a command with its args by name.
     window.app.keys.global.insert(
         "ctrl-shift-g".into(),
-        herdr_tui::config::Binding::Object {
+        hctui::config::Binding::Object {
             command: "space.rename".into(),
             args: [("name".to_string(), serde_json::json!("from the key"))].into_iter().collect(),
         },
@@ -991,7 +991,7 @@ fn a_coding_agent_opens_as_its_chat_and_the_header_switches() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::Terminal)
+        .find(|(h, _)| *h == hctui::app::Hit::Terminal)
         .map(|(_, r)| *r)
         .expect("the Term button");
     window.mouse(MouseEventKind::Down(MouseButton::Left), term.x, term.y);
@@ -1001,7 +1001,7 @@ fn a_coding_agent_opens_as_its_chat_and_the_header_switches() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::Chat)
+        .find(|(h, _)| *h == hctui::app::Hit::Chat)
         .map(|(_, r)| *r)
         .expect("the Chat button");
     window.mouse(MouseEventKind::Down(MouseButton::Left), chat.x, chat.y);
@@ -1030,7 +1030,7 @@ fn clicking_the_chat_box_puts_the_keys_in_it() {
     window.draw();
     // The box is a click target: a click on it takes the keys, and typing
     // lands in the composer, not in the program.
-    let box_ = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Composer).map(|(_, r)| *r);
+    let box_ = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Composer).map(|(_, r)| *r);
     let box_ = box_.expect("the message box is a click target");
     window.app.focus = Focus::Pane;
     window.mouse(MouseEventKind::Down(MouseButton::Left), box_.x + 2, box_.y + 1);
@@ -1054,7 +1054,7 @@ fn the_chat_box_shows_a_caret_with_and_without_the_keys() {
     // box (a terminal draws that as the blinking caret).
     assert_eq!(window.focus(), Focus::Composer);
     let (x, y) = window.caret();
-    let box_ = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Composer).map(|(_, r)| *r).unwrap();
+    let box_ = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Composer).map(|(_, r)| *r).unwrap();
     assert!(
         x > box_.x && x < box_.right() && y > box_.y && y < box_.bottom(),
         "the caret is inside the box: ({x}, {y}) in {box_:?}"
@@ -1080,7 +1080,7 @@ fn the_chat_box_shows_a_caret_with_and_without_the_keys() {
 /// the frame lays them out.
 #[test]
 fn every_main_click_target_is_drawn() {
-    use herdr_tui::app::Hit;
+    use hctui::app::Hit;
     let session = Session::new();
     let address = session.run(&["sh", "-c", &agent_line("claude")]);
     session.wait_live(&address);
@@ -1138,8 +1138,8 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
 
     let mut window = Window::open(&session);
     window.until("all agents drawn", |w| {
-        w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(blocked.clone()))
-            && w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(sub.clone()))
+        w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone()))
+            && w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(sub.clone()))
     });
     window.resize(110, 40);
     window.draw();
@@ -1149,28 +1149,28 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::FoldGroup(k) if k == "sec-4"))
+        .find(|(h, _)| matches!(h, hctui::app::Hit::FoldGroup(k) if k == "sec-4"))
         .map(|(_, r)| *r)
         .expect("Needs you header");
     let blocked_rect = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(blocked.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone()))
         .map(|(_, r)| *r)
         .expect("blocked agent row");
     let working_rect = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(working.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::AgentRow(working.clone()))
         .map(|(_, r)| *r)
         .expect("working agent row");
     let sub_rect = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::SubRow(sub.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::SubRow(sub.clone()))
         .map(|(_, r)| *r)
         .expect("sub-agent row");
 
@@ -1210,14 +1210,14 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
     window.mouse(MouseEventKind::Down(MouseButton::Left), header_rect.x + 6, header_rect.y);
     window.draw();
     assert!(
-        !window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(blocked.clone())),
+        !window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone())),
         "clicking header label folds the group"
     );
     // Click again to unfold.
     window.mouse(MouseEventKind::Down(MouseButton::Left), header_rect.x + 6, header_rect.y);
     window.draw();
     assert!(
-        window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(blocked.clone())),
+        window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone())),
         "clicking header again unfolds the group"
     );
 
@@ -1226,7 +1226,7 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::AgentRow(blocked.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone()))
         .map(|(_, r)| *r)
         .unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Right), agent_row.x + 4, agent_row.y);
@@ -1243,7 +1243,7 @@ fn context_menu_hover_moves_selection_highlight_and_outside_click_closes() {
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ctx"));
 
-    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     // Right-click inside the pane (even past col 60 / row 20) to open its context menu.
     let click_x = (pane.x + 45).min(pane.right().saturating_sub(2));
     let click_y = (pane.y + 15).min(pane.bottom().saturating_sub(2));
@@ -1252,8 +1252,8 @@ fn context_menu_hover_moves_selection_highlight_and_outside_click_closes() {
     assert!(window.app.menu.is_some(), "context menu opened");
     assert_eq!(window.app.menu.as_ref().unwrap().pick, 0);
 
-    let row0 = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).unwrap();
-    let row2 = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(2)).map(|(_, r)| *r).unwrap();
+    let row0 = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Menu(0)).map(|(_, r)| *r).unwrap();
+    let row2 = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Menu(2)).map(|(_, r)| *r).unwrap();
     let theme = window.app.theme_obj();
 
     // Initially row 0 carries the selection highlight (`t.pill` bg + `▸`) and row 2 does not.
@@ -1297,10 +1297,10 @@ fn right_click_respects_herdr_right_click_label_and_shift_override() {
     session.wait_live(&address);
     let mut window = Window::open(&session);
     window.until("the pane to take the mouse", |w| {
-        w.app.views.get(&address).is_some_and(herdr_tui::term::View::takes_mouse)
+        w.app.views.get(&address).is_some_and(hctui::term::View::takes_mouse)
     });
     window.chord(KeyCode::Char('t'), CTRL);
-    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
+    let pane = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
 
     // Default (no herdr.right-click=program): right-click opens Herdr's pane menu.
     window.mouse(MouseEventKind::Down(MouseButton::Right), pane.x + 2, pane.y + 1);
@@ -1309,7 +1309,7 @@ fn right_click_respects_herdr_right_click_label_and_shift_override() {
 
     // Opt in to forwarding right-clicks to the program.
     window.app.run_action(
-        herdr_tui::command::Action::new("terminal.right_click").with("terminal", address.clone()).with("to", "program"),
+        hctui::command::Action::new("terminal.right_click").with("terminal", address.clone()).with("to", "program"),
     );
     window.until("label updated", |w| {
         w.app
@@ -1378,15 +1378,15 @@ fn tab_bar_plus_sits_right_after_last_tab_and_adds_new_pane() {
     session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
     let mut window = Window::open(&session);
     window.until("the tab and plus", |w| {
-        w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_)))
-            && w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab)
+        w.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::Tab(_)))
+            && w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab)
     });
 
     let last_tab = window
         .app
         .hits
         .iter()
-        .filter(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_)))
+        .filter(|(h, _)| matches!(h, hctui::app::Hit::Tab(_)))
         .map(|(_, r)| *r)
         .max_by_key(|r| r.right())
         .unwrap();
@@ -1394,14 +1394,14 @@ fn tab_bar_plus_sits_right_after_last_tab_and_adds_new_pane() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::NewTab)
+        .find(|(h, _)| *h == hctui::app::Hit::NewTab)
         .map(|(_, r)| *r)
         .unwrap();
     let files = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::PanelFiles)
+        .find(|(h, _)| *h == hctui::app::Hit::PanelFiles)
         .map(|(_, r)| *r)
         .unwrap();
 
@@ -1462,13 +1462,13 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
         .expect("hc runs");
     assert!(out.status.success(), "hc failed: {}", String::from_utf8_lossy(&out.stderr));
 
-    let (tx, rx) = herdr_tui::core::channel();
-    let mut app = herdr_tui::app::App::new();
+    let (tx, rx) = hctui::core::channel();
+    let mut app = hctui::app::App::new();
     app.connect_with(tx, env).expect("connect");
     let backend = ratatui::backend::TestBackend::new(120, 36);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    let draw = |app: &mut herdr_tui::app::App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
-        term.draw(|f| herdr_tui::ui::draw(f, app)).unwrap();
+    let draw = |app: &mut hctui::app::App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        term.draw(|f| hctui::ui::draw(f, app)).unwrap();
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -1476,7 +1476,7 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
             app.message(msg);
         }
         draw(&mut app, &mut terminal);
-        if app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::NewTab) {
+        if app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab) {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "timed out waiting for NewTab");
@@ -1486,7 +1486,7 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
     let plus = app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::NewTab)
+        .find(|(h, _)| *h == hctui::app::Hit::NewTab)
         .map(|(_, r)| *r)
         .unwrap();
     app.mouse(crossterm::event::MouseEvent {
@@ -1560,12 +1560,12 @@ fn new_codex_waiting_on_confirmation_shows_prompt_in_chat_and_opens_terminal_on_
         .app
         .hits
         .iter()
-        .filter(|(h, _)| *h == herdr_tui::app::Hit::Terminal)
+        .filter(|(h, _)| *h == hctui::app::Hit::Terminal)
         .max_by_key(|(_, r)| r.y)
         .map(|(_, r)| *r)
         .expect("in-chat Open Terminal button hit");
     assert!(open_btn.y > 2, "button is inside the chat body, not just the header: {open_btn:?}");
     window.mouse(MouseEventKind::Down(MouseButton::Left), open_btn.x + 2, open_btn.y);
     assert_eq!(window.app.right_side(), RightSide::Terminal, "clicking the button switches to Terminal mode");
-    assert_eq!(window.app.focus, herdr_tui::app::Focus::Pane, "focus goes to the terminal pane for immediate input");
+    assert_eq!(window.app.focus, hctui::app::Focus::Pane, "focus goes to the terminal pane for immediate input");
 }

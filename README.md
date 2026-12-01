@@ -1,4 +1,4 @@
-# herdr-tui
+# hctui
 
 A terminal window on [herdr-core](../herdr-core), the same window the desktop
 app is, in a terminal. The core runs the programs; this draws them: spaces and
@@ -16,13 +16,13 @@ a live terminal or as the agent's chat, and a composer that types into it.
  + New space          │  ┌ Message claude ─────────────────────────────┐
  + Add machine        │  │ + Enter send · Alt+Enter newline           │
                       │  └────────────────────────────────────────────┘
- ◦ herdr-tui ? help … │                                       quit ^Q
+ ◦ hctui ? help …     │                                       quit ^Q
 ```
 
 It is a client, like the desktop app: nothing here keeps a program alive, and
 quitting leaves every terminal running in the core. Spaces, tabs and splits
 live in the core's shared `herdr-app` document, so a screen here and the
-desktop app (or another `herdr-tui`) on the same core see the same structure.
+desktop app (or another `hctui`) on the same core see the same structure.
 
 ## Running
 
@@ -32,7 +32,7 @@ cargo run --release
 
 It talks to the core through `hc connect`, so it reaches the same core `hc`
 does (`HC_SESSION` picks one) and `hc` starts it when none is running. The only
-requirement is `hc` on `PATH`. On first run it writes `~/.config/herdr-tui/`
+requirement is `hc` on `PATH`. On first run it writes `~/.config/hctui/`
 with a default `keys.json` and `settings.json`, both editable.
 
 ## What it does, as the desktop app does
@@ -77,7 +77,7 @@ with a default `keys.json` and `settings.json`, both editable.
 
 The window's own chords are the app's, where a terminal can send them; plain
 ctrl+letters and ctrl+[ stay with the program, since shells and editors need
-them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
+them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 `global` and `terminal`, actions `name:arg` or an object with args).
 
 | key | what |
@@ -116,7 +116,7 @@ them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
 
 ## Configuration
 
-`~/.config/herdr-tui/` (`$HERDR_TUI_HOME` overrides it):
+`~/.config/hctui/` (`$HCTUI_HOME` overrides it):
 
 - `keys.json` — what every key does, in the app's format.
 - `settings.json` — `theme` (`graphite`, `ink`, `moss`, `paper`,

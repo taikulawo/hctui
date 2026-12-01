@@ -1,4 +1,4 @@
-//! herdr-tui: a terminal window on herdr-core. The window arranges nothing;
+//! hctui: a terminal window on herdr-core. The window arranges nothing;
 //! the core runs everything. Spaces, tabs and agents on the left; the focused
 //! agent as a live terminal or as its chat transcript; a composer that types
 //! into it.

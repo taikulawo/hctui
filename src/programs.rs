@@ -228,7 +228,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
 
-        let home = std::env::temp_dir().join(format!("herdr-tui-programs-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("hctui-programs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let nvm_bin = home.join("nvm/v24/bin");
         std::fs::create_dir_all(&nvm_bin).unwrap();

@@ -16,11 +16,11 @@ fn the_files_panel_lists_the_focused_folders_entries() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.until("the listing", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "README.md"))
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "README.md"))
     });
-    let herdr_tui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
+    let hctui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
     assert!(panel.root.iter().any(|e| e.name == "src" && e.dir), "the folder is there");
     window.draw();
     assert!(window.screen().contains("README.md"), "the panel draws its entries");
@@ -45,9 +45,9 @@ fn the_changes_panel_shows_a_folders_git_status() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.app.run_action(hctui::command::Action::new("panel.changes"));
     window.until("the change", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if p.changes.iter().any(|c| c.path == "tracked.txt"))
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if p.changes.iter().any(|c| c.path == "tracked.txt"))
     });
     window.draw();
     assert!(window.screen().contains("tracked.txt"), "the panel lists the changed file");
@@ -62,12 +62,12 @@ fn the_panel_closes_with_its_button_and_the_chord() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.draw();
-    let close = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::PanelClose).map(|(_, r)| *r);
+    let close = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::PanelClose).map(|(_, r)| *r);
     let close = close.expect("the close button is drawn");
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), close.x, close.y);
-    assert!(matches!(window.app.panel, herdr_tui::app::Panel::None), "the panel closed");
+    assert!(matches!(window.app.panel, hctui::app::Panel::None), "the panel closed");
 }
 
 #[test]
@@ -89,13 +89,13 @@ fn the_files_tree_marks_a_changed_file() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.until("the marks", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if !p.marks.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if !p.marks.is_empty())
     });
-    let herdr_tui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
-    assert_eq!(herdr_tui::files::mark_for(&panel.marks, "tracked.txt"), Some('M'), "a changed file");
-    assert_eq!(herdr_tui::files::mark_for(&panel.marks, "new.txt"), Some('A'), "a new file");
+    let hctui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
+    assert_eq!(hctui::files::mark_for(&panel.marks, "tracked.txt"), Some('M'), "a changed file");
+    assert_eq!(hctui::files::mark_for(&panel.marks, "new.txt"), Some('A'), "a new file");
 }
 
 #[test]
@@ -116,15 +116,15 @@ fn the_changes_panel_commits_its_folder() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.app.run_action(hctui::command::Action::new("panel.changes"));
     window.until("the change", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if !p.changes.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if !p.changes.is_empty())
     });
     // A message commits it; the change list empties.
-    window.app.run_action(herdr_tui::command::Action::new("panel.commit").with("message", "second"));
+    window.app.run_action(hctui::command::Action::new("panel.commit").with("message", "second"));
     window.until("the commit", |w| w.app.notice.as_deref() == Some("committed"));
     window.until("the clean list", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if p.changes.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if p.changes.is_empty())
     });
 }
 
@@ -146,15 +146,15 @@ fn a_diff_is_drawn_with_its_line_numbers_and_hunk_headers() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.app.run_action(hctui::command::Action::new("panel.changes"));
     window.until("the change", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if !p.changes.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if !p.changes.is_empty())
     });
     window.draw();
-    let row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::ChangeEntry(_))).map(|(_, r)| *r).expect("the change row");
+    let row = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::ChangeEntry(_))).map(|(_, r)| *r).expect("the change row");
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row.x + 1, row.y);
     window.until("the diff", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if p.preview.is_some())
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if p.preview.is_some())
     });
     window.resize(160, 40);
     let screen = window.screen();
@@ -181,26 +181,26 @@ fn the_changes_commit_button_and_the_files_back_work() {
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
     // Files: opening a folder, then `←` closes it again.
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.until("the listing", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "src"))
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "src"))
     });
-    let src = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::FileEntry(_, true))).map(|(_, r)| *r).unwrap();
+    let src = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::FileEntry(_, true))).map(|(_, r)| *r).unwrap();
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), src.x + 1, src.y);
     window.until("the folder open", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if !p.open.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if !p.open.is_empty())
     });
     window.draw();
-    let back = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::FilesBack).map(|(_, r)| *r).expect("the back button");
+    let back = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::FilesBack).map(|(_, r)| *r).expect("the back button");
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), back.x, back.y);
-    assert!(matches!(&window.app.panel, herdr_tui::app::Panel::Files(p) if p.open.is_empty()), "the folder closed");
+    assert!(matches!(&window.app.panel, hctui::app::Panel::Files(p) if p.open.is_empty()), "the folder closed");
     // Changes: the Commit button opens the message prompt.
-    window.app.run_action(herdr_tui::command::Action::new("panel.changes"));
+    window.app.run_action(hctui::command::Action::new("panel.changes"));
     window.until("the change", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Changes(p) if !p.changes.is_empty())
+        matches!(&w.app.panel, hctui::app::Panel::Changes(p) if !p.changes.is_empty())
     });
     window.draw();
-    let commit = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::CommitButton).map(|(_, r)| *r).expect("the Commit button");
+    let commit = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::CommitButton).map(|(_, r)| *r).expect("the Commit button");
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), commit.x, commit.y);
     assert!(window.app.prompt.is_some(), "the message prompt opened");
     window.type_text("second");
@@ -220,23 +220,23 @@ fn a_binary_file_says_it_is_not_text() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("ready"));
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.until("the listing", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "blob.bin"))
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if p.root.iter().any(|e| e.name == "blob.bin"))
     });
     window.draw();
     let row = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::FileEntry(p, false) if p.ends_with("blob.bin")))
+        .find(|(h, _)| matches!(h, hctui::app::Hit::FileEntry(p, false) if p.ends_with("blob.bin")))
         .map(|(_, r)| *r)
         .expect("the file's row");
     window.mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row.x + 2, row.y);
     window.until("the preview", |w| {
-        matches!(&w.app.panel, herdr_tui::app::Panel::Files(p) if p.preview.is_some())
+        matches!(&w.app.panel, hctui::app::Panel::Files(p) if p.preview.is_some())
     });
-    let herdr_tui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
+    let hctui::app::Panel::Files(panel) = &window.app.panel else { panic!("the Files panel") };
     let (_, text) = panel.preview.as_ref().unwrap();
     assert!(text.contains("blob.bin"), "the preview names the file: {text}");
     assert!(!text.contains("plain"), "and isn't another file's text");
@@ -258,12 +258,12 @@ fn a_spaces_panel_comes_back_when_its_space_does() {
     let first = window.app.ws.spaces[0].id.clone();
     let second = window.app.ws.spaces[1].id.clone();
     window.app.switch_space(first.clone());
-    window.app.run_action(herdr_tui::command::Action::new("panel.files"));
+    window.app.run_action(hctui::command::Action::new("panel.files"));
     window.app.tick();
-    assert!(matches!(window.app.panel, herdr_tui::app::Panel::Files(_)));
+    assert!(matches!(window.app.panel, hctui::app::Panel::Files(_)));
     window.app.switch_space(second.clone());
-    assert!(matches!(window.app.panel, herdr_tui::app::Panel::None), "the other space has no panel");
+    assert!(matches!(window.app.panel, hctui::app::Panel::None), "the other space has no panel");
     // Back to the first: its Files panel returns.
     window.app.switch_space(first);
-    assert!(matches!(window.app.panel, herdr_tui::app::Panel::Files(_)), "its panel came back");
+    assert!(matches!(window.app.panel, hctui::app::Panel::Files(_)), "its panel came back");
 }

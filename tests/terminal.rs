@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Session, Window};
-use herdr_tui::app::Focus;
+use hctui::app::Focus;
 
 /// The frame the window is drawing for `address`.
 fn frame_text(window: &mut Window, address: &str) -> Vec<String> {
@@ -86,18 +86,18 @@ fn the_cursor_follows_what_the_program_wrote() {
 fn the_screen_says_what_kind_of_input_its_answers_are() {
     // A program's query is answered as AUTOMATIC_INPUT once the core says the
     // stream takes it, so a reply is never mistaken for a person typing.
-    let mut t = herdr_tui::vt::Terminal::new(10, 3, 100, (10, 20));
+    let mut t = hctui::vt::Terminal::new(10, 3, 100, (10, 20));
     t.write(b"\x1b[6n");
     assert_eq!(t.take_responses(), b"\x1b[1;1R");
     // The view marks it; the core's reply decides (see app.rs).
-    let view = herdr_tui::term::View::new("t1", 10, 3);
+    let view = hctui::term::View::new("t1", 10, 3);
     assert!(!view.automatic, "off until the attach says otherwise");
 }
 
 #[test]
 fn an_osc52_copy_reaches_the_clipboard() {
     // A program's OSC 52 copy is kept for the window to put on the clipboard.
-    let mut t = herdr_tui::vt::Terminal::new(10, 3, 100, (10, 20));
+    let mut t = hctui::vt::Terminal::new(10, 3, 100, (10, 20));
     t.write(b"\x1b]52;c;aGVsbG8=\x07");
     assert_eq!(t.take_clipboard().as_deref(), Some("hello"));
 }

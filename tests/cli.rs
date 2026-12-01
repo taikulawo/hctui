@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_herdr-tui");
+const BIN: &str = env!("CARGO_BIN_EXE_hctui");
 
 #[test]
 fn help_lists_every_chord_the_window_takes() {
@@ -21,7 +21,7 @@ fn version_names_the_crate() {
     let out = Command::new(BIN).arg("--version").output().expect("the binary runs");
     assert!(out.status.success());
     let version = String::from_utf8_lossy(&out.stdout);
-    assert!(version.starts_with("herdr-tui "), "got {version:?}");
+    assert!(version.starts_with("hctui "), "got {version:?}");
     assert!(version.contains(env!("CARGO_PKG_VERSION")), "the package version");
 }
 

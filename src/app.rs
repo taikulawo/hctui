@@ -2420,7 +2420,7 @@ impl App {
         let state = std::env::var_os("XDG_STATE_HOME")
             .map_or_else(|| std::path::PathBuf::from(home).join(".local/state"), Into::into);
         let session = std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into());
-        Some(state.join("herdr-tui").join(format!("{session}.json")))
+        Some(state.join("hctui").join(format!("{session}.json")))
     }
 
     fn load_saved(&self) -> Option<Saved> {
@@ -2528,7 +2528,7 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
         std::io::stdout(),
         event::EnableBracketedPaste,
         event::EnableMouseCapture,
-        crossterm::terminal::SetTitle("herdr-tui")
+        crossterm::terminal::SetTitle("hctui")
     );
     let mut dirty = true;
     while !app.quitting() {
@@ -2705,7 +2705,7 @@ mod tests {
 
     #[test]
     fn chat_blocks_surfaces_terminal_screen_and_status_errors_after_prior_turns() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-err-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-chat-err-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout.jsonl");
@@ -2777,7 +2777,7 @@ mod tests {
 
     #[test]
     fn chat_surfaces_pending_confirmation_prompt_when_empty_and_after_prior_turns() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-prompt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-chat-prompt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2830,7 +2830,7 @@ mod tests {
 
     #[test]
     fn the_chat_render_is_keyed_by_transcript_length() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-len-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-chat-len-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
@@ -2901,7 +2901,7 @@ mod tests {
 
     #[test]
     fn the_tick_re_reads_the_shown_chats_transcript_without_a_core() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-tick-chat-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-tick-chat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
@@ -2968,7 +2968,7 @@ mod tests {
 
     #[test]
     fn the_chat_render_shows_new_lines_after_the_transcript_grows() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-render-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-chat-render-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");

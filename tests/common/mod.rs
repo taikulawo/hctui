@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use herdr_tui::app::{App, Focus};
-use herdr_tui::core::{Msg, channel};
+use hctui::app::{App, Focus};
+use hctui::core::{Msg, channel};
 use serde_json::Value;
 
 /// The scratch root: `/var/tmp` keeps socket paths short (macOS caps them).
@@ -30,7 +30,7 @@ pub struct Session {
 impl Session {
     pub fn new() -> Session {
         static N: AtomicU32 = AtomicU32::new(0);
-        let name = format!("hc-tui-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let name = format!("hctui-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
         let root = test_tmp().join(&name);
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["run", "state", "config", "home"] {
@@ -260,7 +260,7 @@ impl Window {
     /// Draws the window once.
     pub fn draw(&mut self) {
         let app = &mut self.app;
-        self.terminal.draw(|f| herdr_tui::ui::draw(f, app)).expect("draws");
+        self.terminal.draw(|f| hctui::ui::draw(f, app)).expect("draws");
         self.backend = self.terminal.backend().clone();
     }
 

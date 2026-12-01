@@ -1598,7 +1598,7 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         f.buffer_mut().set_string(x, area.y, text, style.bg(t.surface));
         x += text.width() as u16;
     };
-    put("◦ herdr-tui", Style::default().fg(t.dim));
+    put("◦ hctui", Style::default().fg(t.dim));
     put(&format!("   {machine}"), Style::default().fg(t.muted));
     if let Some(branch) = &app.branch {
         put(&format!(" · {branch}"), Style::default().fg(t.accent));
@@ -2459,7 +2459,7 @@ fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec
         .clone()
         .or_else(crate::config::home)
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.config/herdr-tui".into());
+        .unwrap_or_else(|| "~/.config/hctui".into());
     let mut y = inner.y + 3;
     let body_bottom = inner.bottom().saturating_sub(2);
     match app.settings_section.as_str() {

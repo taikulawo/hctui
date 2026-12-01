@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::command::Action;
 
-/// Where the files live: `$XDG_CONFIG_HOME/herdr-tui`, else `~/.config/herdr-tui`.
+/// Where the files live: `$XDG_CONFIG_HOME/hctui`, else `~/.config/hctui`.
 pub fn home() -> Option<PathBuf> {
     home_in(&std::env::vars_os().collect::<Vec<_>>())
 }
@@ -19,12 +19,12 @@ pub fn home() -> Option<PathBuf> {
 /// with, so a test's scratch home keeps its files apart from the machine's.
 pub fn home_in(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
     let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-    if let Some(dir) = var("HERDR_TUI_HOME") {
+    if let Some(dir) = var("HCTUI_HOME") {
         return Some(PathBuf::from(dir));
     }
     let base =
         var("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("herdr-tui"))
+    Some(base.join("hctui"))
 }
 
 /// `keys.json`: sections of `key -> action`, the way the app writes it.
@@ -266,7 +266,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-config-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-config-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

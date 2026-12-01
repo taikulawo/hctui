@@ -1930,9 +1930,9 @@ fn key_name(code: KeyCode, _shift: bool) -> Option<String> {
 /// Puts text on the clipboard: OSC 52 for the outer terminal, and the usual
 /// helpers for a local one (whichever exists).
 /// Rings the terminal bell: the one sound a terminal can make itself, used
-/// when an agent needs the person or finishes. Off with `HERDR_TUI_NO_SOUND`.
+/// when an agent needs the person or finishes. Off with `HCTUI_NO_SOUND`.
 pub(crate) fn bell() {
-    if std::env::var_os("HERDR_TUI_NO_SOUND").is_some() {
+    if std::env::var_os("HCTUI_NO_SOUND").is_some() {
         return;
     }
     use std::io::Write;

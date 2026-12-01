@@ -6,7 +6,7 @@ mod common;
 
 use common::{Session, Window, agent_line, marker};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use herdr_tui::app::{Focus, RightSide};
+use hctui::app::{Focus, RightSide};
 use serde_json::json;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -210,7 +210,7 @@ fn a_pinned_agent_goes_first_in_the_sidebar() {
     window.until("both agents", |w| w.app.model.agents(&w.app.ws).len() == 2);
     window
         .app
-        .run_action(herdr_tui::command::Action::new("terminal.pin").with("terminal", two.clone()).with("pinned", true));
+        .run_action(hctui::command::Action::new("terminal.pin").with("terminal", two.clone()).with("pinned", true));
     common::wait_until("the pin label", || {
         session.json(&["get", &two])["labels"]["herdr.pinned"].as_str() == Some("1")
     });
@@ -225,7 +225,7 @@ fn a_click_on_a_pane_header_button_splits_it() {
     session.run_showing(&["sh", "-c", &marker("pane")], "pane");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("pane"));
-    let split = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::SplitRight).map(|(_, r)| *r);
+    let split = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::SplitRight).map(|(_, r)| *r);
     let split = split.expect("the split button is drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), split.x, split.y);
     window.mouse(MouseEventKind::Up(MouseButton::Left), split.x, split.y);
@@ -254,7 +254,7 @@ fn a_space_rename_reaches_the_document_and_the_sidebar() {
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
     let id = window.app.ws.active.clone().expect("a space");
-    window.app.run_action(herdr_tui::command::Action::new("space.rename").with("id", id).with("name", "api"));
+    window.app.run_action(hctui::command::Action::new("space.rename").with("id", id).with("name", "api"));
     window.until("the new name", |w| w.screen().contains("api"));
     let doc = session.document();
     assert_eq!(doc["value"]["spaces"][0]["name"], "api", "{doc}");
@@ -286,7 +286,7 @@ fn a_sub_agent_without_a_pane_peeks_over_the_tab() {
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
     window.until("the agent list", |w| !w.app.model.all_agents().is_empty());
-    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
     assert!(window.app.peek.is_some(), "the child is peeked");
     assert!(window.screen().contains("peek"), "the peek bar is drawn");
@@ -305,13 +305,13 @@ fn a_sub_agent_shows_under_its_parent_and_folds_away() {
     let mut window = Window::open(&session);
     window.until("the tree", |w| w.app.model.children(&parent).iter().any(|(k, _)| k.address == child));
     window
-        .until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
+        .until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(child.clone())));
     // The chevron folds it away, and the row goes.
     let fold = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::FoldAgent(parent.clone()))
         .map(|(_, r)| *r)
         .expect("the fold chevron is drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
@@ -319,7 +319,7 @@ fn a_sub_agent_shows_under_its_parent_and_folds_away() {
     assert!(window.app.folded_agents.contains(&parent));
     window.draw();
     assert!(
-        !window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())),
+        !window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(child.clone())),
         "the folded tree draws no child"
     );
     // Clicking again brings it back.
@@ -327,13 +327,13 @@ fn a_sub_agent_shows_under_its_parent_and_folds_away() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone()))
+        .find(|(h, _)| *h == hctui::app::Hit::FoldAgent(parent.clone()))
         .map(|(_, r)| *r)
         .unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
     window.mouse(MouseEventKind::Up(MouseButton::Left), fold.x, fold.y);
     window.draw();
-    assert!(window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
+    assert!(window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(child.clone())));
 }
 
 #[test]
@@ -346,14 +346,14 @@ fn a_right_click_on_a_machine_offers_its_own_actions() {
     // carries the actions that only apply there.
     window.app.model.machines.insert(
         "box".into(),
-        herdr_tui::model::Machine { name: "box".into(), state: "unreachable".into(), ..Default::default() },
+        hctui::model::Machine { name: "box".into(), state: "unreachable".into(), ..Default::default() },
     );
     window.draw();
     let header = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::MachineHeader(Some("box".into())))
+        .find(|(h, _)| *h == hctui::app::Hit::MachineHeader(Some("box".into())))
         .map(|(_, r)| *r)
         .expect("the machine's header is drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Right), header.x + 2, header.y);
@@ -370,8 +370,8 @@ fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     let mut window = Window::open(&session);
-    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))));
-    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))));
+    let tab = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Tab(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Right), tab.x + 1, tab.y);
     let menu = window.app.menu.as_ref().expect("the tab's menu");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
@@ -379,7 +379,7 @@ fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
     window.press(KeyCode::Esc, NONE);
     // A space's row: rename or close.
     let space =
-        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| *r).unwrap();
+        window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Space(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Right), space.x + 1, space.y);
     let menu = window.app.menu.as_ref().expect("the space's menu");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
@@ -452,7 +452,7 @@ fn a_space_row_marks_an_agent_that_needs_you() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_)))
+        .find(|(h, _)| matches!(h, hctui::app::Hit::Space(_)))
         .map(|(_, r)| r.y)
         .expect("the space row");
     // The sidebar's width, not the whole window row: the pane beside it is
@@ -470,7 +470,7 @@ fn a_remote_agents_row_names_its_machine() {
     // A terminal the model records as living on a machine: its agent row
     // shows the machine's name where there is room.
     let address = "vps/t7".to_string();
-    let t = herdr_tui::model::Terminal {
+    let t = hctui::model::Terminal {
         address: address.clone(),
         agent: "claude".into(),
         state: "working".into(),
@@ -481,7 +481,7 @@ fn a_remote_agents_row_names_its_machine() {
     // The machine the core knows, so its group is drawn.
     window.app.model.machines.insert(
         "vps".into(),
-        herdr_tui::model::Machine {
+        hctui::model::Machine {
             name: "vps".into(),
             state: "connected".into(),
             host: "vps.example".into(),
@@ -493,28 +493,28 @@ fn a_remote_agents_row_names_its_machine() {
         },
     );
     // A space on that machine, with the agent in it.
-    let pane = herdr_tui::layout::Pane {
+    let pane = hctui::layout::Pane {
         id: "p9".into(),
         terminal: address.clone(),
         size: Default::default(),
         name: String::new(),
     };
-    let space = herdr_tui::workspace::Space::new(
+    let space = hctui::workspace::Space::new(
         "sp9",
         "remote",
         "/repo",
         Some("vps".into()),
-        herdr_tui::workspace::Tab::new("tb9", "", pane),
+        hctui::workspace::Tab::new("tb9", "", pane),
     );
     window.app.ws.add_space(space);
-    let mut agents = herdr_tui::app::App::new();
+    let mut agents = hctui::app::App::new();
     agents.model = window.app.model.clone();
     agents.ws = window.app.ws.clone();
     // A wide sidebar, as a person's is when the labels fit.
     agents.sidebar_width = 60;
     let backend = ratatui::backend::TestBackend::new(140, 40);
     let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
-    terminal.draw(|f| herdr_tui::ui::draw(f, &mut agents)).expect("draws");
+    terminal.draw(|f| hctui::ui::draw(f, &mut agents)).expect("draws");
     let buffer = terminal.backend().buffer();
     let screen: String = (0..40)
         .map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
@@ -534,7 +534,7 @@ fn a_zoomed_tab_says_so_on_its_pill() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_)))
+        .find(|(h, _)| matches!(h, hctui::app::Hit::Tab(_)))
         .map(|(_, r)| r.y)
         .expect("the tab");
     assert!(!window.row(tab_row).contains('Z'), "not zoomed at first");
@@ -552,7 +552,7 @@ fn enter_on_a_peeked_terminal_with_a_pane_goes_to_it() {
     let mut window = Window::open(&session);
     window.until("the child in the tree", |w| w.app.model.children(&parent).iter().any(|(k, _)| k.address == child));
     // Peek the child, which has a pane; Enter goes to that pane.
-    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
     window.press(KeyCode::Enter, NONE);
     assert!(window.app.peek.is_none(), "the peek closed");
@@ -571,7 +571,7 @@ fn the_sidebar_footer_opens_the_settings_sheet() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::Settings)
+        .find(|(h, _)| *h == hctui::app::Hit::Settings)
         .map(|(_, r)| *r)
         .expect("the settings button");
     window.mouse(MouseEventKind::Down(MouseButton::Left), settings.x, settings.y);
@@ -593,7 +593,7 @@ fn keeping_a_sub_agent_lands_it_in_its_parents_space() {
             && w.app.ws.space().is_some_and(|s| s.tabs.iter().any(|t| t.addresses().iter().any(|a| a == &parent)))
     });
     let space = window.app.ws.space().map(|s| s.id.clone()).expect("the space");
-    window.app.run_action(herdr_tui::command::Action::new("terminal.keep").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.keep").with("terminal", child.clone()));
     window.until("the child kept", |w| w.app.ws.pane_of(&child).is_some());
     assert_eq!(window.app.ws.space_of_address(&child).map(|s| s.id.clone()), Some(space), "in its parent's space");
 }
@@ -607,7 +607,7 @@ fn a_machine_that_is_down_offers_to_reconnect() {
     // A machine the core reports as unreachable: its header draws `↻`.
     window.app.model.machines.insert(
         "vps".into(),
-        herdr_tui::model::Machine {
+        hctui::model::Machine {
             name: "vps".into(),
             state: "unreachable".into(),
             host: "vps.example".into(),
@@ -618,15 +618,15 @@ fn a_machine_that_is_down_offers_to_reconnect() {
             why: Some("connection refused".into()),
         },
     );
-    window.app.ws.add_space(herdr_tui::workspace::Space::new(
+    window.app.ws.add_space(hctui::workspace::Space::new(
         "sp9",
         "remote",
         "/repo",
         Some("vps".into()),
-        herdr_tui::workspace::Tab::new(
+        hctui::workspace::Tab::new(
             "tb9",
             "",
-            herdr_tui::layout::Pane {
+            hctui::layout::Pane {
                 id: "p9".into(),
                 terminal: String::new(),
                 size: Default::default(),
@@ -636,7 +636,7 @@ fn a_machine_that_is_down_offers_to_reconnect() {
     ));
     window.draw();
     let button =
-        window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
+        window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
     assert!(button.is_some(), "the reconnect button is drawn: {}", window.screen());
 }
 
@@ -659,9 +659,9 @@ fn the_open_space_stays_in_view_on_a_short_sidebar() {
     window.resize(110, 14);
     // Open the last space: its row must come into view.
     let last = window.app.ws.spaces.last().map(|s| s.id.clone()).expect("a space");
-    window.app.run_action(herdr_tui::command::Action::new("space.select").with("id", last.clone()));
+    window.app.run_action(hctui::command::Action::new("space.select").with("id", last.clone()));
     window.draw();
-    let row = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Space(last.clone())).map(|(_, r)| *r);
+    let row = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Space(last.clone())).map(|(_, r)| *r);
     let hits: Vec<String> = window.app.hits.iter().map(|(h, _)| format!("{h:?}")).collect();
     let row = row.unwrap_or_else(|| {
         panic!("the open space is drawn; hits: {hits:?}\nscroll {}\n{}", window.app.sidebar_scroll, window.screen())
@@ -691,7 +691,7 @@ fn adding_a_machine_offers_the_ssh_configs_hosts() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::AddMachine)
+        .find(|(h, _)| *h == hctui::app::Hit::AddMachine)
         .map(|(_, r)| *r)
         .expect("the add-machine row");
     window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
@@ -710,10 +710,10 @@ fn a_closed_space_can_be_reopened() {
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("ready"));
     let id = window.app.ws.space().map(|s| s.id.clone()).expect("a space");
-    window.app.run_action(herdr_tui::command::Action::new("space.close").with("id", id).with("confirmed", true));
+    window.app.run_action(hctui::command::Action::new("space.close").with("id", id).with("confirmed", true));
     window.until("it closed", |w| w.app.ws.spaces.is_empty());
     assert_eq!(window.app.recent_spaces.len(), 1, "it is remembered");
-    window.app.run_action(herdr_tui::command::Action::new("space.reopen"));
+    window.app.run_action(hctui::command::Action::new("space.reopen"));
     window.until("it opened again", |w| w.app.ws.spaces.len() == 1);
     let space = window.app.ws.space().expect("a space");
     assert_eq!(space.folder, folder.to_str().unwrap(), "in the same folder");
@@ -727,15 +727,15 @@ fn a_context_menu_shows_each_rows_key() {
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
     window.app.palette = None;
-    window.app.menu = Some(herdr_tui::app::Menu {
+    window.app.menu = Some(hctui::app::Menu {
         title: "Herdr".into(),
-        items: vec![("Command palette".into(), herdr_tui::command::Action::new("app.palette"))],
+        items: vec![("Command palette".into(), hctui::command::Action::new("app.palette"))],
         pick: 0,
         at: ratatui::layout::Rect { x: 2, y: 2, width: 24, height: 3 },
     });
     window.draw();
     let row =
-        window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).expect("the row");
+        window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Menu(0)).map(|(_, r)| *r).expect("the row");
     let text = window.row(row.y);
     assert!(text.contains("ctrl-shift-p") || text.contains("ctrl-p"), "the key is shown: {text}");
 }
@@ -772,7 +772,7 @@ fn closing_or_reconciling_a_gone_terminal_never_shows_no_terminal_error() {
     );
 
     // Also test killing a terminal that is already gone on the core.
-    window.app.run_action(herdr_tui::command::Action::new("terminal.kill").with("terminal", "t26"));
+    window.app.run_action(hctui::command::Action::new("terminal.kill").with("terminal", "t26"));
     window.settle(std::time::Duration::from_millis(300));
     assert!(
         window.app.notice.is_none(),
@@ -786,9 +786,9 @@ fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("cfg")], "cfg");
     let mut window = Window::open(&session);
-    window.until("settings footer", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::Settings));
+    window.until("settings footer", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::Settings));
 
-    let footer = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Settings).map(|(_, r)| *r).unwrap();
+    let footer = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Settings).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), footer.x + 1, footer.y);
     window.draw();
     assert!(window.app.settings_open);
@@ -798,7 +798,7 @@ fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsTheme("ink".into()))
+        .find(|(h, _)| *h == hctui::app::Hit::SettingsTheme("ink".into()))
         .map(|(_, r)| *r)
         .expect("ink theme button drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), ink.x + 1, ink.y);
@@ -810,7 +810,7 @@ fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsTab("alerts".into()))
+        .find(|(h, _)| *h == hctui::app::Hit::SettingsTab("alerts".into()))
         .map(|(_, r)| *r)
         .expect("Alerts tab drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), alerts.x + 1, alerts.y);
@@ -822,7 +822,7 @@ fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsSounds)
+        .find(|(h, _)| *h == hctui::app::Hit::SettingsSounds)
         .map(|(_, r)| *r)
         .expect("Sounds row drawn");
     window.mouse(MouseEventKind::Down(MouseButton::Left), sounds.x + 2, sounds.y);
@@ -848,7 +848,7 @@ fn palette_hover_and_click_activates_item_and_outside_click_closes() {
     window.draw();
     assert!(window.app.palette.is_some());
 
-    let row0 = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).unwrap();
+    let row0 = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Menu(0)).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), row0.x + 2, row0.y);
     assert!(window.app.palette.is_none(), "clicking palette row closes palette");
     assert!(window.app.settings_open, "clicking palette row ran app.settings");
@@ -875,7 +875,7 @@ fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
         window.app.ws.remove_pane(&pid);
     }
 
-    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
 
     let screen = window.screen();
@@ -891,14 +891,14 @@ fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekClose)
+        .find(|(h, _)| *h == hctui::app::Hit::PeekClose)
         .map(|(_, r)| *r)
         .expect("PeekClose button drawn");
     let keep_rect = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekKeep)
+        .find(|(h, _)| *h == hctui::app::Hit::PeekKeep)
         .map(|(_, r)| *r)
         .expect("PeekKeep button drawn");
     assert!(close_rect.y > 10 && keep_rect.y == close_rect.y, "peek action buttons sit in the bottom card");
@@ -918,13 +918,13 @@ fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
     assert!(window.app.peek.is_none(), "clicking Close closes peek");
 
     // Re-open peek and click Keep as tab -> keeps the child as a tab.
-    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
     let keep_rect = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekKeep)
+        .find(|(h, _)| *h == hctui::app::Hit::PeekKeep)
         .map(|(_, r)| *r)
         .expect("PeekKeep button drawn again");
     window.mouse(MouseEventKind::Down(MouseButton::Left), keep_rect.x + 1, keep_rect.y);
@@ -932,8 +932,8 @@ fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
     assert!(window.app.ws.pane_of(&child).is_some(), "clicking Keep adds the peeked terminal as a tab");
 
     // Peeking a terminal that already has a pane shows "Go to pane".
-    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
     assert!(window.screen().contains("Go to pane"), "peek card shows Go to pane when terminal already has a pane");
-    assert!(window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::PeekGo));
+    assert!(window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::PeekGo));
 }

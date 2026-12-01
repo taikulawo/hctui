@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Session, Window};
-use herdr_tui::command::Action;
+use hctui::command::Action;
 
 /// A repo with one commit, in `home/repo`, and a terminal there.
 fn repo(session: &Session) -> (std::path::PathBuf, String) {

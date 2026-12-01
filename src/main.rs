@@ -1,8 +1,8 @@
-//! herdr-tui: a terminal client of herdr-core. Spaces, tabs and agents on the
+//! hctui: a terminal client of herdr-core. Spaces, tabs and agents on the
 //! left; the focused agent as a live Terminal or as its Chat transcript; a
 //! composer that types into it. It draws; the core runs everything.
 
-use herdr_tui::{app, core};
+use hctui::{app, core};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,14 +12,14 @@ fn main() {
             return;
         }
         Some("--version" | "-V") => {
-            println!("herdr-tui {}", env!("CARGO_PKG_VERSION"));
+            println!("hctui {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some("--commands") => {
             // Every command this window runs, with its arguments and its key,
             // as `herdr-app commands` lists the app's.
-            for cmd in herdr_tui::command::COMMANDS {
-                let key = herdr_tui::command::key_for(cmd.name).map(|k| format!("  [{k}]")).unwrap_or_default();
+            for cmd in hctui::command::COMMANDS {
+                let key = hctui::command::key_for(cmd.name).map(|k| format!("  [{k}]")).unwrap_or_default();
                 println!("{}{key}\n    {}", cmd.name, cmd.about);
                 for (name, required, what) in cmd.args {
                     println!("    {}{name}: {what}", if *required { "*" } else { " " });
@@ -30,15 +30,15 @@ fn main() {
         _ => {}
     }
     if let Err(e) = run() {
-        eprintln!("herdr-tui: {e}");
+        eprintln!("hctui: {e}");
         std::process::exit(1);
     }
 }
 
 const HELP: &str = "\
-herdr-tui: a terminal window on herdr-core.
+hctui: a terminal window on herdr-core.
 
-Usage: herdr-tui [--commands | --version | --help]
+Usage: hctui [--commands | --version | --help]
 
   --commands  every command the window runs, with its arguments and key
 
@@ -66,7 +66,7 @@ Keys
   f2            rename the tab   shift+f2      rename the space
   ?             every key and mouse gesture
 
-Keys are rebindable in ~/.config/herdr-tui/keys.json; settings.json picks the
+Keys are rebindable in ~/.config/hctui/keys.json; settings.json picks the
 theme (graphite, ink, moss, paper, atom-one-dark) and what parts show.
 
 In the composer: Enter sends, Alt+Enter starts a new line, Tab returns to

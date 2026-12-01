@@ -1,4 +1,4 @@
-# herdr-tui
+# hctui
 
 A terminal (TUI) client of [herdr-core](../herdr-core): the window arranges
 nothing, the core runs everything.
@@ -54,7 +54,7 @@ with scratch XDG paths under `/var/tmp` and hand that environment to
 ## Running by hand
 
 ```sh
-HC_SESSION=scratch XDG_RUNTIME_DIR=/var/tmp/hc-tui/run ... cargo run
+HC_SESSION=scratch XDG_RUNTIME_DIR=/var/tmp/hctui/run ... cargo run
 ```
 
 or use a private tmux server (`TMUX_TMPDIR=/var/tmp/... tmux -f /dev/null`) so

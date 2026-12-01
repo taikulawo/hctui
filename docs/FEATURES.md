@@ -1,4 +1,4 @@
-# herdr-app → herdr-tui: the feature inventory
+# herdr-app → hctui: the feature inventory
 
 Every feature, command, key, button and gesture the desktop app has, and what
 this window does about it. Written against `herdrdev/herdr-app` at
@@ -352,7 +352,7 @@ live agent the core reports, whether or not a space holds its pane.
   looking; a sub-agent or an unshown terminal never alerts; needing you
   brings a settled tab back. **done** (off the core's `status`/`turn` events).
 - Sounds: on by default (`settings.json` `sounds`), a terminal bell (off with
-  `HERDR_TUI_NO_SOUND`). **done**; a file per sound is **desktop**.
+  `HCTUI_NO_SOUND`). **done**; a file per sound is **desktop**.
 
 ### 4.17 Prompt / confirm dialogs (`prompt`, `confirm` mods)
 - A titled field with a hint and an error, Enter/Esc; a destructive confirm

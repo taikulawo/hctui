@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn a_worktrees_space_sits_after_its_main_checkout() {
         // Real folders, since the nesting reads each checkout's `.git`.
-        let root = std::env::temp_dir().join(format!("herdr-tui-nest-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hctui-nest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (main, other, tree) = (root.join("api"), root.join("other"), root.join("wt/fix"));
         for dir in [&main, &other, &tree] {

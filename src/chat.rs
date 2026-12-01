@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn a_chat_with_no_session_says_why() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-missing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-missing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let m = Transcript::missing_with("claude", "/repo", &dir);
         assert_eq!(m, Missing::NoSession { agent: "claude".into(), cwd: "/repo".into() });
@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     fn a_new_session_is_followed_and_read_from_the_start() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-refind-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-refind-{}", std::process::id()));
         let projects = dir.join(".claude/projects/-repo");
         std::fs::create_dir_all(&projects).unwrap();
         let old = projects.join("a.jsonl");
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn only_whole_lines_are_read() {
-        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hctui-chat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"user\"").unwrap();
