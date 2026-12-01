@@ -185,6 +185,9 @@ pub struct Transcript {
     /// Bytes already read.
     read: u64,
     pub blocks: Vec<Block>,
+    /// How many `blocks` there were after the last `poll`: a transcript with no
+    /// new lines needs no re-render, so the chat redraws only on growth.
+    pub len: usize,
     /// The model the agent says it runs, when its lines name one.
     pub model: Option<String>,
 }
@@ -192,7 +195,7 @@ pub struct Transcript {
 impl Transcript {
     /// Opens a known transcript file directly (read from the start on the first `poll`).
     pub fn open(path: PathBuf) -> Transcript {
-        Transcript { path, read: 0, blocks: Vec::new(), model: None }
+        Transcript { path, read: 0, blocks: Vec::new(), len: 0, model: None }
     }
 
     /// The newest session file for an agent working in `cwd`, if one exists.
@@ -204,7 +207,7 @@ impl Transcript {
     /// `find`, with the home folder given: what the tests use.
     pub fn find_with(agent: &str, cwd: &str, home: &Path) -> Option<Transcript> {
         let path = Transcript::session(agent, cwd, home)?;
-        Some(Transcript { path, read: 0, blocks: Vec::new(), model: None })
+        Some(Transcript { path, read: 0, blocks: Vec::new(), len: 0, model: None })
     }
 
     /// The session file `find` would read, without reading it.
@@ -296,6 +299,7 @@ impl Transcript {
                 self.model = Some(model);
             }
         }
+        self.len = self.blocks.len();
         whole > 0
     }
 }
@@ -693,7 +697,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"user\"").unwrap();
-        let mut t = Transcript { path: path.clone(), read: 0, blocks: Vec::new(), model: None };
+        let mut t = Transcript { path: path.clone(), read: 0, blocks: Vec::new(), len: 0, model: None };
         assert!(t.poll());
         assert_eq!(t.blocks, vec![Block::User("hi".into())], "the half line waits");
         std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"user\",\"message\":{\"content\":\"again\"}}\n").unwrap();

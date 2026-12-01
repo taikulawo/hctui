@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{App, Ask, Focus, Hit, Menu, RightSide};
 use crate::chat::Block as ChatBlock;
@@ -16,6 +16,24 @@ use crate::model::Terminal;
 use crate::theme::{self, CHIPS, Theme};
 use crate::vt::Cell;
 use unicode_width::UnicodeWidthStr;
+
+/// The chat's rendered rows, cached by transcript length and column width so a
+/// long conversation is wrapped once, not on every frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatRender {
+    /// The transcript length this render was built from.
+    pub len: usize,
+    /// The blocks this render was built from, so an unchanged transcript skips
+    /// the wrap entirely.
+    pub blocks: Vec<ChatBlock>,
+    /// The column width the rows were wrapped to, when they were.
+    pub width: Option<usize>,
+    /// The wrapped rows.
+    pub lines: Vec<Line<'static>>,
+    /// The row (within `lines`) holding the "Open Terminal" button, when a
+    /// pending confirmation prompt is on screen.
+    pub prompt_button: Option<usize>,
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -89,10 +107,16 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     }
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     let mut y = area.y;
-    // The title band.
+    // The title band, as the app's brand row: the wordmark in semibold, the
+    // agent count at the band's right.
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(row, Style::default().bg(t.surface));
-    f.buffer_mut().set_string(area.x + 1, y, "▤ Herdr", Style::default().fg(t.foreground).bg(t.surface));
+    f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
+    f.buffer_mut().set_string(
+        area.x + 1,
+        y,
+        "▤ Herdr",
+        Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD),
+    );
     // How many agents there are, and how many need you, at the band's right.
     let agents = app.agent_order().len();
     let needs = app.model.agents(&app.ws).iter().filter(|a| a.attention() == "blocked").count();
@@ -104,7 +128,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
             at,
             y,
             &count,
-            Style::default().fg(if needs > 0 { t.blocked } else { t.dim }).bg(t.surface),
+            Style::default().fg(if needs > 0 { t.blocked } else { t.dim }).bg(t.chrome),
         );
     }
     y += 1;
@@ -146,15 +170,18 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     if app.agents_open && agents_area.height > 0 {
         draw_agents_panel(f, app, t, agents_area, hits);
     }
-    // The footer: the settings sheet on the left, a machine to add right.
+    // The footer: the Settings row and the Add machine row, muted text that
+    // lifts on hover, as the app's footer draws its two rows.
     if footer > 0 {
         let y = area.bottom() - 1;
-        let settings = Rect { x: area.x + 1, y, width: 10, height: 1 };
-        f.buffer_mut().set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
+        let settings = Rect { x: area.x + 1, y, width: 12, height: 1 };
+        f.buffer_mut().set_style(settings, Style::default().bg(t.hover));
+        f.buffer_mut().set_string(settings.x + 1, y, "⚙ Settings", Style::default().fg(t.muted).bg(t.hover));
         hits.push((Hit::Settings, settings));
-        let add = Rect { x: area.x + 12, y, width: area.width.saturating_sub(12), height: 1 };
+        let add = Rect { x: area.x + 14, y, width: area.width.saturating_sub(14), height: 1 };
+        f.buffer_mut().set_style(add, Style::default().bg(t.hover));
+        f.buffer_mut().set_string(add.x + 1, y, "+ Add machine", Style::default().fg(t.muted).bg(t.hover));
         hits.push((Hit::AddMachine, add));
-        f.buffer_mut().set_string(area.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
     }
 }
 
@@ -169,7 +196,13 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
     let scroll = follow_open_space(app, visible);
     app.sidebar_scroll = scroll;
     let height = visible.saturating_add(scroll);
+    // The list is drawn into its own buffer and the visible rows are copied
+    // into the window. The buffer starts on the sidebar's floor, so a row the
+    // list never fills (short content, a scroll gap) is copied as the floor,
+    // not as an empty cell — an empty cell has a Reset background, and the
+    // terminal would show whatever it held before the window drew over it.
     let mut buffer = Buffer::empty(Rect { x: area.x, y: 0, width: area.width, height });
+    buffer.set_style(buffer.area, Style::default().bg(t.chrome));
     let band = buffer.area;
     let mut local: Vec<(Hit, Rect)> = Vec::new();
     let mut y = 0u16;
@@ -239,6 +272,10 @@ fn draw_agents_panel(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: 
     if area.width < 8 {
         return;
     }
+    // The panel's floor, so rows it never reaches are painted rather than
+    // left as the previous frame's cell (a Reset cell shows the terminal's
+    // earlier content through the window).
+    f.buffer_mut().set_style(area, Style::default().bg(t.chrome));
     let list = app.agents_list();
     // The header: the word "Agents" and a sort button saying how it is sorted.
     let mut y = area.y;
@@ -669,6 +706,20 @@ fn word_color(t: &Terminal, theme: &Theme) -> Color {
 
 // ---- main pane ---------------------------------------------------------
 
+/// The canvas left around the pane group, in cells: the app floats its panes
+/// on the canvas (the layout's `work-body` padding), so a pane never touches
+/// the tab bar, the status line or the window's edge.
+const PANE_MARGIN: u16 = 1;
+
+/// The padding inside a pane around the terminal grid, in cells: the app's
+/// `terminal_padding` keeps the text off the pane's frame.
+const TERM_PAD: u16 = 1;
+
+/// `area` shrunk by `m` on every side, without underflowing.
+fn inset(r: Rect, m: u16) -> Rect {
+    Rect { x: r.x + m, y: r.y + m, width: r.width.saturating_sub(2 * m), height: r.height.saturating_sub(2 * m) }
+}
+
 fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     // The composer belongs to the chat side; the terminal side uses the whole
     // height, as the app's window has no composer over a terminal.
@@ -716,33 +767,41 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             };
             let glyph = lead.map_or("▸", agent_glyph);
             let label = app.model.tab_display(tab, space);
-            let width = (label.width() as u16 + 6).min(20);
+            // The app's tab is a padded pill (px 10 each side) with a hairline
+            // border on the open one; in cells that is a pad before and after
+            // the glyph/name, and the pill's edges tinted to `border`.
+            let width = (label.width() as u16 + 8).min(22);
             if x + width > tab_limit {
                 break;
             }
             let cell = Rect { x, y: area.y, width, height: 1 };
             let bg = if open || picked { t.pill } else { t.chrome };
             f.buffer_mut().set_style(cell, Style::default().bg(bg));
+            if open {
+                f.buffer_mut().set_style(Rect { x, y: area.y, width: 1, height: 1 }, Style::default().bg(t.border));
+                f.buffer_mut()
+                    .set_style(Rect { x: x + width - 1, y: area.y, width: 1, height: 1 }, Style::default().bg(t.border));
+            }
             f.buffer_mut().set_string(
-                x + 1,
+                x + 2,
                 area.y,
                 glyph,
                 Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg),
             );
-            let shown = truncate(&label, width.saturating_sub(4) as usize);
+            let shown = truncate(&label, width.saturating_sub(5) as usize);
             f.buffer_mut().set_string(
-                x + 3,
+                x + 4,
                 area.y,
                 &shown,
                 Style::default().fg(if open { t.foreground } else { t.muted }).bg(bg),
             );
-            f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(mark_color).bg(bg));
+            f.buffer_mut().set_string(x + width - 3, area.y, dot, Style::default().fg(mark_color).bg(bg));
             if open {
-                let close = Rect { x: x + width - 1, y: area.y, width: 1, height: 1 };
+                let close = Rect { x: x + width - 2, y: area.y, width: 1, height: 1 };
                 f.buffer_mut().set_string(close.x, area.y, "×", Style::default().fg(t.dim).bg(bg));
                 hits.push((Hit::CloseTab(tab.id.clone()), close));
             }
-            hits.push((Hit::Tab(tab.id.clone()), Rect { x, y: area.y, width: width.saturating_sub(1), height: 1 }));
+            hits.push((Hit::Tab(tab.id.clone()), Rect { x, y: area.y, width: width.saturating_sub(2), height: 1 }));
             x += width + 1;
         }
     }
@@ -761,26 +820,17 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
     if show_panels && files.x > plus.right() {
         let files_on = matches!(app.panel, crate::app::Panel::Files(_));
         let changes_on = matches!(app.panel, crate::app::Panel::Changes(_));
-        f.buffer_mut().set_string(
-            files.x,
-            files.y,
-            " Files",
-            Style::default().fg(if files_on { t.foreground } else { t.dim }).bg(if files_on {
-                t.selected
+        // The panel buttons are pills too: a raised fill when on, the bar
+        // itself when off, with the text's primary color when on.
+        let pill_style = |on: bool| {
+            if on {
+                Style::default().fg(t.foreground).bg(t.selected)
             } else {
-                t.chrome
-            }),
-        );
-        f.buffer_mut().set_string(
-            changes.x,
-            changes.y,
-            " Diff",
-            Style::default().fg(if changes_on { t.foreground } else { t.dim }).bg(if changes_on {
-                t.selected
-            } else {
-                t.chrome
-            }),
-        );
+                Style::default().fg(t.muted).bg(t.chrome)
+            }
+        };
+        f.buffer_mut().set_string(files.x, files.y, " Files", pill_style(files_on));
+        f.buffer_mut().set_string(changes.x, changes.y, " Diff", pill_style(changes_on));
         hits.push((Hit::PanelFiles, files));
         hits.push((Hit::PanelChanges, changes));
     }
@@ -801,13 +851,14 @@ fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Ve
         f.render_widget(empty, area);
         return;
     };
+    let inner = inset(area, PANE_MARGIN);
     let mut rects = Vec::new();
-    crate::layout::rects(&root, area, &mut rects);
+    crate::layout::rects(&root, inner, &mut rects);
     // Dividers: one column between each pair of a row, one row between each
     // pair of a column.
     let mut divider_at = 0usize;
     let mut dividers = Vec::new();
-    collect_dividers(&root, area, &mut dividers);
+    collect_dividers(&root, inner, &mut dividers);
     app.pane_rects = rects.clone();
     let shown: Vec<(String, Rect)> = match &zoomed {
         Some(z) => rects.iter().filter(|(id, _)| id == z).cloned().collect(),
@@ -819,7 +870,7 @@ fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Ve
         if rect.width == 0 || rect.height == 0 {
             continue;
         }
-        draw_pane(f, app, t, id, *rect, focused.as_deref() == Some(id.as_str()), hits);
+        draw_pane(f, app, t, &root, id, *rect, focused.as_deref() == Some(id.as_str()), hits);
     }
     for (id, rect) in &dividers {
         let is_row = matches!(root.find(id), Some(Node::Row { .. }));
@@ -886,10 +937,12 @@ fn collect_dividers(node: &Node, area: Rect, out: &mut Vec<(String, Rect)>) {
 
 /// One pane: a header with its terminal and the split/zoom/close buttons, and
 /// the terminal (or the chat) under it.
+#[allow(clippy::too_many_arguments)]
 fn draw_pane(
     f: &mut Frame,
     app: &mut App,
     t: &Theme,
+    root: &Node,
     pane: &str,
     area: Rect,
     focused: bool,
@@ -898,30 +951,36 @@ fn draw_pane(
     if area.height < 3 || area.width < 8 {
         return;
     }
-    let found: Option<(String, String)> = app
-        .ws
-        .spaces
-        .iter()
-        .flat_map(|s| s.tabs.iter())
-        .find_map(|tab| tab.root.get_pane(pane))
+    // A pane id is unique only within its own tab (crate::layout::Pane), so
+    // look the pane up in this tab's root, never across the whole workspace:
+    // two tabs may reuse an id and a global find would draw this pane with
+    // another tab's terminal.
+    let found = root
+        .get_pane(pane)
         .map(|p| (p.terminal.clone(), p.name.clone()));
     let (address, pane_name) = found.unwrap_or_default();
     let terminal = app.model.terminals.get(&address).cloned();
     let header = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
     let border = if focused { t.input } else { t.border };
-    f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
+    // The pane header sits on the pane's own surface, as the app's header does
+    // (its frame `background`), with a hairline under it.
+    f.buffer_mut().set_style(header, Style::default().bg(t.background));
     f.buffer_mut()
         .set_style(Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 }, Style::default().bg(border));
     let body = Rect { x: area.x, y: area.y + 2, width: area.width, height: area.height.saturating_sub(2) };
+    // The pane's own surface, as the app's pane frame `background` has it; the
+    // terminal's padding and any rows short of the grid stay on this, not the
+    // canvas between panes.
+    f.buffer_mut().set_style(body, Style::default().bg(t.background));
     // The header: a glyph, the terminal's name, where it works.
     if let Some(term) = &terminal {
-        f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(t.dim).bg(t.chrome));
+        f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(t.dim).bg(t.background));
         let name = truncate(if pane_name.is_empty() { term.display() } else { &pane_name }, 30);
         f.buffer_mut().set_string(
             area.x + 3,
             area.y,
             &name,
-            Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.foreground).bg(t.background).add_modifier(Modifier::BOLD),
         );
         let folder = tilde(&term.cwd);
         let where_ = match term.machine() {
@@ -935,7 +994,7 @@ fn draw_pane(
                 at,
                 area.y,
                 truncate(&where_, room as usize),
-                Style::default().fg(t.dim).bg(t.chrome),
+                Style::default().fg(t.dim).bg(t.background),
             );
         }
         // The status word at the right of the header, left of the Chat / Term
@@ -949,11 +1008,11 @@ fn draw_pane(
         if let Some((word, color)) = word {
             let at = area.right().saturating_sub(word.width() as u16 + 23);
             if at > area.x + 20 {
-                f.buffer_mut().set_string(at, area.y, word, Style::default().fg(color).bg(t.chrome));
+                f.buffer_mut().set_string(at, area.y, word, Style::default().fg(color).bg(t.background));
             }
         }
     } else {
-        f.buffer_mut().set_string(area.x + 1, area.y, "▸ starting…", Style::default().fg(t.dim).bg(t.chrome));
+        f.buffer_mut().set_string(area.x + 1, area.y, "▸ starting…", Style::default().fg(t.dim).bg(t.background));
     }
     hits.push((Hit::PaneHeader(pane.to_string()), header));
     // The Chat / Terminal switch at the right, then the buttons: split right,
@@ -962,7 +1021,7 @@ fn draw_pane(
     let buttons = "⊟ ⊞ ⤢ ×";
     let at = area.right().saturating_sub(buttons.width() as u16 + 1);
     if at > area.x + 20 {
-        f.buffer_mut().set_string(at, area.y, buttons, Style::default().fg(t.dim).bg(t.chrome));
+        f.buffer_mut().set_string(at, area.y, buttons, Style::default().fg(t.dim).bg(t.background));
         let one = |i: u16| Rect { x: at + i * 2, y: area.y, width: 1, height: 1 };
         hits.push((Hit::SplitRight, one(0)));
         hits.push((Hit::SplitDown, one(1)));
@@ -971,9 +1030,9 @@ fn draw_pane(
         // The switch, left of the buttons: the side in use is picked out.
         let chat = side == RightSide::Chat;
         let (chat_style, term_style) = if chat {
-            (Style::default().fg(t.foreground).bg(t.selected), Style::default().fg(t.dim).bg(t.chrome))
+            (Style::default().fg(t.foreground).bg(t.selected), Style::default().fg(t.dim).bg(t.background))
         } else {
-            (Style::default().fg(t.dim).bg(t.chrome), Style::default().fg(t.foreground).bg(t.selected))
+            (Style::default().fg(t.dim).bg(t.background), Style::default().fg(t.foreground).bg(t.selected))
         };
         let chat_at = at.saturating_sub(13);
         if chat_at > area.x + 12 {
@@ -984,10 +1043,13 @@ fn draw_pane(
         }
     }
     hits.push((Hit::Pane(pane.to_string()), body));
-    // The body: the terminal, or the chat with the composer under it.
+    // The body: the terminal, or the chat with the composer under it. The
+    // terminal's grid sits inside the pane's padding, as the app's
+    // `terminal_padding` keeps its text off the frame.
     match side {
         RightSide::Terminal => {
-            draw_terminal(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), focused)
+            let grid = inset(body, TERM_PAD);
+            draw_terminal(f, app, t, grid, (!address.is_empty()).then_some(address.as_str()), focused)
         }
         RightSide::Chat => draw_chat(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), hits),
     }
@@ -998,11 +1060,16 @@ fn draw_terminal(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: O
         f.render_widget(Block::default().style(Style::default().bg(t.canvas)), area);
         return;
     };
+    // Paint the whole area the terminal's own background first, so the
+    // padding around the grid and any rows short of the screen are covered:
+    // the grid loop below only fills `frame.rows` cells, and a cell left as
+    // the previous frame's Reset would show the terminal's earlier content.
     let (cols, rows) = (area.width, area.height);
     let view = app.view_mut(address, cols, rows);
     let frame = view.frame();
     let buf = f.buffer_mut();
     let bg = Color::Rgb(frame.default_bg[0], frame.default_bg[1], frame.default_bg[2]);
+    buf.set_style(area, Style::default().bg(bg));
     for y in 0..rows.min(frame.rows) {
         for x in 0..cols.min(frame.cols) {
             let Some(cell) = frame.cell(x, y) else { continue };
@@ -1078,8 +1145,10 @@ fn draw_chat(
     f.render_widget(Block::default().style(Style::default().bg(t.background)), area);
     let Some(address) = address else { return };
     let blocks = app.chat_blocks(address);
-    let width = ((area.width as usize) * 2 / 5).clamp(24, 110);
-    let left = area.x + ((area.width as usize).saturating_sub(width) / 2) as u16;
+    // The chat is the pane's whole body: it fills its width, with a narrow
+    // gutter only where the scrollbar and the frame need it.
+    let width = (area.width as usize).saturating_sub(2).max(8);
+    let left = area.x + 1;
     if blocks.is_empty()
         && let Some(missing) = app.chat_missing(address)
     {
@@ -1117,9 +1186,86 @@ fn draw_chat(
         }
         return;
     }
+    let lines = app.chat_render(address, width, t);
+    let height = area.height as usize;
+    app.set_chat_viewport(address, area.height);
+    let scroll = app.chat_scroll(address);
+    let start = lines.len().saturating_sub(scroll).saturating_sub(height);
+    let end = start + height;
+    let mut visible: Vec<Line> = lines[start..lines.len().min(end)].to_vec();
+    let blank = height.saturating_sub(visible.len());
+    if blank > 0 {
+        visible.splice(0..0, std::iter::repeat_n(Line::from(""), blank));
+    }
+    let column = Rect { x: left, y: area.y, width: width as u16, height: area.height };
+    f.render_widget(Paragraph::new(visible).style(Style::default().bg(t.background)), column);
+    // A scrollbar at the right edge, once there is more than fits, showing
+    // where the view sits in the whole conversation.
+    if lines.len() > height {
+        let track = area.height.max(1) as usize;
+        let thumb = ((track * track) / lines.len()).max(1) as u16;
+        let max_top = (track - thumb as usize) as u16;
+        let top = area.y + (start as u16 * max_top / (lines.len() - height).max(1) as u16);
+        let col = area.right().saturating_sub(1);
+        for y in area.y..area.bottom() {
+            let in_thumb = y >= top && y < top + thumb;
+            f.buffer_mut()[(col, y)].set_style(Style::default().bg(if in_thumb { t.input } else { t.canvas }));
+        }
+    }
+    // A clickable "Open Terminal" button when a pending confirmation is on
+    // screen. Its row is cached alongside the rendered lines, so it tracks the
+    // view even while scrolled.
+    if let Some(btn_idx) = app.chat_prompt_button(address)
+        && btn_idx >= start
+        && btn_idx < end
+    {
+        let row_in_area = blank + (btn_idx - start);
+        if row_in_area < height {
+            hits.push((
+                Hit::Terminal,
+                Rect {
+                    x: left,
+                    y: area.y + row_in_area as u16,
+                    width: (OPEN_TERM_LABEL.width() as u16).min(width as u16),
+                    height: 1,
+                },
+            ));
+        }
+    }
+}
+
+/// The chat's blocks, wrapped into rows at `width`. Pure, so `App` can cache
+/// the result and only re-wrap when the transcript grows or the width changes.
+/// Also returns the row holding the clickable "Open Terminal" button, when a
+/// pending confirmation prompt is on screen. `agent` names the speaker for a
+/// run of agent blocks; a person's run is labelled `You`.
+pub fn render_chat_blocks(
+    blocks: &[ChatBlock],
+    width: usize,
+    agent: &str,
+    t: &Theme,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines: Vec<Line> = vec![Line::from("")];
-    let mut prompt_button_line: Option<usize> = None;
-    for block in &blocks {
+    let mut prompt_button = None;
+    let mut last: Option<u8> = None;
+    let speaker = |b: &ChatBlock| match b {
+        ChatBlock::User(_) => Some(1u8),
+        ChatBlock::Agent(_) => Some(2u8),
+        _ => None,
+    };
+    let label = |who: &str, color: Color| {
+        Line::from(Span::styled(format!(" {who}"), Style::default().fg(color).add_modifier(Modifier::BOLD)))
+    };
+    for block in blocks {
+        let now = speaker(block);
+        if now != last {
+            match now {
+                Some(1) => lines.push(label("You", t.accent)),
+                Some(2) if !agent.is_empty() => lines.push(label(agent, t.muted)),
+                _ => {}
+            }
+            last = now;
+        }
         match block {
             ChatBlock::User(text) => {
                 let bubble = width.min(text.width() + 4).clamp(8, width);
@@ -1153,7 +1299,7 @@ fn draw_chat(
                 wrap_into(&mut lines, text, width, Style::default().fg(t.dim).add_modifier(Modifier::ITALIC));
             }
             ChatBlock::Prompt(text) => {
-                prompt_button_line = Some(push_prompt_lines(&mut lines, text, width, t));
+                prompt_button = Some(push_prompt_lines(&mut lines, text, width, t));
                 lines.push(Line::from(""));
             }
             ChatBlock::Error(text) => {
@@ -1161,40 +1307,19 @@ fn draw_chat(
                 lines.push(Line::from(""));
             }
             ChatBlock::Time(clock) => {
-                let pad = width.saturating_sub(clock.width());
+                // A turn's end, stamped as a centered dim divider so it reads
+                // as a timestamp rather than a stray clock.
+                let label = format!(" · {clock} · ");
+                let pad = width.saturating_sub(label.width()) / 2;
                 lines.push(Line::from(vec![
                     Span::raw(" ".repeat(pad)),
-                    Span::styled(clock.clone(), Style::default().fg(t.dim)),
+                    Span::styled(label, Style::default().fg(t.dim)),
                 ]));
                 lines.push(Line::from(""));
             }
         }
     }
-    let height = area.height as usize;
-    let skip = lines.len().saturating_sub(height);
-    let mut visible: Vec<Line> = lines.into_iter().skip(skip).collect();
-    let blank = height.saturating_sub(visible.len());
-    if blank > 0 {
-        visible.splice(0..0, std::iter::repeat_n(Line::from(""), blank));
-    }
-    let column = Rect { x: left, y: area.y, width: width as u16, height: area.height };
-    f.render_widget(Paragraph::new(visible).style(Style::default().bg(t.background)), column);
-    if let Some(btn_idx) = prompt_button_line
-        && btn_idx >= skip
-    {
-        let row_in_area = blank + (btn_idx - skip);
-        if row_in_area < height {
-            hits.push((
-                Hit::Terminal,
-                Rect {
-                    x: left,
-                    y: area.y + row_in_area as u16,
-                    width: (OPEN_TERM_LABEL.width() as u16).min(width as u16),
-                    height: 1,
-                },
-            ));
-        }
-    }
+    (lines, prompt_button)
 }
 
 /// Renders an interactive confirmation prompt from the terminal screen with an
@@ -1489,12 +1614,20 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     if help_x + 6 <= area.right() {
         hits.push((Hit::Help, Rect { x: help_x, y: area.y, width: 6, height: 1 }));
     }
-    let hint = match app.focus {
-        Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
-        Focus::Pane => "^T terminal · ^E chat · ^B sidebar · ^P commands · ^N split · ^Q quit",
-        Focus::Agents => "↑↓ pick a space or agent · Enter open · → tabs · Esc back · ^Q quit",
-        Focus::Sidebar => "↑↓ pick a space · Enter open · → tabs · Esc back · ^Q quit",
-        Focus::Tabs => "←→ pick a tab · Enter open · ← agents · Esc back · ^Q quit",
+    let hint = if let Some(peek) = &app.peek {
+        if app.ws.pane_of(&peek.address).is_some() {
+            "Enter go to pane · Esc close peek · ^Q quit"
+        } else {
+            "Enter keep as tab · Esc close peek · ^Q quit"
+        }
+    } else {
+        match app.focus {
+            Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
+            Focus::Pane => "^T terminal · ^E chat · ^B sidebar · ^P commands · ^N split · ^Q quit",
+            Focus::Agents => "↑↓ pick a space or agent · Enter open · → tabs · Esc back · ^Q quit",
+            Focus::Sidebar => "↑↓ pick a space · Enter open · → tabs · Esc back · ^Q quit",
+            Focus::Tabs => "←→ pick a tab · Enter open · ← agents · Esc back · ^Q quit",
+        }
     };
     let label = " quit ^Q ";
     let quit = area.right().saturating_sub(label.len() as u16);
@@ -2162,44 +2295,111 @@ fn draw_keys(f: &mut Frame, app: &App, t: &Theme, area: Rect) -> Rect {
     pop
 }
 
-/// A peeked terminal over the tab: a bar that says whose it is, how it stands,
-/// and the two things a person can do with it, then its live screen.
+/// A peeked terminal over the tab: its live screen on top, and a rounded
+/// footer card at the bottom with its status and action buttons.
 fn draw_peek(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     let Some(address) = app.peek.as_ref().map(|p| p.address.clone()) else { return };
-    if area.height < 3 {
+    if area.height < 3 || area.width < 12 {
         return;
     }
-    let body = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height - 1 };
-    f.render_widget(Clear, body);
-    let bar = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
-    f.buffer_mut().set_style(bar, Style::default().bg(t.pill));
+    // Clear the full column so tab bar buttons (Files/Diff) never bleed through.
+    f.render_widget(Clear, area);
+    f.render_widget(Block::default().style(Style::default().bg(t.canvas)), area);
+    hits.push((Hit::Pane(String::new()), area));
+
+    let framed = area.height >= 7 && area.width >= 20;
+    let footer_h: u16 = if framed { 4 } else { 1 };
+    let body = Rect { x: area.x, y: area.y, width: area.width, height: area.height.saturating_sub(footer_h) };
+    draw_terminal(f, app, t, body, Some(&address), true);
+
     let term = app.model.terminals.get(&address);
     let name = term.map(|t| t.display().to_string()).unwrap_or_else(|| address.clone());
     let word = term.map(|t| t.attention()).unwrap_or("running");
-    // A terminal with a pane of its own can be gone to; one without is kept.
+    let (dot, dot_color) = match term.map(|t| t.attention()) {
+        Some("working") => ("◐", t.working),
+        Some("blocked") => ("◉", t.blocked),
+        Some("done") => ("●", t.done),
+        _ => ("▪", t.muted),
+    };
     let has_pane = app.ws.pane_of(&address).is_some();
-    let hint = if has_pane { "[Enter] go to it" } else { "[Enter] keep as a tab" };
-    // Whose it is: its parent, as the app's peek bar says.
     let from = term.and_then(|t| t.parent.clone()).map(|p| format!(" · from {p}")).unwrap_or_default();
-    let text = format!(" peek · {name} · {word}{from}   {hint}   [Esc] close ");
-    f.buffer_mut().set_string(
-        area.x + 1,
-        area.y,
-        truncate(&text, area.width as usize - 2),
-        Style::default().fg(t.foreground).bg(t.pill),
-    );
-    if has_pane {
-        hits.push((Hit::PeekGo, bar));
+
+    let inner = if framed {
+        let card = Rect {
+            x: area.x + 1,
+            y: area.bottom().saturating_sub(3),
+            width: area.width.saturating_sub(2),
+            height: 3,
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(t.input).bg(t.surface))
+            .style(Style::default().bg(t.surface));
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+        inner
     } else {
-        hits.push((Hit::PeekKeep, bar));
+        let bar = Rect { x: area.x, y: area.bottom().saturating_sub(1), width: area.width, height: 1 };
+        f.buffer_mut().set_style(bar, Style::default().bg(t.surface));
+        bar
+    };
+    if inner.width < 6 || inner.height == 0 {
+        return;
     }
-    let close = Rect { x: area.right().saturating_sub(2), y: area.y, width: 2, height: 1 };
-    f.buffer_mut().set_string(close.x, close.y, "× ", Style::default().fg(t.dim).bg(t.pill));
-    hits.push((Hit::PeekClose, close));
-    // Its live screen, in the body.
-    f.render_widget(Block::default().style(Style::default().bg(t.canvas)), body);
-    draw_terminal(f, app, t, body, Some(&address), true);
-    hits.push((Hit::Pane(String::new()), body));
+
+    let pointer_in = |r: Rect| app.hover.is_some_and(|(x, y)| r.contains((x, y).into()));
+    let primary_label = match (has_pane, inner.width >= 48) {
+        (true, true) => " ▷ Go to pane ",
+        (true, false) => " ▷ Open ",
+        (false, true) => " ▷ Keep as tab ",
+        (false, false) => " ▷ Keep ",
+    };
+    let close_label = " × Close ";
+    let right_edge = inner.right().saturating_sub(1);
+    let prim_w = (primary_label.width() as u16).min(inner.width);
+    let prim_rect = Rect { x: right_edge.saturating_sub(prim_w), y: inner.y, width: prim_w, height: 1 };
+    let close_w = close_label.width() as u16;
+    let close_rect = Rect { x: prim_rect.x.saturating_sub(close_w + 2), y: inner.y, width: close_w, height: 1 };
+    let show_close = close_rect.x > inner.x + 8;
+
+    let prim_style = if pointer_in(prim_rect) {
+        Style::default().fg(t.accent_foreground).bg(t.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.foreground).bg(t.pill).add_modifier(Modifier::BOLD)
+    };
+    f.buffer_mut().set_string(prim_rect.x, prim_rect.y, primary_label, prim_style);
+    hits.push((if has_pane { Hit::PeekGo } else { Hit::PeekKeep }, prim_rect));
+
+    if show_close {
+        let close_style = if pointer_in(close_rect) {
+            Style::default().fg(t.foreground).bg(t.hover)
+        } else {
+            Style::default().fg(t.muted).bg(t.surface)
+        };
+        f.buffer_mut().set_string(close_rect.x, close_rect.y, close_label, close_style);
+        hits.push((Hit::PeekClose, close_rect));
+    }
+
+    let left_limit = if show_close { close_rect.x.saturating_sub(2) } else { prim_rect.x.saturating_sub(2) };
+    let mut x = inner.x + 1;
+    let mut put = |text: &str, style: Style| {
+        if x >= left_limit {
+            return;
+        }
+        let max_w = (left_limit - x) as usize;
+        let clipped = truncate(text, max_w);
+        f.buffer_mut().set_string(x, inner.y, &clipped, style.bg(t.surface));
+        x = x.saturating_add(clipped.width() as u16);
+    };
+    put(&format!("{dot} "), Style::default().fg(dot_color));
+    put("peek", Style::default().fg(t.muted));
+    put(" · ", Style::default().fg(t.dim));
+    put(&name, Style::default().fg(t.foreground));
+    put(&format!(" · {word}"), Style::default().fg(dot_color));
+    if !from.is_empty() {
+        put(&from, Style::default().fg(t.dim));
+    }
 }
 
 /// A folder with the home folder as `~`, as the app's headers show it.
@@ -2480,5 +2680,68 @@ mod tests {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello", 4), "hel…");
         assert_eq!(truncate("中文", 3), "中…");
+    }
+
+    #[test]
+    fn chat_render_labels_the_speaker_once_per_run_and_stamps_the_time() {
+        let t = theme::GRAPHITE;
+        let blocks = vec![
+            ChatBlock::User("go".into()),
+            ChatBlock::Agent("done".into()),
+            ChatBlock::Agent("and clean".into()),
+            ChatBlock::Time("12:00".into()),
+        ];
+        let (lines, _) = render_chat_blocks(&blocks, 40, "codex", &t);
+        let text = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("You"), "a person's run is labelled: {text}");
+        assert!(text.contains("codex"), "the agent's run is labelled once: {text}");
+        assert!(text.contains("12:00"), "a turn's end is stamped: {text}");
+        // The agent label appears once for two consecutive agent blocks.
+        assert_eq!(text.matches("codex").count(), 1, "one label per run: {text}");
+    }
+
+    #[test]
+    fn chat_render_passes_the_open_terminal_button_row() {
+        let t = theme::GRAPHITE;
+        let blocks = vec![ChatBlock::Prompt("Approve tool call?\n[a] allow  [d] deny".into())];
+        let (lines, button) = render_chat_blocks(&blocks, 40, "codex", &t);
+        assert!(button.is_some(), "a pending prompt yields a button row");
+        let btn = button.unwrap();
+        assert!(btn < lines.len(), "the button row is inside the lines: {btn} >= {}", lines.len());
+        let text = lines[btn].spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(text.contains("Open Terminal"), "the button text is on its row: {text}");
+    }
+
+    /// Every cell the window owns is painted: none is left with a `Reset`
+    /// background, which the outer terminal would draw as whatever it held
+    /// before the window opened (the previous program's screen showing through).
+    #[test]
+    fn the_window_paints_every_cell_it_owns() {
+        for (w, h) in [(120, 40), (120, 24)] {
+            let mut app = App::new();
+            // A pane in the open space, so the terminal path draws too.
+            let tab = crate::workspace::Tab::new("t1", "", crate::layout::Pane {
+                id: "p1".into(),
+                terminal: "t1".into(),
+                size: Default::default(),
+                name: String::new(),
+            });
+            let space = crate::workspace::Space::new("s1", "one", "/repo", None, tab);
+            app.ws.add_space(space);
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+            terminal.draw(|f| draw(f, &mut app)).expect("draws");
+            let buffer = terminal.backend().buffer();
+            let area = buffer.area;
+            let mut reset = Vec::new();
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if buffer[(x, y)].bg == Color::Reset {
+                        reset.push((x, y));
+                    }
+                }
+            }
+            assert!(reset.is_empty(), "unpainted cells at {w}x{h}: {reset:?}");
+        }
     }
 }

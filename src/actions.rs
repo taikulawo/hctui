@@ -788,7 +788,9 @@ impl App {
             "machine.connect" => {
                 let machine = action.str("machine").ok_or("machine.connect needs a machine")?.to_string();
                 let tag = self.core().new_tag();
-                self.pending.insert(tag, Pending::Other);
+                // A newly connected machine brings terminals and documents: one
+                // `terminal.list` refresh replaces the old 3s poll.
+                self.pending.insert(tag, Pending::List);
                 self.core().call(tag, "machine.connect", json!({"machine": machine}));
                 Ok(true)
             }
@@ -824,7 +826,7 @@ impl App {
                     return Ok(true);
                 }
                 let tag = self.core().new_tag();
-                self.pending.insert(tag, Pending::Other);
+                self.pending.insert(tag, Pending::List);
                 self.core().call(tag, "machine.rm", json!({"machine": machine}));
                 Ok(true)
             }
@@ -1508,6 +1510,8 @@ impl App {
         self.ws.active = Some(id);
         self.open_focused();
         self.restore_panel();
+        // The shown space's git branch is asked for on switch, not on a timer.
+        self.poll_branch();
     }
 
     /// Brings back the panel the shown space had open, if any.
@@ -1582,17 +1586,11 @@ impl App {
         self.core().call(tag, method, params);
     }
 
-    /// Asks for a branch, in turn: the shown space first, then each other
-    /// space's, so every row's git tail fills in without a burst of calls.
+    /// Asks for the shown space's branch, once, when its space is first shown.
+    /// No periodic polling: a git branch rarely changes mid-session, and the
+    /// space switcher re-asks on demand instead of on a timer.
     pub fn poll_branch(&mut self) {
-        let spaces = &self.ws.spaces;
-        if spaces.is_empty() {
-            return;
-        }
-        let shown = self.ws.active.as_ref().and_then(|id| spaces.iter().position(|s| &s.id == id));
-        let at = shown.unwrap_or(self.branch_turn % spaces.len());
-        self.branch_turn = at + 1;
-        let space = &spaces[at];
+        let Some(space) = self.ws.space().cloned() else { return };
         let folder = space.folder.clone();
         if folder.is_empty() {
             return;

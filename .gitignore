@@ -1,2 +1,6 @@
 /target
 /vendor
+# Added by CJADK
+.cjadk/
+# Added by CJADK
+log/app.log

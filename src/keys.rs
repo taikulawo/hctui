@@ -629,6 +629,19 @@ impl App {
             }
             KeyCode::Home => self.composer_at = 0,
             KeyCode::End => self.composer_at = self.composer.len(),
+            // Page keys walk the chat transcript when the box is empty or the
+            // caret sits at the top/bottom edge; otherwise they move the caret,
+            // as the message is the thing being edited.
+            KeyCode::PageUp if self.composer.is_empty() || self.composer_at == 0 => {
+                if let Some(address) = self.focused_address() {
+                    self.scroll_chat_page(&address, true);
+                }
+            }
+            KeyCode::PageDown if self.composer.is_empty() || self.composer_at == self.composer.len() => {
+                if let Some(address) = self.focused_address() {
+                    self.scroll_chat_page(&address, false);
+                }
+            }
             KeyCode::Char('a') if ctrl => self.composer_at = 0,
             KeyCode::Char('e') if ctrl => self.composer_at = self.composer.len(),
             KeyCode::Char('u') if ctrl => {
@@ -653,7 +666,8 @@ impl App {
         }
     }
 
-    /// Types the composer's text into the agent, then clears it.
+    /// Types the composer's text into the agent, then clears it. The text is
+    /// held by `Pending::Send` so a refused send puts it back, never drops it.
     fn send(&mut self) {
         let text = std::mem::take(&mut self.composer);
         self.composer_at = 0;
@@ -661,7 +675,7 @@ impl App {
             return;
         };
         let tag = self.core().new_tag();
-        self.pending.insert(tag, crate::app::Pending::Other);
+        self.pending.insert(tag, crate::app::Pending::Send { address: address.clone(), text: text.clone() });
         // The core pastes, then submits, waiting out an unfinished draft.
         self.core().call(tag, "terminal.send", json!({"terminal": address, "text": text}));
     }
@@ -818,6 +832,30 @@ impl App {
     /// Keys to the program, encoded for its modes. The app's own chords first.
     fn pane_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> bool {
         let Some(address) = self.focused_address() else { return false };
+        // Unmodified PageUp/PageDown walk the chat when the pane shows it; the
+        // composer is not in front then, so this is the person reading, not
+        // typing into the program.
+        if self.focus == Focus::Pane && self.side_of(&address) == Some(RightSide::Chat) && !ctrl && !alt && !shift {
+            match key.code {
+                KeyCode::PageUp => {
+                    self.scroll_chat_page(&address, true);
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    self.scroll_chat_page(&address, false);
+                    return true;
+                }
+                KeyCode::Home => {
+                    self.scroll_chat(&address, i64::MAX, 1);
+                    return true;
+                }
+                KeyCode::End => {
+                    self.scroll_chat(&address, -i64::MAX, 1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // Page keys on the live screen scroll its history; on a full-screen
         // program they go to it, as in any terminal.
         if shift {
@@ -926,7 +964,9 @@ impl App {
                 let prev_hit = prev.and_then(|(x, y)| self.at(x, y));
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
                 let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
-                changed || header_hover || plus_hover
+                let is_peek_btn = |h: &Option<Hit>| matches!(h, Some(Hit::PeekKeep | Hit::PeekGo | Hit::PeekClose));
+                let peek_hover = (is_peek_btn(&hit) || is_peek_btn(&prev_hit)) && hit != prev_hit;
+                changed || header_hover || plus_hover || peek_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
@@ -998,6 +1038,13 @@ impl App {
             .map(|p| p.terminal.clone());
         let Some(address) = address else { return false };
         let plain = mods == vt::Mods::default();
+        // Over the chat, the wheel walks the transcript, not the terminal's
+        // history: the chat is what the person is reading there.
+        if self.side_of(&address) == Some(RightSide::Chat) {
+            let viewport = self.chat_viewport_rows(&address) as usize;
+            self.scroll_chat(&address, if up { 3 } else { -3 }, viewport);
+            return true;
+        }
         let to_program = plain && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
         let core = self.core.as_ref();
         let Some(view) = self.views.get_mut(&address) else { return false };

@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 use crate::chat::{self, Block as ChatBlock, Transcript};
 use crate::command::Action;
@@ -214,6 +215,12 @@ pub(crate) enum Pending {
         path: String,
         branch: String,
         exists: bool,
+    },
+    /// The chat composer's `terminal.send`: the text is held so a failed send
+    /// puts it back in the box instead of silently dropping it.
+    Send {
+        address: String,
+        text: String,
     },
     Other,
 }
@@ -498,20 +505,24 @@ pub struct App {
     pub branch: Option<String>,
     /// Each space's folder's branch, by space id, for the row's tail.
     pub space_branches: std::collections::BTreeMap<String, String>,
-    /// The space whose branch is asked for next, in turn.
-    pub(crate) branch_turn: usize,
-    last_branch: Instant,
     pub(crate) pending: HashMap<u64, Pending>,
     chats: HashMap<String, Transcript>,
-    pub(crate) quit: bool,
-    /// When the core was last heard from; a silence means it went away.
-    last_list: Instant,
-    last_machines: Instant,
+    /// The chat transcript is re-read on a clock, not only on redraw: the file
+    /// grows as the agent works without any core event, so a quiet window must
+    /// still wake to read its tail.
     last_chat: Instant,
-    /// The machines whose document is due to be read again.
-    last_docs: Instant,
-    /// When each agent's session was last looked for again.
+    /// When each agent's session file was last looked for again (a new session
+    /// is a new file, and the chat follows it).
     last_refind: HashMap<String, Instant>,
+    /// The chat's rendered lines, one per drawn row, rebuilt only when the
+    /// transcript grows (or the window width changes), not every frame.
+    chat_cache: HashMap<String, crate::ui::ChatRender>,
+    /// The chat's scroll in rows from the bottom: 0 is pinned to the newest,
+    /// and any manual scroll pauses the auto-follow until it returns to 0.
+    chat_scroll: HashMap<String, usize>,
+    /// The chat's body height in rows as last drawn, for page-at-a-time scroll.
+    chat_viewport: HashMap<String, u16>,
+    pub(crate) quit: bool,
     /// Where clicks land, from the last draw.
     pub hits: Vec<(Hit, Rect)>,
     /// The pane drag in progress: the cell it started on, and its pane.
@@ -643,16 +654,14 @@ impl App {
             born: HashMap::new(),
             branch: None,
             space_branches: std::collections::BTreeMap::new(),
-            branch_turn: 0,
-            last_branch: Instant::now(),
             pending: HashMap::new(),
             chats: HashMap::new(),
-            quit: false,
-            last_list: Instant::now(),
-            last_machines: Instant::now(),
             last_chat: Instant::now(),
-            last_docs: Instant::now(),
             last_refind: HashMap::new(),
+            chat_cache: HashMap::new(),
+            chat_scroll: HashMap::new(),
+            chat_viewport: HashMap::new(),
+            quit: false,
             hits: Vec::new(),
             drag: None,
             selection: None,
@@ -800,6 +809,9 @@ impl App {
         self.prune_views();
         self.attach_all();
         self.subscribe();
+        // Ask once for any document not already read synchronously above; from
+        // here on, the core's `doc` events drive re-reads, never a timer.
+        self.poll_documents();
         // A coding agent opens on its chat, whose box takes the keys.
         if self.focused_terminal().is_some_and(Terminal::is_agent) {
             self.focus = Focus::Composer;
@@ -938,6 +950,9 @@ impl App {
         }
         self.views.retain(|a, _| live.contains(a));
         self.chats.retain(|a, _| live.contains(a));
+        self.chat_cache.retain(|a, _| live.contains(a));
+        self.chat_scroll.retain(|a, _| live.contains(a));
+        self.chat_viewport.retain(|a, _| live.contains(a));
     }
 
     /// Makes sure a view exists for `address` and is streaming.
@@ -1044,7 +1059,10 @@ impl App {
         Some(missing)
     }
 
-    pub fn chat_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
+    /// The transcript's blocks, with the screen's live prompt and errors folded
+    /// in. Pure, so the chat renderer can cache its output and re-run only when
+    /// the transcript (or the terminal's status) changes.
+    pub fn base_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
         let Some(t) = self.model.terminals.get(address) else {
             return Vec::new();
         };
@@ -1062,7 +1080,8 @@ impl App {
                 None => return Vec::new(),
             }
         }
-        // A session the agent has left behind is followed to the newest one.
+        // A session the agent has left behind is followed to the newest one,
+        // so a new file is read from the start rather than missed entirely.
         let look = self.last_refind.get(address).is_none_or(|at| at.elapsed() > Duration::from_secs(2));
         if look {
             self.last_refind.insert(address.into(), Instant::now());
@@ -1118,6 +1137,84 @@ impl App {
             blocks.push(ChatBlock::Time(chat::clock(status_ms)));
         }
         blocks
+    }
+
+    /// The chat's blocks, cached by transcript length so the renderer only
+    /// re-wraps when new lines arrived. The screen's prompt and error status
+    /// are folded in only when the transcript has changed or the chat is
+    /// re-rendered for another reason; the live terminal's own `ChatBlock`
+    /// additions in `base_blocks` are ephemeral on top of a stable transcript.
+    pub fn chat_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
+        let blocks = self.base_blocks(address);
+        let len = self.chats.get(address).map(|t| t.len).unwrap_or(blocks.len());
+        if let Some(cache) = self.chat_cache.get(address)
+            && cache.len == len
+            && cache.blocks == blocks
+        {
+            return cache.blocks.clone();
+        }
+        self.chat_cache.insert(address.to_string(), crate::ui::ChatRender { len, blocks: blocks.clone(), width: None, lines: Vec::new(), prompt_button: None });
+        blocks
+    }
+
+    /// The chat's rendered rows for `address` at `width`, rebuilt only when the
+    /// transcript or the width changed.
+    pub fn chat_render(&mut self, address: &str, width: usize, t: &crate::theme::Theme) -> Vec<ratatui::text::Line<'static>> {
+        let blocks = self.chat_blocks(address);
+        let cached = self.chat_cache.get(address);
+        if let Some(c) = cached
+            && c.blocks == blocks
+            && c.width == Some(width)
+        {
+            return c.lines.clone();
+        }
+        let agent = self.model.terminals.get(address).map(|t| t.display().to_string()).unwrap_or_default();
+        let (lines, prompt_button) = crate::ui::render_chat_blocks(&blocks, width, &agent, t);
+        if let Some(c) = self.chat_cache.get_mut(address) {
+            c.blocks = blocks;
+            c.width = Some(width);
+            c.lines = lines.clone();
+            c.prompt_button = prompt_button;
+        }
+        lines
+    }
+
+    /// The chat's scroll offset in rows from the bottom, 0 pinned to the newest.
+    pub fn chat_scroll(&self, address: &str) -> usize {
+        self.chat_scroll.get(address).copied().unwrap_or(0)
+    }
+
+    /// The cached row holding the "Open Terminal" button, when a pending
+    /// confirmation prompt is on screen.
+    pub fn chat_prompt_button(&self, address: &str) -> Option<usize> {
+        self.chat_cache.get(address).and_then(|c| c.prompt_button)
+    }
+
+    /// The chat's body height in rows as last drawn, for page-at-a-time scroll.
+    pub fn set_chat_viewport(&mut self, address: &str, height: u16) {
+        self.chat_viewport.insert(address.to_string(), height);
+    }
+
+    /// The chat's body height in rows as last drawn, for the wheel and pages.
+    pub fn chat_viewport_rows(&self, address: &str) -> u16 {
+        self.chat_viewport.get(address).copied().unwrap_or(10)
+    }
+
+    /// Scrolls the chat by `delta` rows (up positive, as the terminal's history
+    /// uses). Manual scrolling leaves 0, so the view stays where the person put
+    /// it; any positive offset keeps the newest lines off the bottom.
+    pub fn scroll_chat(&mut self, address: &str, delta: i64, viewport: usize) {
+        let current = self.chat_scroll(address) as i64;
+        let max = self.chat_cache.get(address).map_or(0, |c| c.lines.len().saturating_sub(viewport));
+        let next = (current + delta).clamp(0, max as i64);
+        self.chat_scroll.insert(address.to_string(), next as usize);
+    }
+
+    /// Scrolls the chat by a page, using the last drawn viewport height.
+    pub fn scroll_chat_page(&mut self, address: &str, up: bool) {
+        let viewport = self.chat_viewport.get(address).copied().unwrap_or(10) as usize;
+        let page = (viewport.saturating_sub(1)).max(1) as i64;
+        self.scroll_chat(address, if up { page } else { -page }, viewport);
     }
 
     /// The model the focused agent runs, as its transcript names it.
@@ -1219,6 +1316,11 @@ impl App {
             Msg::Notification(v) => self.notification(&v),
             Msg::Stream { channel, kind, payload } => self.stream(channel, kind, payload),
             Msg::Reply { tag, result } => self.reply(tag, result),
+            Msg::Input(Event::Key(key)) => self.key(key, None),
+            Msg::Input(Event::Paste(text)) => self.key(KeyEvent::from(KeyCode::Null), Some(text)),
+            Msg::Input(Event::Mouse(m)) => self.mouse(m),
+            Msg::Input(Event::Resize(_, _)) => true,
+            Msg::Input(_) => false,
             Msg::Lost => {
                 self.notice = Some("lost the core; its programs keep running. Retrying…".into());
                 true
@@ -1289,6 +1391,9 @@ impl App {
                         if kind == "removed" {
                             self.views.remove(&address);
                             self.chats.remove(&address);
+                            self.chat_cache.remove(&address);
+                            self.chat_scroll.remove(&address);
+                            self.chat_viewport.remove(&address);
                             self.model.terminals.remove(&address);
                         }
                         if kind == "created" || kind == "restarted" {
@@ -1298,7 +1403,9 @@ impl App {
                     }
                     "doc" => {
                         // Another screen changed the structure: read it again.
-                        self.last_docs = Instant::now() - Duration::from_secs(11);
+                        // The event names the machine (or none, for the local one).
+                        let machine = params["machine"].as_str().map(str::to_owned);
+                        self.read_doc_after_event(machine);
                         true
                     }
                     _ => false,
@@ -1429,7 +1536,7 @@ impl App {
                         let name = v["name"].as_str().unwrap_or_default().to_string();
                         let state = v["state"].as_str().unwrap_or_default().to_string();
                         self.set_notice(format!("added {name} ({state})"));
-                        self.last_machines = Instant::now() - Duration::from_secs(11);
+                        self.refresh_machines();
                     }
                     Err(e) => self.set_notice(format!("cannot add it: {}", e.message)),
                 }
@@ -1475,7 +1582,7 @@ impl App {
                     Err(e) => {
                         self.notice = Some(format!("the layout did not save: {}", e.message));
                         // Read it again: the screen must show what is shared.
-                        self.last_docs = Instant::now() - Duration::from_secs(11);
+                        self.read_doc_after_event(machine.clone());
                     }
                 }
                 if self.write_again.remove(&machine).unwrap_or(false) {
@@ -1766,6 +1873,24 @@ impl App {
                 }
                 true
             }
+            Some(Pending::Send { address, text }) => {
+                match result {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // A refused send keeps the text in the box, so it is
+                        // never lost; the notice says why it did not go.
+                        self.set_notice(format!("not sent: {}", e.message));
+                        if self.composer.is_empty()
+                            && (self.focused_address().as_deref() == Some(address.as_str())
+                                || self.ws.pane_of(&address).is_some())
+                        {
+                            self.composer = text;
+                            self.composer_at = self.composer.len();
+                        }
+                    }
+                }
+                true
+            }
             None => false,
         }
     }
@@ -1862,18 +1987,15 @@ impl App {
     }
 
     /// Asks for the documents that are due: a machine that just connected,
-    /// or every machine every few seconds (another screen may have edited).
+    /// or a document that a `doc` event says changed. No periodic polling:
+    /// the core pushes a `doc` event whenever another screen writes it.
     fn poll_documents(&mut self) {
-        let due = self.last_docs.elapsed() > Duration::from_secs(4);
-        if due {
-            self.last_docs = Instant::now();
-        }
         let mut wanted: Vec<Option<String>> = Vec::new();
         for machine in std::iter::once(None).chain(self.machine_names().into_iter().map(Some)) {
             if machine.is_some() && !self.model.machine(machine.as_deref()).is_some_and(Machine::connected) {
                 continue;
             }
-            if !self.documents.contains_key(&machine) || due {
+            if !self.documents.contains_key(&machine) {
                 wanted.push(machine);
             }
         }
@@ -1886,6 +2008,24 @@ impl App {
             };
             self.core().call(tag, "doc.get", params);
         }
+    }
+
+    /// Reads the document a `doc` event named, on the machine it changed.
+    fn read_doc_after_event(&mut self, machine: Option<String>) {
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::ReadDoc { machine: machine.clone() });
+        let params = match &machine {
+            Some(name) => json!({"name": DOC, "on": name}),
+            None => json!({"name": DOC}),
+        };
+        self.core().call(tag, "doc.get", params);
+    }
+
+    /// Refreshes the machine list once, after a machine is added or removed.
+    fn refresh_machines(&mut self) {
+        let tag = self.core().new_tag();
+        self.pending.insert(tag, Pending::Machines);
+        self.core().call(tag, "machine.list", json!({}));
     }
 
     // ---- where terminals go ----------------------------------------------
@@ -2199,12 +2339,17 @@ impl App {
 
     // ---- timers ----------------------------------------------------------
 
-    /// Work that happens on a clock: listing terminals, reading transcripts,
-    /// reading the shared document, writing labels.
+    /// Low-frequency work that doesn't depend on a clock:
+    /// 1. Expire transient notice / toast by wall-clock.
+    /// 2. Re-read the shown chat's transcript, which grows as the agent works
+    ///    without any core event to wake the loop. This is pure file I/O and
+    ///    needs no core connection.
+    /// 3. Label updates (mark seen, write where) that happen in O(#visible)
+    ///    with no disk IO.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         self.remember_panel();
-        // A transient status notice clears after a few seconds.
+        // Clear transient status/toast by time.
         if self.notice.is_some() {
             match self.notice_at {
                 None => self.notice_at = Some(Instant::now()),
@@ -2218,50 +2363,33 @@ impl App {
         } else {
             self.notice_at = None;
         }
-        if self.core.is_none() {
-            return changed;
-        }
-        // A toast goes away when its time is up.
         if self.toast.as_ref().is_some_and(|t| now_ms() >= t.until) {
             self.toast = None;
             changed = true;
         }
-        if self.last_list.elapsed() > Duration::from_secs(3) {
-            self.last_list = Instant::now();
-            let tag = self.core().new_tag();
-            self.pending.insert(tag, Pending::List);
-            self.core().call(tag, "terminal.list", json!({"all": false}));
-        }
-        // The branch changes rarely and costs a `git` run: once in a while,
-        // and never while an earlier answer is still coming.
-        if self.last_branch.elapsed() > Duration::from_secs(10)
-            && !self.pending.values().any(|p| matches!(p, Pending::Branch { .. }))
-        {
-            self.last_branch = Instant::now();
-            self.poll_branch();
-        }
-        if self.last_machines.elapsed() > Duration::from_secs(10) {
-            self.last_machines = Instant::now();
-            let tag = self.core().new_tag();
-            self.pending.insert(tag, Pending::Machines);
-            self.core().call(tag, "machine.list", json!({}));
-        }
-        self.poll_documents();
-        // Every pass: a new terminal is adopted at once, a pane whose program
-        // ended is closed, an agent being looked at is marked seen at once.
-        self.adopt_new_terminals();
-        self.prune_dead_panes();
-        self.mark_seen();
-        if self.last_docs.elapsed() > Duration::from_secs(3) {
-            self.write_where();
-        }
+        // The shown chat's transcript: re-read its tail on a clock, so a turn
+        // that only writes its file still appears. `chat_blocks` is cheap when
+        // nothing grew (it returns the cached blocks), so this is not the old
+        // 700ms full re-wrap. This needs no core connection: the file and the
+        // terminal's screen are read directly.
         if self.right_side() == RightSide::Chat && self.last_chat.elapsed() > Duration::from_millis(700) {
             self.last_chat = Instant::now();
             if let Some(address) = self.focused_address() {
+                let before = self.chats.get(&address).map(|t| t.len).unwrap_or(0);
                 self.chat_blocks(&address);
-                changed = true;
+                if self.chats.get(&address).map(|t| t.len).unwrap_or(0) != before {
+                    changed = true;
+                }
             }
         }
+        if self.core.is_none() {
+            return changed;
+        }
+        // Pure in-memory side effects — no file I/O, no network.
+        self.adopt_new_terminals();
+        self.prune_dead_panes();
+        self.mark_seen();
+        self.write_where();
         changed
     }
 
@@ -2362,20 +2490,26 @@ impl Prompt {
 }
 
 /// Where byte `at` of `text` sits when wrapped at `width`: (column, row).
+/// Wide characters (CJK, emoji, …) occupy two columns, so the cursor is
+/// placed where the next character actually draws, not just after the byte.
 pub fn cursor_in(text: &str, at: usize, width: u16) -> (u16, u16) {
     let width = width.max(1) as usize;
-    let (mut row, mut col) = (0, 0);
-    for ch in text[..at.min(text.len())].chars() {
+    // `at` is a byte offset; snap it back to a character boundary so a
+    // mis-set cursor never slices through a multi-byte character.
+    let at = (0..=at.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+    let (mut row, mut col) = (0usize, 0usize);
+    for ch in text[..at].chars() {
         if ch == '\n' {
             row += 1;
             col = 0;
             continue;
         }
-        if col == width {
+        let w = ch.width().unwrap_or(0);
+        if col + w > width {
             row += 1;
             col = 0;
         }
-        col += 1;
+        col += w;
     }
     (col as u16, row as u16)
 }
@@ -2384,7 +2518,9 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The loop: draw, wait for a key or a core message, repeat.
+/// The loop: draw, then wait for a terminal input event or a core message, or
+/// a short timeout so the chat's transcript can be re-read while the agent
+/// works. The timeout is the transcript's own cadence, not a busy poll.
 pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<()> {
     app.start();
     let mut terminal = ratatui::init();
@@ -2400,15 +2536,18 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
             terminal.draw(|f| crate::ui::draw(f, &mut app))?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(30))? {
-            match event::read()? {
-                Event::Key(key) => dirty |= app.key(key, None),
-                Event::Paste(text) => dirty |= app.key(KeyEvent::from(KeyCode::Null), Some(text)),
-                Event::Mouse(m) => dirty |= app.mouse(m),
-                Event::Resize(_, _) => dirty = true,
-                _ => {}
-            }
+        // Block for the next message — a terminal input event or a core
+        // message. A short timeout wakes the loop even when nothing happened,
+        // so `tick` can re-read the shown chat's transcript as the agent
+        // writes it (the file grows without any core event).
+        let msg = rx.recv_timeout(Duration::from_millis(150));
+        match msg {
+            Ok(msg) => dirty |= app.message(msg),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        // Drain any messages that arrived while handling the last one, so a
+        // burst never waits for the next wakeup.
         while let Ok(msg) = rx.try_recv() {
             dirty |= app.message(msg);
         }
@@ -2437,6 +2576,15 @@ mod tests {
         assert_eq!(cursor_in("hello world", 11, 20), (11, 0));
         assert_eq!(cursor_in("hello world", 11, 5), (1, 2), "a 5-column box wraps twice");
         assert_eq!(cursor_in("a\nb", 3, 5), (1, 1), "a newline starts a row");
+    }
+
+    #[test]
+    fn a_wide_character_counts_two_columns_for_the_cursor() {
+        // 你 is two columns wide; the cursor after it sits at column 2, not 1.
+        assert_eq!(cursor_in("你", "你".len(), 20), (2, 0));
+        assert_eq!(cursor_in("a你", "a你".len(), 20), (3, 0));
+        // A wide character that cannot fit on the row wraps to the next.
+        assert_eq!(cursor_in("a你", "a你".len(), 2), (2, 1));
     }
 
     #[test]
@@ -2676,6 +2824,190 @@ mod tests {
             blocks.iter().any(|b| matches!(b, ChatBlock::Prompt(p) if p.contains("Hooks need review"))),
             "chat_blocks surfaces pending confirmation prompt after prior turns: {blocks:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chat_render_is_keyed_by_transcript_length() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-len-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
+
+        let mut app = App::new();
+        app.home = Some(dir.clone());
+        app.model.terminals.insert(
+            "t".into(),
+            Terminal {
+                address: "t".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                live: true,
+                ..Default::default()
+            },
+        );
+        app.chats.insert("t".into(), Transcript::open(path.clone()));
+
+        let first = app.chat_blocks("t");
+        assert!(!first.is_empty(), "the first poll reads the line: {first:?}");
+        let len_after_first = app.chats.get("t").unwrap().len;
+        // A second call with nothing new appended must not add a block.
+        let second = app.chat_blocks("t");
+        assert_eq!(second, first, "an unchanged transcript returns the cached blocks");
+        assert_eq!(app.chats.get("t").unwrap().len, len_after_first, "no new lines means no re-read");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_send_puts_the_text_back_in_the_composer() {
+        let mut app = App::new();
+        app.focus = Focus::Composer;
+        app.model.terminals.insert(
+            "t".into(),
+            Terminal { address: "t".into(), agent: "codex".into(), state: "blocked".into(), live: true, ..Default::default() },
+        );
+        app.ws.add_space(crate::workspace::Space::new(
+            "sp1",
+            "repo",
+            "/repo",
+            None,
+            crate::workspace::Tab::new(
+                "tb1",
+                "one",
+                crate::layout::Pane { id: "p1".into(), terminal: "t".into(), size: Default::default(), name: String::new() },
+            ),
+        ));
+        app.composer = "do the thing".into();
+        app.composer_at = app.composer.len();
+
+        // A refused send (blocked agent) holds the text and puts it back.
+        app.pending.insert(9, Pending::Send { address: "t".into(), text: "do the thing".into() });
+        app.reply(9, Err(RpcError { message: "t is blocked (permission)".into(), kind: Some("blocked".into()) }));
+        assert_eq!(app.composer, "do the thing", "a failed send restores the composer");
+        assert_eq!(app.composer_at, app.composer.len());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("not sent")), "the notice says why: {:?}", app.notice);
+
+        // A successful send leaves it cleared (and does not resurrect it).
+        app.composer.clear();
+        app.composer_at = 0;
+        app.pending.insert(10, Pending::Send { address: "t".into(), text: "gone".into() });
+        app.reply(10, Ok(json!({"status": "working", "turn": 1})));
+        assert_eq!(app.composer, "", "a sent message stays cleared");
+    }
+
+    #[test]
+    fn the_tick_re_reads_the_shown_chats_transcript_without_a_core() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-tick-chat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
+
+        let mut app = App::new();
+        app.home = Some(dir.clone());
+        app.model.terminals.insert(
+            "t".into(),
+            Terminal {
+                address: "t".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                live: true,
+                ..Default::default()
+            },
+        );
+        // The terminal is the shown chat, so the transcript must be re-read.
+        app.ws.add_space(crate::workspace::Space::new(
+            "sp1",
+            "repo",
+            &dir.to_string_lossy(),
+            None,
+            crate::workspace::Tab::new(
+                "tb1",
+                "one",
+                crate::layout::Pane { id: "p1".into(), terminal: "t".into(), size: Default::default(), name: String::new() },
+            ),
+        ));
+        app.ws.active = Some("sp1".into());
+        app.sides.insert("t".into(), RightSide::Chat);
+        app.right = RightSide::Chat;
+        // Force the next tick past the 700ms gate.
+        app.last_chat = Instant::now() - Duration::from_secs(1);
+
+        // No core is connected: the transcript read must still happen.
+        assert!(app.core.is_none());
+        // First poll: read the seed, so a later append is what tick picks up.
+        let mut t = Transcript::open(path.clone());
+        t.poll();
+        app.chats.insert("t".into(), t);
+        assert_eq!(app.chats.get("t").unwrap().len, 1);
+
+        // The agent appends its answer while nothing else changes.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "{{\"type\":\"assistant\",\"message\":{{\"content\":\"done\"}}}}")
+            })
+            .unwrap();
+
+        // tick re-reads the file even though there was no core message.
+        assert!(app.tick(), "the transcript grew, so tick reports a change");
+        assert_eq!(app.chats.get("t").unwrap().len, 2, "the appended answer was read");
+
+        // A second tick with nothing new is a no-op.
+        assert!(!app.tick(), "no growth, no change");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chat_render_shows_new_lines_after_the_transcript_grows() {
+        let dir = std::env::temp_dir().join(format!("herdr-tui-chat-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
+
+        let mut app = App::new();
+        app.home = Some(dir.clone());
+        app.model.terminals.insert(
+            "t".into(),
+            Terminal {
+                address: "t".into(),
+                agent: "codex".into(),
+                state: "working".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                live: true,
+                ..Default::default()
+            },
+        );
+        app.chats.insert("t".into(), Transcript::open(path.clone()));
+
+        let t = crate::theme::GRAPHITE;
+        let first = app.chat_render("t", 40, &t);
+        let text = |lines: &[ratatui::text::Line]| {
+            lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        assert!(text(&first).contains("hi"), "the seed line renders: {}", text(&first));
+
+        // The agent writes its answer; the render must pick it up on the next
+        // call (this is what a frame after tick sees).
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "{{\"type\":\"assistant\",\"message\":{{\"content\":\"done\"}}}}")
+            })
+            .unwrap();
+        let second = app.chat_render("t", 40, &t);
+        assert!(text(&second).contains("done"), "the new answer renders after growth: {}", text(&second));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
