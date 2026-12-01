@@ -20,151 +20,208 @@ pub struct Command {
 
 /// Every command, in the app's groups.
 pub const COMMANDS: &[Command] = &[
-    cmd("space.new", "Make a space: a folder on a machine, with its first tab.", &[
-        ("name", false, "What to call it; empty: after its first terminal's folder"),
-        ("folder", false, "Where its terminals start; empty: the focused terminal's"),
-        ("machine", false, "`hc machine ls`; empty: this computer"),
-        ("tab", false, "Its first tab's name"),
-        ("argv", false, "A program to start in it, as a JSON array"),
-        ("task", false, "A first message for that agent"),
-        ("focus", false, "false keeps the shown space and tab"),
-    ]),
-    cmd("space.close", "Close a space and end its terminals; asks first unless confirmed.", &[
-        ("id", false, "Default: the shown one"),
-        ("confirmed", false, "true skips the question"),
-    ]),
-    cmd("space.reopen", "Open a space closed this session again.", &[
-        ("folder", false, "Default: the newest one closed"),
-        ("machine", false, ""),
-    ]),
-    cmd("space.rename", "Rename a space; empty goes back to its folder's name.", &[
-        ("id", false, "Default: the shown one"),
-        ("name", false, "The new name"),
-    ]),
-    cmd("space.select", "Show a space by position (1 = first) or id.", &[
-        ("index", false, "1 = first"),
-        ("id", false, "Its id"),
-    ]),
+    cmd(
+        "space.new",
+        "Make a space: a folder on a machine, with its first tab.",
+        &[
+            ("name", false, "What to call it; empty: after its first terminal's folder"),
+            ("folder", false, "Where its terminals start; empty: the focused terminal's"),
+            ("machine", false, "`hc machine ls`; empty: this computer"),
+            ("tab", false, "Its first tab's name"),
+            ("argv", false, "A program to start in it, as a JSON array"),
+            ("task", false, "A first message for that agent"),
+            ("focus", false, "false keeps the shown space and tab"),
+        ],
+    ),
+    cmd(
+        "space.close",
+        "Close a space and end its terminals; asks first unless confirmed.",
+        &[("id", false, "Default: the shown one"), ("confirmed", false, "true skips the question")],
+    ),
+    cmd(
+        "space.reopen",
+        "Open a space closed this session again.",
+        &[("folder", false, "Default: the newest one closed"), ("machine", false, "")],
+    ),
+    cmd(
+        "space.rename",
+        "Rename a space; empty goes back to its folder's name.",
+        &[("id", false, "Default: the shown one"), ("name", false, "The new name")],
+    ),
+    cmd(
+        "space.select",
+        "Show a space by position (1 = first) or id.",
+        &[("index", false, "1 = first"), ("id", false, "Its id")],
+    ),
     cmd("space.next", "Show the next space.", &[]),
     cmd("space.prev", "Show the previous space.", &[]),
     cmd("space.move", "Move a space within its machine (1 = first).", &[("id", true, ""), ("index", true, "")]),
-    cmd("tab.new", "Make a tab in a space, with a terminal in a folder.", &[
-        ("name", false, "Empty: called by its number"),
-        ("space", false, "Default: the shown one"),
-        ("folder", false, "Empty: the focused terminal's"),
-        ("argv", false, "A program to start, as a JSON array"),
-        ("task", false, "A first message for that agent"),
-        ("focus", false, "false adds it last and keeps what is shown"),
-    ]),
+    cmd(
+        "tab.new",
+        "Make a tab in a space, with a terminal in a folder.",
+        &[
+            ("name", false, "Empty: called by its number"),
+            ("space", false, "Default: the shown one"),
+            ("folder", false, "Empty: the focused terminal's"),
+            ("argv", false, "A program to start, as a JSON array"),
+            ("task", false, "A first message for that agent"),
+            ("focus", false, "false adds it last and keeps what is shown"),
+        ],
+    ),
     cmd("tab.close", "Close a tab and end its terminals.", &[("id", false, "Default: the shown one")]),
-    cmd("tab.rename", "Rename a tab; empty goes back to its number.", &[
-        ("id", false, "Default: the shown one"),
-        ("name", false, "The new name"),
-    ]),
-    cmd("tab.select", "Show a tab by position in its space (1 = first) or id.", &[
-        ("index", false, "1 = first"),
-        ("id", false, "Its id"),
-    ]),
+    cmd(
+        "tab.rename",
+        "Rename a tab; empty goes back to its number.",
+        &[("id", false, "Default: the shown one"), ("name", false, "The new name")],
+    ),
+    cmd(
+        "tab.select",
+        "Show a tab by position in its space (1 = first) or id.",
+        &[("index", false, "1 = first"), ("id", false, "Its id")],
+    ),
     cmd("tab.next", "Show the next tab.", &[]),
     cmd("tab.prev", "Show the previous tab.", &[]),
-    cmd("tab.move", "Move a tab to a position (1 = first), or by one place.", &[
-        ("id", false, "Default: the shown one"),
-        ("index", false, "1 = first"),
-        ("by", false, "-1 left, 1 right"),
-    ]),
+    cmd(
+        "tab.move",
+        "Move a tab to a position (1 = first), or by one place.",
+        &[("id", false, "Default: the shown one"), ("index", false, "1 = first"), ("by", false, "-1 left, 1 right")],
+    ),
     cmd("tab.settle", "Put a tab away on this screen: out of the lists, still running.", &[("id", false, "")]),
     cmd("tab.unsettle", "Bring a settled tab back to the lists.", &[("id", false, "")]),
-    cmd("pane.split", "Split a pane right or down with a new terminal.", &[
-        ("direction", true, "right or down"),
-        ("pane", false, "Default: the focused one"),
-        ("argv", false, "A program to start, as a JSON array"),
-        ("folder", false, "Empty: the split pane's folder"),
-    ]),
+    cmd(
+        "pane.split",
+        "Split a pane right or down with a new terminal.",
+        &[
+            ("direction", true, "right or down"),
+            ("pane", false, "Default: the focused one"),
+            ("argv", false, "A program to start, as a JSON array"),
+            ("folder", false, "Empty: the split pane's folder"),
+        ],
+    ),
     cmd("pane.close", "Close a pane and end its terminal.", &[("pane", false, "")]),
     cmd("pane.focus", "Focus a pane, or the pane showing a terminal.", &[("pane", false, ""), ("terminal", false, "")]),
     cmd("pane.go", "Focus the pane left, right, up or down.", &[("direction", true, "")]),
     cmd("pane.zoom", "Show only this pane of its tab, or all again.", &[("pane", false, "")]),
-    cmd("pane.rename", "Name a pane; empty makes it unnamed again.", &[
-        ("pane", false, ""),
-        ("name", false, ""),
-    ]),
-    cmd("pane.resize", "Move the border of a pane left, right, up or down.", &[
-        ("direction", true, ""),
-        ("pane", false, ""),
-        ("px", false, "Default: a tenth of the pair"),
-    ]),
-    cmd("pane.swap", "Swap a pane with its neighbor in a direction, or with another pane.", &[
-        ("pane", false, ""),
-        ("direction", false, "left, right, up or down"),
-        ("target", false, "Another pane of the same tab"),
-    ]),
-    cmd("terminal.open", "Start a terminal as a new tab, or right or down of the focused pane.", &[
-        ("argv", false, "A program, as a JSON array; empty: a shell"),
-        ("folder", false, ""),
-        ("place", false, "tab (default), right or down"),
-        ("name", false, ""),
-    ]),
+    cmd("pane.rename", "Name a pane; empty makes it unnamed again.", &[("pane", false, ""), ("name", false, "")]),
+    cmd(
+        "pane.resize",
+        "Move the border of a pane left, right, up or down.",
+        &[("direction", true, ""), ("pane", false, ""), ("px", false, "Default: a tenth of the pair")],
+    ),
+    cmd(
+        "pane.swap",
+        "Swap a pane with its neighbor in a direction, or with another pane.",
+        &[
+            ("pane", false, ""),
+            ("direction", false, "left, right, up or down"),
+            ("target", false, "Another pane of the same tab"),
+        ],
+    ),
+    cmd(
+        "terminal.open",
+        "Start a terminal as a new tab, or right or down of the focused pane.",
+        &[
+            ("argv", false, "A program, as a JSON array; empty: a shell"),
+            ("folder", false, ""),
+            ("place", false, "tab (default), right or down"),
+            ("name", false, ""),
+        ],
+    ),
     cmd("terminal.kill", "End a terminal and its sub-agents.", &[("terminal", true, "")]),
-    cmd("terminal.keep", "Give a running terminal without a pane a pane: a new tab, or right or down.", &[
-        ("terminal", true, ""),
-        ("place", false, "tab (default), right or down"),
-    ]),
+    cmd(
+        "terminal.keep",
+        "Give a running terminal without a pane a pane: a new tab, or right or down.",
+        &[("terminal", true, ""), ("place", false, "tab (default), right or down")],
+    ),
     cmd("terminal.peek", "Show a running terminal over the tab, without a pane of its own.", &[("terminal", true, "")]),
-    cmd("terminal.scroll", "Scroll a terminal's view of its history, not the program.", &[
-        ("lines", false, "Negative goes up, toward history"),
-        ("pages", false, "One page is the terminal's rows"),
-        ("to", false, "top or bottom"),
-        ("terminal", false, ""),
-    ]),
-    cmd("terminal.select_all", "Select a terminal's whole screen and scrollback, ready to copy.", &[("terminal", false, "")]),
-    cmd("terminal.select", "Start a terminal selection, at the cursor or at a cell.", &[
-        ("terminal", false, ""),
-        ("at", false, "cursor (default), or {row, col}"),
-        ("to", false, "{row, col}"),
-        ("mode", false, "cell, word or line"),
-    ]),
-    cmd("terminal.adjust_selection", "Move a selection's moving end.", &[
-        ("terminal", false, ""),
-        ("direction", true, "left, right, up, down, page_up, page_down, home, end, line_start, line_end"),
-    ]),
+    cmd(
+        "terminal.scroll",
+        "Scroll a terminal's view of its history, not the program.",
+        &[
+            ("lines", false, "Negative goes up, toward history"),
+            ("pages", false, "One page is the terminal's rows"),
+            ("to", false, "top or bottom"),
+            ("terminal", false, ""),
+        ],
+    ),
+    cmd(
+        "terminal.select_all",
+        "Select a terminal's whole screen and scrollback, ready to copy.",
+        &[("terminal", false, "")],
+    ),
+    cmd(
+        "terminal.select",
+        "Start a terminal selection, at the cursor or at a cell.",
+        &[
+            ("terminal", false, ""),
+            ("at", false, "cursor (default), or {row, col}"),
+            ("to", false, "{row, col}"),
+            ("mode", false, "cell, word or line"),
+        ],
+    ),
+    cmd(
+        "terminal.adjust_selection",
+        "Move a selection's moving end.",
+        &[
+            ("terminal", false, ""),
+            ("direction", true, "left, right, up, down, page_up, page_down, home, end, line_start, line_end"),
+        ],
+    ),
     cmd("terminal.clear_selection", "Clear a terminal's selection.", &[("terminal", false, "")]),
     cmd("terminal.park", "Take a terminal's pane away; it keeps running.", &[("terminal", true, "")]),
     cmd("terminal.show", "Show a terminal in a pane for now.", &[("terminal", false, ""), ("pane", false, "")]),
-    cmd("terminal.right_click", "Where right-clicks go when the program takes the mouse.", &[
-        ("to", true, "program or menu"),
-        ("terminal", false, ""),
-    ]),
+    cmd(
+        "terminal.right_click",
+        "Where right-clicks go when the program takes the mouse.",
+        &[("to", true, "program or menu"), ("terminal", false, "")],
+    ),
     cmd("terminal.copy", "Copy the focused terminal's selection.", &[]),
     cmd("terminal.paste", "Paste into the focused terminal.", &[]),
     cmd("terminal.search", "Search the focused terminal's screen and scrollback.", &[]),
-    cmd("terminal.send_key", "Send one key in keys.json syntax, such as ctrl-b, to a terminal.", &[
-        ("keys", true, ""),
-        ("terminal", false, ""),
-    ]),
-    cmd("terminal.pin", "Pin an agent to the top of the agent lists, or unpin it.", &[
-        ("terminal", true, ""),
-        ("pinned", true, ""),
-    ]),
+    cmd(
+        "terminal.send_key",
+        "Send one key in keys.json syntax, such as ctrl-b, to a terminal.",
+        &[("keys", true, ""), ("terminal", false, "")],
+    ),
+    cmd(
+        "terminal.pin",
+        "Pin an agent to the top of the agent lists, or unpin it.",
+        &[("terminal", true, ""), ("pinned", true, "")],
+    ),
     cmd("agent.next", "Show the next agent, in the order the agents list shows them.", &[]),
     cmd("agent.prev", "Show the previous agent.", &[]),
     cmd("agent.select", "Show an agent by position (1 = first).", &[("index", true, "")]),
     cmd("agent.focus", "Show an agent.", &[("terminal", true, "")]),
-    cmd("worktree.new", "Make a worktree of the focused folder's repo on a branch, and open it as a space.", &[
-        ("branch", false, "The branch; a new one starts from HEAD, an existing one is checked out"),
-        ("folder", false, "Default: the focused terminal's folder"),
-    ]),
-    cmd("worktree.open", "List the focused folder's repo worktrees, and open one as a space.", &[
-        ("folder", false, "Default: the focused terminal's folder"),
-    ]),
-    cmd("worktree.remove", "Remove the shown space's worktree (asks first); the branch stays.", &[
-        ("space", false, "Default: the shown space"),
-        ("confirmed", false, "true skips the question and forces the removal"),
-    ]),
-    cmd("machine.add", "Add a machine reached over ssh.", &[
-        ("target", true, "user@host[:port], or a Host from ~/.ssh/config"),
-        ("name", false, ""),
-        ("session", false, ""),
-    ]),
+    cmd(
+        "worktree.new",
+        "Make a worktree of the focused folder's repo on a branch, and open it as a space.",
+        &[
+            ("branch", false, "The branch; a new one starts from HEAD, an existing one is checked out"),
+            ("folder", false, "Default: the focused terminal's folder"),
+        ],
+    ),
+    cmd(
+        "worktree.open",
+        "List the focused folder's repo worktrees, and open one as a space.",
+        &[("folder", false, "Default: the focused terminal's folder")],
+    ),
+    cmd(
+        "worktree.remove",
+        "Remove the shown space's worktree (asks first); the branch stays.",
+        &[
+            ("space", false, "Default: the shown space"),
+            ("confirmed", false, "true skips the question and forces the removal"),
+        ],
+    ),
+    cmd(
+        "machine.add",
+        "Add a machine reached over ssh.",
+        &[
+            ("target", true, "user@host[:port], or a Host from ~/.ssh/config"),
+            ("name", false, ""),
+            ("session", false, ""),
+        ],
+    ),
     cmd("machine.connect", "Dial a machine now and report its line.", &[("machine", true, "")]),
     cmd("machine.rename", "Give a machine a new name here.", &[("machine", true, ""), ("new_name", true, "")]),
     cmd("machine.rm", "Forget a machine; its terminals keep running there.", &[("machine", true, "")]),
@@ -172,7 +229,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.palette", "Every command by name, with its key.", &[]),
     cmd("app.picker", "Go to a space, tab or agent by name.", &[]),
     cmd("app.quit", "Quit; every program keeps running in the core.", &[]),
-    cmd("app.settings", "Where the settings and keys files are.", &[("section", false, "look, alerts, updates")]),
+    cmd("app.settings", "Where the settings and keys files are.", &[("section", false, "look, alerts, machines")]),
+    cmd("app.reload_config", "Read keys.json and settings.json again, without restarting.", &[]),
+    cmd("app.detach", "Leave the core running and close this window.", &[]),
     cmd("window.close", "Close the window: here that quits, and the core keeps the programs.", &[]),
     cmd("window.minimize", "Minimize the window (your terminal's).", &[]),
     cmd("window.maximize", "Maximize the window (your terminal's).", &[]),
@@ -183,9 +242,11 @@ pub const COMMANDS: &[Command] = &[
     cmd("panel.changes", "Show or hide the focused folder's git changes.", &[]),
     cmd("panel.refresh", "Read the shown panel again.", &[]),
     cmd("panel.close", "Close the shown panel.", &[]),
-    cmd("panel.commit", "Commit the Changes panel's folder: `git add -A` then a commit message.", &[
-        ("message", false, "The commit message; empty asks for one"),
-    ]),
+    cmd(
+        "panel.commit",
+        "Commit the Changes panel's folder: `git add -A` then a commit message.",
+        &[("message", false, "The commit message; empty asks for one")],
+    ),
     cmd("terminal.side_terminal", "Show the pane as its live terminal.", &[]),
     cmd("terminal.side_chat", "Show the pane as the agent's chat; again: its tool calls.", &[]),
     cmd("app.theme", "Use a theme by name.", &[("name", true, "graphite, ink, moss, paper, atom-one-dark")]),
@@ -195,14 +256,12 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.toggle", "Hide or show a part of the window: sidebar, agents.", &[("id", true, "sidebar or agents")]),
     cmd("layout.show", "Show a part of the window: panel, sidebar.", &[("id", true, "panel or sidebar")]),
     cmd("layout.hide", "Hide a part of the window: panel, sidebar.", &[("id", true, "panel or sidebar")]),
-    cmd("layout.select", "Show a child of a stack: panel-body's files or changes.", &[
-        ("stack", true, "panel-body"),
-        ("child", true, "files or changes"),
-    ]),
-    cmd("layout.resize", "Size a part of the window.", &[
-        ("id", true, "sidebar or agents"),
-        ("px", false, ""),
-    ]),
+    cmd(
+        "layout.select",
+        "Show a child of a stack: panel-body's files or changes.",
+        &[("stack", true, "panel-body"), ("child", true, "files or changes")],
+    ),
+    cmd("layout.resize", "Size a part of the window.", &[("id", true, "sidebar or agents"), ("px", false, "")]),
 ];
 
 const fn cmd(name: &'static str, about: &'static str, args: &'static [(&'static str, bool, &'static str)]) -> Command {
@@ -333,6 +392,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("ctrl-8", "tab.select:8"),
     ("ctrl-9", "tab.select:9"),
     ("ctrl-?", "app.help"),
+    ("ctrl-,", "app.settings"),
     ("f2", "tab.rename"),
     ("shift-f2", "space.rename"),
     ("ctrl-alt-shift-escape", "app.reset"),
@@ -362,9 +422,8 @@ mod tests {
 
     #[test]
     fn a_task_rides_on_the_argv_as_its_last_argument() {
-        let action = Action::new("tab.new")
-            .with("argv", serde_json::json!(["claude"]))
-            .with("task", "review src/main.rs");
+        let action =
+            Action::new("tab.new").with("argv", serde_json::json!(["claude"])).with("task", "review src/main.rs");
         assert_eq!(action.argv_task(), ["claude", "review src/main.rs"]);
         assert_eq!(Action::new("tab.new").argv_task(), Vec::<String>::new(), "no task, no argv");
         assert_eq!(

@@ -109,7 +109,8 @@ them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
   Shift+right-click is always the window's). A pane's menu renames, splits,
   zooms, closes, switches where right-clicks go, and sends a kept sub-agent
   back to its parent. A tab, a space, a machine's header and the empty window
-  have their own menus.
+  have their own menus; the empty window's is the app's global menu —
+  Settings, Keybinds, Reload config, Detach — then New space and the themes.
 - The wheel goes to the program when it takes the mouse, else walks history;
   Shift+wheel always walks history; middle click pastes.
 
@@ -123,7 +124,11 @@ them. Everything is rebindable in `~/.config/herdr-tui/keys.json` (sections
   `sidebar_width`.
 
 A broken file is reported in the status line and the defaults stay, as the app
-keeps the last good version.
+keeps the last good version. **Reload config** (the window's menu, or a key
+bound to `app.reload_config`) reads both files again without a restart; a
+broken one keeps what was in force and says which file it was. **Detach**
+(also a menu row) leaves the core and its programs running and closes the
+window, as `^Q` does.
 
 ## Layout
 

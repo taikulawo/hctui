@@ -20,7 +20,11 @@ pub fn failure(screen: &str) -> Option<String> {
 }
 
 fn looks_like_error(line: &str) -> bool {
-    let l = line.to_lowercase();
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("■ ") {
+        return true;
+    }
+    let l = trimmed.to_lowercase();
     l.contains("error")
         || l.contains("missing environment variable")
         || l.contains("not found")
@@ -30,6 +34,98 @@ fn looks_like_error(line: &str) -> bool {
         || l.contains("panicked at")
         || l.contains("fatal")
         || l.contains("unable to")
+        || l.contains("failed to")
+        || l.contains("rate limit")
+        || l.contains("unauthorized")
+        || l.contains("authentication")
+        || l.contains("invalid api key")
+        || l.contains("connection refused")
+        || l.contains("timed out")
+        || l.contains("quota")
+}
+
+/// An interactive confirmation / review / trust / approval prompt currently
+/// waiting on the terminal screen (for example Codex's `Hooks need review` or
+/// Claude Code's workspace trust / tool approval dialog). When `blocked` is
+/// true (the program explicitly reported `state=blocked` via OSC 7501) and the
+/// screen does not show an error, any visible prompt lines are surfaced so the
+/// chat pane is never silently blank while waiting on input in the terminal.
+pub fn pending_prompt(screen: &str, blocked: bool) -> Option<String> {
+    let lines = clean_prompt_lines(screen);
+    if lines.is_empty() {
+        return None;
+    }
+    let has_cue = lines.iter().any(|l| looks_like_prompt_cue(l));
+    if !has_cue && !blocked {
+        return None;
+    }
+    if !has_cue && blocked && failure(screen).is_some() {
+        return None;
+    }
+    // Keep the active prompt window (up to the last 16 lines) so the heading,
+    // explanation, numbered choices, and key hint all fit cleanly in Chat.
+    let start = lines.len().saturating_sub(16);
+    let shown = &lines[start..];
+    let joined = shown.join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+fn clean_prompt_lines(screen: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in screen.lines() {
+        let trimmed = raw.trim();
+        let unboxed = trimmed
+            .strip_prefix('│')
+            .and_then(|s| s.strip_suffix('│'))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if unboxed.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        if is_border_line(unboxed) {
+            continue;
+        }
+        out.push(unboxed.to_string());
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
+}
+
+fn is_border_line(line: &str) -> bool {
+    line.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '-' | '='
+            )
+    })
+}
+
+fn looks_like_prompt_cue(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("enter confirm")
+        || l.contains("enter to confirm")
+        || l.contains("press enter to continue")
+        || l.contains("press enter to confirm")
+        || l.contains("esc skip")
+        || l.contains("esc to skip")
+        || l.contains("esc to cancel")
+        || l.contains("esc to exit")
+        || l.contains("hooks need review")
+        || l.contains("trust all and continue")
+        || l.contains("continue without trusting")
+        || l.contains("trust this folder")
+        || l.contains("trust the files in this folder")
+        || l.contains("trust the contents of this directory")
+        || l.contains("do you want to proceed")
+        || l.contains("would you like to run")
+        || l.contains("[y/n]")
+        || l.contains("(y/n)")
 }
 
 /// Why a chat has nothing to show, said in its place instead of a blank pane.
@@ -41,6 +137,8 @@ pub enum Missing {
     NoSession { agent: String, cwd: String },
     /// The file is there and empty: the agent hasn't written its first turn.
     Empty,
+    /// The program is waiting on an interactive confirmation prompt on screen.
+    Prompt { what: String },
     /// The program failed on its screen before saying anything a chat can read.
     Failed { what: String },
 }
@@ -55,6 +153,7 @@ impl Missing {
                 format!("no {agent} session for {cwd} yet; ^T shows its terminal")
             }
             Missing::Empty => "the agent hasn't written anything yet".into(),
+            Missing::Prompt { what } => what.clone(),
             Missing::Failed { what } => what.clone(),
         }
     }
@@ -73,6 +172,10 @@ pub enum Block {
     Tools(usize),
     /// The agent's own reasoning, shown dim.
     Thought(String),
+    /// An interactive confirmation or approval prompt waiting in the terminal.
+    Prompt(String),
+    /// An error reported by the agent (in its transcript, status, or on screen).
+    Error(String),
     /// A turn ended at this time.
     Time(String),
 }
@@ -87,6 +190,11 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// Opens a known transcript file directly (read from the start on the first `poll`).
+    pub fn open(path: PathBuf) -> Transcript {
+        Transcript { path, read: 0, blocks: Vec::new(), model: None }
+    }
+
     /// The newest session file for an agent working in `cwd`, if one exists.
     pub fn find(agent: &str, cwd: &str) -> Option<Transcript> {
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -278,17 +386,51 @@ fn parse(line: &str) -> Option<Block> {
         }
         Some("assistant") => {
             let text = text_blocks(&v["message"]["content"]);
+            let is_err = v["isApiErrorMessage"].as_bool() == Some(true)
+                || v["error"].as_str().is_some_and(|s| !s.is_empty())
+                || v["error"].is_object();
+            if is_err {
+                let msg = if !text.trim().is_empty() {
+                    text.trim().to_string()
+                } else {
+                    error_text(&v).unwrap_or_default()
+                };
+                if !msg.is_empty() {
+                    return Some(Block::Error(msg));
+                }
+            }
             if !text.trim().is_empty() {
                 return Some(Block::Agent(text.trim().into()));
             }
             // A message that only calls tools: the call, not a thing said.
             claude_tool(&v["message"]["content"])
         }
+        Some("system") => {
+            let is_err = v["subtype"].as_str() == Some("api_error")
+                || v["level"].as_str() == Some("error")
+                || v["isApiErrorMessage"].as_bool() == Some(true);
+            is_err.then(|| error_text(&v)).flatten().map(Block::Error)
+        }
+        Some("error") => error_text(&v).map(Block::Error),
         // Codex
         Some("event_msg") => codex_event(&v["payload"]),
         Some("response_item") => codex_item(&v["payload"]),
         _ => None,
     }
+}
+
+/// Pulls a human-readable error message from a JSON object (Claude or Codex).
+fn error_text(v: &Value) -> Option<String> {
+    let raw = v["message"]
+        .as_str()
+        .or_else(|| v["error"]["message"].as_str())
+        .or_else(|| v["error"]["error"]["message"].as_str())
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["content"].as_str())
+        .or_else(|| v["detail"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(raw.to_string())
 }
 
 /// The text of a message's content: a string, or its text blocks. Tool
@@ -343,6 +485,17 @@ fn claude_tool(content: &Value) -> Option<Block> {
 fn codex_event(payload: &Value) -> Option<Block> {
     match payload["type"].as_str()? {
         "item_completed" => codex_item(&payload["item"]),
+        "error" | "stream_error" => error_text(payload).map(Block::Error),
+        "turn_aborted" => {
+            if let Some(msg) = error_text(payload) {
+                return Some(Block::Error(msg));
+            }
+            let reason = payload["reason"].as_str().map(str::trim).unwrap_or_default();
+            if !reason.is_empty() && !matches!(reason, "interrupted" | "cancelled" | "user_cancelled" | "replaced") {
+                return Some(Block::Error(reason.to_string()));
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -350,6 +503,11 @@ fn codex_event(payload: &Value) -> Option<Block> {
 fn codex_item(item: &Value) -> Option<Block> {
     let kind = item["type"].as_str()?;
     match kind {
+        "Error" | "ErrorMessage" | "SystemError" => {
+            let text = text_blocks(&item["content"]);
+            let msg = if !text.trim().is_empty() { text.trim().to_string() } else { error_text(item)? };
+            Some(Block::Error(msg))
+        }
         "UserMessage" => {
             let text = text_blocks(&item["content"]);
             (!text.trim().is_empty() && !is_meta(&text)).then_some(Block::User(text.trim().into()))
@@ -542,5 +700,76 @@ mod tests {
         assert!(t.poll());
         assert_eq!(t.blocks.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn error_events_in_codex_and_claude_transcripts_become_error_blocks() {
+        let codex_err = r#"{"type":"event_msg","payload":{"type":"error","message":"Missing environment variable: `SUPER_RELAY_KEY`."}}"#;
+        assert_eq!(
+            parse(codex_err),
+            Some(Block::Error("Missing environment variable: `SUPER_RELAY_KEY`.".into()))
+        );
+        let codex_stream = r#"{"type":"event_msg","payload":{"type":"stream_error","message":"429 rate limit exceeded"}}"#;
+        assert_eq!(parse(codex_stream), Some(Block::Error("429 rate limit exceeded".into())));
+        let codex_abort_user = r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
+        assert_eq!(parse(codex_abort_user), None, "user interruption is not an error");
+
+        let claude_api_err = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"Invalid API key"}]}}"#;
+        assert_eq!(parse(claude_api_err), Some(Block::Error("Invalid API key".into())));
+        let claude_sys_err = r#"{"type":"system","subtype":"api_error","error":{"message":"overloaded"}}"#;
+        assert_eq!(parse(claude_sys_err), Some(Block::Error("overloaded".into())));
+    }
+
+    #[test]
+    fn pending_prompt_detects_codex_hooks_review_and_ignores_idle_screen() {
+        let hooks = "\n\
+Hooks need review\n\
+Hooks will run shell commands from your workspace config.\n\
+\n\
+> 1. Review hooks\n\
+  2. Trust all and continue\n\
+  3. Continue without trusting (hooks won't run)\n\
+\n\
+enter confirm · esc skip\n";
+        let got = pending_prompt(hooks, false).expect("hooks review detected even before state=blocked");
+        assert!(got.contains("Hooks need review"));
+        assert!(got.contains("Trust all and continue"));
+        assert!(got.contains("enter confirm · esc skip"));
+
+        let idle_codex = "\
+╭──────────────────────────────────╮\n\
+│ >_ OpenAI Codex                  │\n\
+│ model: gpt-5-codex               │\n\
+╰──────────────────────────────────╯\n\
+\n\
+› Ask Codex anything...\n\
+100% context left · ? for shortcuts\n";
+        assert_eq!(pending_prompt(idle_codex, false), None, "normal idle screen is not a pending confirmation");
+    }
+
+    #[test]
+    fn pending_prompt_detects_claude_trust_and_blocked_fallback() {
+        let trust = "\
+╭──────────────────────────────────────╮\n\
+│ Do you trust the files in this folder? │\n\
+│ ❯ 1. Yes, proceed                    │\n\
+│   2. No, exit                        │\n\
+│ Enter to confirm · Esc to exit       │\n\
+╰──────────────────────────────────────╯\n";
+        let got = pending_prompt(trust, false).expect("claude trust prompt detected");
+        assert!(got.contains("Do you trust the files in this folder?"));
+        assert!(got.contains("Enter to confirm"));
+        assert!(!got.contains("╭"), "border-only lines are stripped");
+
+        let custom_blocked = "Approve tool call?\n[a] allow  [d] deny\n";
+        let got = pending_prompt(custom_blocked, true).expect("blocked state surfaces custom prompt");
+        assert!(got.contains("Approve tool call?"));
+
+        let err_screen = "■ Missing environment variable: `SUPER_RELAY_KEY`.\n";
+        assert_eq!(
+            pending_prompt(err_screen, true),
+            None,
+            "error screens stay handled by failure(), not pending_prompt()"
+        );
     }
 }

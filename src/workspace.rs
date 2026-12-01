@@ -333,7 +333,9 @@ impl Workspace {
         None
     }
 
-    /// Removes a pane; an empty tab and then an empty space go with it.
+    /// Removes a pane; an empty tab and then an empty space go with it. A
+    /// pane that is its tab's whole tree (the root) takes the tab with it:
+    /// a root has no parent to splice it out of.
     pub fn remove_pane(&mut self, pane: &str) -> bool {
         let Some(space_at) = self.spaces.iter().position(|s| s.tabs.iter().any(|t| t.root.get_pane(pane).is_some())) else {
             return false;
@@ -342,6 +344,12 @@ impl Workspace {
         let tab_at = space.tabs.iter().position(|t| t.root.get_pane(pane).is_some()).expect("just found");
         let tab = &mut space.tabs[tab_at];
         let focused = tab.focused.as_deref() == Some(pane);
+        // A lone pane is the tree's root, which `remove` cannot splice out.
+        if tab.root.id() == pane {
+            let tab_id = tab.id.clone();
+            self.remove_tab(&tab_id);
+            return true;
+        }
         tab.root.remove(pane);
         if tab.root.panes().is_empty() {
             let tab_id = tab.id.clone();
@@ -780,5 +788,16 @@ mod tests {
         assert!(ws.remove_pane("p3"));
         // The container the split made collapses into its one remaining pane.
         assert_eq!(ws.focused().map(|p| p.terminal.as_str()), Some("t1"));
+    }
+
+    #[test]
+    fn removing_a_tabs_only_pane_takes_its_tab() {
+        // A lone pane is the tab's root, which `Node::remove` cannot splice
+        // out: the pane goes with its tab (and, here, the space).
+        let mut ws = Workspace { spaces: vec![space()], active: Some("sp1".into()) };
+        assert!(ws.remove_pane("p2"), "the second tab's only pane");
+        assert_eq!(ws.space().map(|s| s.tabs.len()), Some(1), "that tab went");
+        assert!(ws.remove_pane("p1"), "the last pane of the last tab");
+        assert!(ws.spaces.is_empty(), "and with it the space");
     }
 }

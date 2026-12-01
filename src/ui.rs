@@ -43,22 +43,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_status(f, app, &t, rows[1], &mut hits);
     // Overlays sit on top and take every click.
+    app.overlay_rect = None;
     if app.help {
-        draw_keys(f, app, &t, area);
         hits.clear();
+        app.overlay_rect = Some(draw_keys(f, app, &t, area));
     } else if app.settings_open {
-        draw_settings(f, app, &t, area);
         hits.clear();
+        app.overlay_rect = Some(draw_settings(f, app, &t, area, &mut hits));
     } else if app.prompt.is_some() {
-        draw_prompt(f, app, &t, area, &mut hits);
+        app.overlay_rect = draw_prompt(f, app, &t, area, &mut hits);
     } else if app.confirm.is_some() {
-        draw_confirm(f, app, &t, area, &mut hits);
+        app.overlay_rect = draw_confirm(f, app, &t, area, &mut hits);
     } else if app.palette.is_some() {
-        draw_palette(f, app, &t, area, &mut hits);
+        app.overlay_rect = draw_palette(f, app, &t, area, &mut hits);
     } else if let Some(menu) = &app.new_menu {
-        draw_new_menu(f, &t, menu, area, &mut hits);
+        app.overlay_rect = Some(draw_new_menu(f, &t, menu, area, &mut hits));
     } else if let Some(menu) = &app.menu {
-        draw_menu(f, app, &t, menu, area, &mut hits);
+        app.overlay_rect = Some(draw_menu(f, app, &t, menu, area, &mut hits));
     }
     if app.find.is_some() {
         draw_find(f, app, &t, area);
@@ -99,7 +100,12 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     let count = if needs > 0 { format!("{agents} {plural} · {needs} need you") } else { format!("{agents} {plural}") };
     let at = area.right().saturating_sub(count.width() as u16 + 1);
     if at > area.x + 12 {
-        f.buffer_mut().set_string(at, y, &count, Style::default().fg(if needs > 0 { t.blocked } else { t.dim }).bg(t.surface));
+        f.buffer_mut().set_string(
+            at,
+            y,
+            &count,
+            Style::default().fg(if needs > 0 { t.blocked } else { t.dim }).bg(t.surface),
+        );
     }
     y += 1;
     // A hairline under the band.
@@ -111,7 +117,55 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     if visible == 0 {
         return;
     }
-    // The spaces list, scrolled so the open space is in view.
+    // The sidebar is two stacked sections, as the app draws it: the spaces on
+    // top, the agents panel under them, then the footer. A short window gives
+    // each half and no more.
+    let footer = 1u16.min(visible);
+    let body = visible.saturating_sub(footer);
+    let (spaces_h, agents_h) = if body < 6 {
+        let spaces = body.div_ceil(2);
+        (spaces, body.saturating_sub(spaces))
+    } else {
+        let spaces = ((body as f32) * 0.5).round() as u16;
+        (spaces.clamp(3, body.saturating_sub(3)), 0)
+    };
+    let agents_h = if body >= 6 { body.saturating_sub(spaces_h) } else { agents_h };
+    let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
+    let divider_y = y + spaces_h;
+    let agents_area = Rect {
+        x: area.x,
+        y: divider_y + u16::from(agents_h > 0),
+        width: area.width,
+        height: agents_h.saturating_sub(1),
+    };
+    draw_spaces(f, app, t, spaces_area, hits);
+    if agents_h > 0 && divider_y < area.bottom() {
+        f.buffer_mut()
+            .set_style(Rect { x: area.x, y: divider_y, width: area.width, height: 1 }, Style::default().bg(t.border));
+    }
+    if app.agents_open && agents_area.height > 0 {
+        draw_agents_panel(f, app, t, agents_area, hits);
+    }
+    // The footer: the settings sheet on the left, a machine to add right.
+    if footer > 0 {
+        let y = area.bottom() - 1;
+        let settings = Rect { x: area.x + 1, y, width: 10, height: 1 };
+        f.buffer_mut().set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
+        hits.push((Hit::Settings, settings));
+        let add = Rect { x: area.x + 12, y, width: area.width.saturating_sub(12), height: 1 };
+        hits.push((Hit::AddMachine, add));
+        f.buffer_mut().set_string(area.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
+    }
+}
+
+/// The spaces section: one block per machine, its spaces as rows. Its agents
+/// live in the panel below, as the app draws them.
+fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+    let visible = area.height;
+    if visible == 0 {
+        return;
+    }
+    // The list is scrolled so the open space is in view.
     let scroll = follow_open_space(app, visible);
     app.sidebar_scroll = scroll;
     let height = visible.saturating_add(scroll);
@@ -136,14 +190,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         {
             y = draw_login_hint(&mut buffer, app, t, band, y, name, &mut local);
         }
-        let spaces: Vec<usize> = app
-            .ws
-            .spaces
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.machine == machine)
-            .map(|(i, _)| i)
-            .collect();
+        let spaces: Vec<usize> =
+            app.ws.spaces.iter().enumerate().filter(|(_, s)| s.machine == machine).map(|(i, _)| i).collect();
         for i in spaces {
             if y >= band.bottom() {
                 break;
@@ -155,20 +203,10 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         buffer.set_string(band.x + 1, y, "no spaces yet", Style::default().fg(t.dim).bg(t.chrome));
         y += 1;
     }
-    // Under the last space: a space here, and a machine to add.
+    // Under the last space: a space here.
     if y < band.bottom() {
         local.push((Hit::NewSpace, Rect { x: band.x, y, width: band.width, height: 1 }));
         buffer.set_string(band.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(t.chrome));
-        y += 1;
-    }
-    if y < band.bottom() {
-        // The footer: the settings sheet on the left, a machine to add right.
-        let settings = Rect { x: band.x + 1, y, width: 10, height: 1 };
-        buffer.set_string(settings.x, y, "⚙ Settings", Style::default().fg(t.dim).bg(t.chrome));
-        local.push((Hit::Settings, settings));
-        let add = Rect { x: band.x + 12, y, width: band.width.saturating_sub(12), height: 1 };
-        local.push((Hit::AddMachine, add));
-        buffer.set_string(band.x + 13, y, "+ Add machine", Style::default().fg(t.dim).bg(t.chrome));
     }
     // Copy the visible rows, and the hits on them, into the window.
     for dy in 0..visible {
@@ -181,11 +219,196 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         }
     }
     let top = area.bottom() - visible;
+    let mut rows: Vec<Hit> = Vec::new();
     for (hit, rect) in local {
         if rect.height > 0 && rect.y >= scroll && rect.y - scroll < visible {
-            hits.push((hit, Rect { x: rect.x, y: top + (rect.y - scroll), width: rect.width, height: rect.height }));
+            hits.push((
+                hit.clone(),
+                Rect { x: rect.x, y: top + (rect.y - scroll), width: rect.width, height: rect.height },
+            ));
+        }
+        rows.push(hit);
+    }
+    app.sidebar_rows = rows;
+}
+
+/// The agents panel: every live agent, grouped by what it needs or by space,
+/// each parent with its sub-agents under it. Drawn in place, no scroll buffer:
+/// the panel is as tall as the space section left it.
+fn draw_agents_panel(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+    if area.width < 8 {
+        return;
+    }
+    let list = app.agents_list();
+    // The header: the word "Agents" and a sort button saying how it is sorted.
+    let mut y = area.y;
+    let sort = app.agents_sort.name();
+    let header = Rect { x: area.x, y, width: area.width, height: 1 };
+    f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
+    f.buffer_mut().set_string(
+        area.x + 1,
+        y,
+        "Agents",
+        Style::default().fg(t.dim).bg(t.chrome).add_modifier(Modifier::BOLD),
+    );
+    let label = format!("⇅ {sort} ");
+    let at = area.right().saturating_sub(label.width() as u16 + 1);
+    if at > area.x + 8 {
+        f.buffer_mut().set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
+        hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
+    }
+    y += 1;
+    if list.order.is_empty() && y < area.bottom() {
+        f.buffer_mut().set_string(area.x + 1, y, "no agent status yet", Style::default().fg(t.dim).bg(t.chrome));
+        return;
+    }
+    let now = crate::app::now_ms();
+    let mut rows: Vec<Hit> = Vec::new();
+    for line in &list.lines {
+        if y >= area.bottom() {
+            break;
+        }
+        match line {
+            crate::agents::Line::Header { key, label, count, status, folded } => {
+                let row = Rect { x: area.x, y, width: area.width, height: 1 };
+                let picked = app.focus == Focus::Agents
+                    && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::FoldGroup(key.clone()));
+                let hovered = app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
+                let bg = if picked {
+                    t.selected
+                } else if hovered {
+                    t.hover
+                } else {
+                    t.chrome
+                };
+                f.buffer_mut().set_style(row, Style::default().bg(bg));
+                let color = match status {
+                    Some("blocked") => t.blocked,
+                    Some("done") => t.done,
+                    Some("working") => t.working,
+                    _ => t.dim,
+                };
+                let chevron = if *folded { "▸" } else { "▾" };
+                f.buffer_mut().set_string(area.x + 1, y, chevron, Style::default().fg(color).bg(bg));
+                f.buffer_mut().set_string(
+                    area.x + 3,
+                    y,
+                    label,
+                    Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+                );
+                let count = count.to_string();
+                let at = area.right().saturating_sub(count.width() as u16 + 2);
+                f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(bg));
+                // Clicking anywhere on the group header folds or unfolds it.
+                hits.push((Hit::FoldGroup(key.clone()), row));
+                rows.push(Hit::FoldGroup(key.clone()));
+                y += 1;
+            }
+            crate::agents::Line::Agent { address, depth, last, .. } => {
+                let Some(agent) = app.model.terminals.get(address) else { continue };
+                let row = Rect { x: area.x, y, width: area.width, height: 1 };
+                let shown = app.focused_address().as_deref() == Some(address.as_str());
+                let hit = if *depth > 0 { Hit::SubRow(address.clone()) } else { Hit::AgentRow(address.clone()) };
+                let picked = app.focus == Focus::Agents && app.sidebar_cursor.as_ref() == Some(&hit);
+                let hovered = app.agents_hover.as_deref() == Some(address.as_str())
+                    || app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
+                let bg = if shown || picked {
+                    t.selected
+                } else if hovered {
+                    t.hover
+                } else {
+                    t.chrome
+                };
+                f.buffer_mut().set_style(row, Style::default().bg(bg));
+                // Group rail under the section chevron, then indent agent rows
+                // under their section header (and sub-agents further under their parent).
+                f.buffer_mut().set_string(area.x + 1, y, "│", Style::default().fg(t.border).bg(bg));
+                let indent = area.x + 3 + (*depth * 2) as u16;
+                if *depth > 0 {
+                    f.buffer_mut().set_string(
+                        indent.saturating_sub(2),
+                        y,
+                        if *last { "└" } else { "├" },
+                        Style::default().fg(t.dim).bg(bg),
+                    );
+                }
+                let glyph_at = indent;
+                f.buffer_mut().set_string(
+                    glyph_at,
+                    y,
+                    agent_glyph(agent),
+                    Style::default().fg(program_color(agent)).bg(bg),
+                );
+                let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 16));
+                let name_at = glyph_at + 2;
+                f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
+                // The age, then the status mark, at the right.
+                let age = agent.since(now);
+                let age_w = age.width() as u16;
+                f.buffer_mut().set_string(
+                    area.right().saturating_sub(age_w + 3),
+                    y,
+                    status_glyph(agent),
+                    Style::default().fg(word_color(agent, t)).bg(bg),
+                );
+                f.buffer_mut().set_string(
+                    area.right().saturating_sub(age_w + 1),
+                    y,
+                    &age,
+                    Style::default().fg(t.dim).bg(bg),
+                );
+                // The space it lives in, and a remote agent's machine, after
+                // the name where there is room, as the app's rows show them.
+                let mut tail = app.ws.space_of_address(address).map(|s| s.label().to_string()).unwrap_or_default();
+                if let Some(machine) = crate::model::machine_of(address) {
+                    tail = if tail.is_empty() { machine.to_string() } else { format!("{tail} · {machine}") };
+                }
+                if !tail.is_empty() {
+                    let at = name_at + name.width() as u16 + 1;
+                    let room = area.right().saturating_sub(age_w + 6).saturating_sub(at);
+                    if room > tail.width() as u16 + 1 {
+                        f.buffer_mut().set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
+                    }
+                }
+                hits.push((hit.clone(), row));
+                rows.push(hit);
+                // The pin button, drawn while the pointer is over this row.
+                let show_pin = app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12;
+                // A fold chevron when it has sub-agents: ▾ open, ▸ folded with
+                // the count, colored by the most urgent one so a folded tree
+                // still says what is in it.
+                let kids = app.model.children(address);
+                if !kids.is_empty() && *depth == 0 {
+                    let folded = app.folded_agents.contains(address);
+                    let mark = if folded { format!("▸{}", kids.len()) } else { "▾".to_string() };
+                    let color = if folded {
+                        match kids.iter().map(|(k, _)| k.kid_priority()).max().unwrap_or(1) {
+                            4 => t.blocked,
+                            2 => t.working,
+                            _ => t.dim,
+                        }
+                    } else {
+                        t.dim
+                    };
+                    let offset = if show_pin { 7 } else { 5 } + mark.width() as u16 - 1;
+                    let at = area.right().saturating_sub(age_w + offset);
+                    f.buffer_mut().set_string(at, y, &mark, Style::default().fg(color).bg(bg));
+                    hits.push((
+                        Hit::FoldAgent(address.clone()),
+                        Rect { x: at, y, width: mark.width() as u16, height: 1 },
+                    ));
+                }
+                if show_pin {
+                    let pin = if agent.pinned() { "⊝" } else { "⊕" };
+                    let at = area.right().saturating_sub(age_w + 5);
+                    f.buffer_mut().set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
+                    hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
+                }
+                y += 1;
+            }
         }
     }
+    app.agents_rows = rows;
 }
 
 /// The window row a visible list row lands on.
@@ -193,17 +416,10 @@ fn y_row(area: Rect, visible: u16, dy: u16) -> u16 {
     area.bottom() - visible + dy
 }
 
-/// How many rows a space takes: its own, then each agent's, and its unfolded
-/// sub-agents' under it.
-fn space_lines(app: &App, space: &crate::workspace::Space) -> u16 {
-    let mut lines = 1u16;
-    for agent in app.space_agents(space) {
-        lines += 1;
-        if !app.folded_agents.contains(&agent.address) {
-            lines += app.model.children(&agent.address).len() as u16;
-        }
-    }
-    lines
+/// How many rows a space takes: its own. Its agents live in the panel below,
+/// as the app draws them, not under the row.
+fn space_lines(_app: &App, _space: &crate::workspace::Space) -> u16 {
+    1
 }
 
 /// The scroll (in rows) that keeps the open space's row inside a list of
@@ -320,7 +536,15 @@ fn draw_machine(
 }
 
 /// The line under a machine that needs a login: the command, with its copy.
-fn draw_login_hint(f: &mut Buffer, app: &App, t: &Theme, area: Rect, y: u16, machine: &str, hits: &mut Vec<(Hit, Rect)>) -> u16 {
+fn draw_login_hint(
+    f: &mut Buffer,
+    app: &App,
+    t: &Theme,
+    area: Rect,
+    y: u16,
+    machine: &str,
+    hits: &mut Vec<(Hit, Rect)>,
+) -> u16 {
     if y >= area.bottom() {
         return y;
     }
@@ -337,7 +561,15 @@ fn draw_login_hint(f: &mut Buffer, app: &App, t: &Theme, area: Rect, y: u16, mac
 
 /// One space: a chip with its first letter and its name, then its tabs' agents
 /// as a flat list of rows under it.
-fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: usize, hits: &mut Vec<(Hit, Rect)>) -> u16 {
+fn draw_space(
+    f: &mut Buffer,
+    app: &App,
+    t: &Theme,
+    area: Rect,
+    mut y: u16,
+    i: usize,
+    hits: &mut Vec<(Hit, Rect)>,
+) -> u16 {
     let Some(space) = app.ws.spaces.get(i) else { return y };
     if y >= area.bottom() {
         return y;
@@ -352,8 +584,18 @@ fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: u
     // is the avatar, as the app's rows show one.
     let chip = CHIPS[chip_of(&space.id) % CHIPS.len()];
     let label = space.label();
-    let letter = label.chars().next().filter(|c| !c.is_ascii()).map(|c| c.to_string()).unwrap_or_else(|| label.chars().next().unwrap_or('?').to_uppercase().to_string());
-    f.set_string(area.x + 1, y, &letter, Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD));
+    let letter = label
+        .chars()
+        .next()
+        .filter(|c| !c.is_ascii())
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| label.chars().next().unwrap_or('?').to_uppercase().to_string());
+    f.set_string(
+        area.x + 1,
+        y,
+        &letter,
+        Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD),
+    );
     let name = truncate(&space.label(), 15);
     f.set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
     // In a repo, the branch says more than the folder (the name already is
@@ -374,146 +616,7 @@ fn draw_space(f: &mut Buffer, app: &App, t: &Theme, area: Rect, mut y: u16, i: u
     }
     hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
     y += 1;
-
-    // Its agents, numbered from one, most urgent first, each with its
-    // sub-agents indented under it. A kept sub-agent (one with a pane of its
-    // own) shows once, under its parent, unless pinned. The agents list can
-    // be turned off, as settings.json says.
-    for (n, agent) in app.space_agents(space).into_iter().enumerate() {
-        if y >= area.bottom() {
-            break;
-        }
-        y = draw_agent(f, app, t, area, y, n + 1, agent, selected, hits);
-        if app.folded_agents.contains(&agent.address) {
-            continue;
-        }
-        for (kid, depth) in app.model.children(&agent.address) {
-            if y >= area.bottom() {
-                break;
-            }
-            y = draw_sub_agent(f, app, t, area, y, kid, depth, selected, hits);
-        }
-    }
     y
-}
-
-/// A sub-agent's row under its parent, indented by its depth in the tree.
-#[allow(clippy::too_many_arguments)]
-fn draw_sub_agent(
-    f: &mut Buffer,
-    app: &App,
-    t: &Theme,
-    area: Rect,
-    y: u16,
-    agent: &Terminal,
-    depth: usize,
-    in_open_space: bool,
-    hits: &mut Vec<(Hit, Rect)>,
-) -> u16 {
-    let shown = app.focused_address().as_deref() == Some(agent.address.as_str());
-    let picked = app.focus == Focus::Agents
-        && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::SubRow(agent.address.clone()));
-    let bg = if shown || picked {
-        t.selected
-    } else if in_open_space {
-        t.surface
-    } else {
-        t.chrome
-    };
-    let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.set_style(row, Style::default().bg(bg));
-    let indent = area.x + 3 + (depth as u16) * 2;
-    f.set_string(indent.saturating_sub(2), y, "└", Style::default().fg(t.dim).bg(bg));
-    f.set_string(indent, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
-    let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 12));
-    f.set_string(indent + 2, y, &name, Style::default().fg(t.muted).bg(bg));
-    let (glyph, color) = match agent.kid_word() {
-        "working" => ("◐", t.working),
-        "blocked" => ("◉", t.blocked),
-        _ => ("○", t.idle),
-    };
-    f.set_string(area.right().saturating_sub(3), y, glyph, Style::default().fg(color).bg(bg));
-    hits.push((Hit::SubRow(agent.address.clone()), row));
-    y + 1
-}
-
-/// An agent row: a program glyph, its number, its name, its status dot, its
-/// age. The open one is raised, with a shadow under it.
-#[allow(clippy::too_many_arguments)]
-fn draw_agent(
-    f: &mut Buffer,
-    app: &App,
-    t: &Theme,
-    area: Rect,
-    y: u16,
-    n: usize,
-    agent: &Terminal,
-    in_open_space: bool,
-    hits: &mut Vec<(Hit, Rect)>,
-) -> u16 {
-    let shown = app.focused_address().as_deref() == Some(agent.address.as_str());
-    let picked = app.focus == Focus::Agents
-        && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::AgentRow(agent.address.clone()));
-    let raised = shown || picked;
-    let bg = if raised {
-        t.selected
-    } else if in_open_space {
-        t.surface
-    } else {
-        t.chrome
-    };
-    let row = Rect { x: area.x, y, width: area.width, height: 1 };
-    f.set_style(row, Style::default().bg(bg));
-    f.set_string(area.x + 1, y, agent_glyph(agent), Style::default().fg(program_color(agent)).bg(bg));
-    let num = format!("{n} ");
-    f.set_string(area.x + 3, y, &num, Style::default().fg(t.dim).bg(bg));
-    let name = truncate(agent.label(), (area.width as usize).saturating_sub(14));
-    f.set_string(area.x + 3 + num.width() as u16, y, &name, Style::default().fg(t.foreground).bg(bg));
-    // A remote agent names its machine after its name, where there is room.
-    if let Some(machine) = crate::model::machine_of(&agent.address) {
-        let at = area.x + 3 + num.width() as u16 + name.width() as u16 + 1;
-        let age = agent.since(crate::app::now_ms());
-        let room = area.right().saturating_sub(age.width() as u16 + 6).saturating_sub(at);
-        if room > machine.len() as u16 + 1 {
-            f.set_string(at, y, truncate(machine, room as usize), Style::default().fg(t.dim).bg(bg));
-        }
-    }
-    let age = agent.since(crate::app::now_ms());
-    let age_w = age.width() as u16;
-    // A fold chevron when it has sub-agents: ▾ open, ▸ folded with the count,
-    // colored by the most urgent one so a folded tree still says what is in it.
-    let kids = app.model.children(&agent.address);
-    let mut fold = None;
-    if !kids.is_empty() {
-        let folded = app.folded_agents.contains(&agent.address);
-        let mark = if folded { format!("▸{}", kids.len()) } else { "▾".to_string() };
-        let color = if folded {
-            let top = kids.iter().map(|(k, _)| k.kid_priority()).max().unwrap_or(1);
-            match top {
-                4 => t.blocked,
-                2 => t.working,
-                _ => t.dim,
-            }
-        } else {
-            t.dim
-        };
-        let at = area.right().saturating_sub(age_w + 6);
-        f.set_string(at, y, &mark, Style::default().fg(color).bg(bg));
-        fold = Some(Rect { x: at, y, width: mark.width() as u16, height: 1 });
-    }
-    f.set_string(area.right().saturating_sub(age_w + 3), y, status_glyph(agent), Style::default().fg(word_color(agent, t)).bg(bg));
-    f.set_string(area.right().saturating_sub(age_w + 1), y, &age, Style::default().fg(t.dim).bg(bg));
-    hits.push((Hit::AgentRow(agent.address.clone()), row));
-    // After the row: a click on the chevron folds, not opens.
-    if let Some(fold) = fold {
-        hits.push((Hit::FoldAgent(agent.address.clone()), fold));
-    }
-    if raised && y + 1 < area.bottom() {
-        let bar = Rect { x: area.x + 1, y: y + 1, width: area.width.saturating_sub(2), height: 1 };
-        f.set_style(bar, Style::default().bg(t.shadow));
-        return y + 2;
-    }
-    y + 1
 }
 
 /// The glyph in front of an agent: a spark for a coding agent, a triangle
@@ -572,11 +675,7 @@ fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     let composer = app.focused_terminal().is_some() && app.right_side() == RightSide::Chat;
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(if composer { 5 } else { 0 }),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(if composer { 5 } else { 0 })])
         .split(area);
     draw_tabs(f, app, t, rows[0], hits);
     draw_panes(f, app, t, rows[1], hits);
@@ -586,9 +685,14 @@ fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
 }
 
 /// The tab bar: the space's tabs, each with its status dot; the open one in a
-/// pill with its `×`. At the far right, `+`.
+/// pill with its `×`, followed immediately by `+`, and the panel buttons at
+/// the far right.
 fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
+    let files = Rect { x: area.right().saturating_sub(12), y: area.y, width: 6, height: 1 };
+    let changes = Rect { x: area.right().saturating_sub(6), y: area.y, width: 6, height: 1 };
+    let show_panels = area.width > 24;
+    let tab_limit = if show_panels { files.x.saturating_sub(4) } else { area.right().saturating_sub(3) };
     let mut x = area.x + 1;
     if let Some(space) = app.space() {
         for tab in &space.tabs {
@@ -613,15 +717,25 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             let glyph = lead.map_or("▸", agent_glyph);
             let label = app.model.tab_display(tab, space);
             let width = (label.width() as u16 + 6).min(20);
-            if x + width > area.right() {
+            if x + width > tab_limit {
                 break;
             }
             let cell = Rect { x, y: area.y, width, height: 1 };
             let bg = if open || picked { t.pill } else { t.chrome };
             f.buffer_mut().set_style(cell, Style::default().bg(bg));
-            f.buffer_mut().set_string(x + 1, area.y, glyph, Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg));
+            f.buffer_mut().set_string(
+                x + 1,
+                area.y,
+                glyph,
+                Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg),
+            );
             let shown = truncate(&label, width.saturating_sub(4) as usize);
-            f.buffer_mut().set_string(x + 3, area.y, &shown, Style::default().fg(if open { t.foreground } else { t.muted }).bg(bg));
+            f.buffer_mut().set_string(
+                x + 3,
+                area.y,
+                &shown,
+                Style::default().fg(if open { t.foreground } else { t.muted }).bg(bg),
+            );
             f.buffer_mut().set_string(x + width - 2, area.y, dot, Style::default().fg(mark_color).bg(bg));
             if open {
                 let close = Rect { x: x + width - 1, y: area.y, width: 1, height: 1 };
@@ -632,17 +746,41 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             x += width + 1;
         }
     }
-    // The panel buttons, then `+` at the bar's right end.
-    let plus = area.right().saturating_sub(4);
-    f.buffer_mut().set_string(plus, area.y, "+ ^T", Style::default().fg(t.dim).bg(t.chrome));
-    hits.push((Hit::NewTab, Rect { x: plus, y: area.y, width: 4, height: 1 }));
-    let files = Rect { x: plus.saturating_sub(12), y: area.y, width: 6, height: 1 };
-    let changes = Rect { x: plus.saturating_sub(6), y: area.y, width: 6, height: 1 };
-    if files.x > x {
+    // `+` sits right after the last tab so clicking it adds a new pane/tab.
+    let plus = Rect { x, y: area.y, width: 3.min(area.right().saturating_sub(x)), height: 1 };
+    if plus.width >= 3 {
+        let hovered = app.hover.is_some_and(|(hx, hy)| plus.contains((hx, hy).into()));
+        let style = if hovered {
+            Style::default().fg(t.foreground).bg(t.pill)
+        } else {
+            Style::default().fg(t.muted).bg(t.chrome)
+        };
+        f.buffer_mut().set_string(plus.x, area.y, " + ", style);
+        hits.push((Hit::NewTab, plus));
+    }
+    if show_panels && files.x > plus.right() {
         let files_on = matches!(app.panel, crate::app::Panel::Files(_));
         let changes_on = matches!(app.panel, crate::app::Panel::Changes(_));
-        f.buffer_mut().set_string(files.x, files.y, " Files", Style::default().fg(if files_on { t.foreground } else { t.dim }).bg(if files_on { t.selected } else { t.chrome }));
-        f.buffer_mut().set_string(changes.x, changes.y, " Diff", Style::default().fg(if changes_on { t.foreground } else { t.dim }).bg(if changes_on { t.selected } else { t.chrome }));
+        f.buffer_mut().set_string(
+            files.x,
+            files.y,
+            " Files",
+            Style::default().fg(if files_on { t.foreground } else { t.dim }).bg(if files_on {
+                t.selected
+            } else {
+                t.chrome
+            }),
+        );
+        f.buffer_mut().set_string(
+            changes.x,
+            changes.y,
+            " Diff",
+            Style::default().fg(if changes_on { t.foreground } else { t.dim }).bg(if changes_on {
+                t.selected
+            } else {
+                t.chrome
+            }),
+        );
         hits.push((Hit::PanelFiles, files));
         hits.push((Hit::PanelChanges, changes));
     }
@@ -652,9 +790,11 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
 /// or just the zoomed one.
 fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     f.render_widget(Block::default().style(Style::default().bg(t.canvas)), area);
-    let Some((tab_id, root, zoomed, focused)) = app.space().and_then(|s| s.tab()).map(|tab| {
-        (tab.id.clone(), tab.root.clone(), tab.zoomed.clone(), tab.focused.clone())
-    }) else {
+    let Some((tab_id, root, zoomed, focused)) = app
+        .space()
+        .and_then(|s| s.tab())
+        .map(|tab| (tab.id.clone(), tab.root.clone(), tab.zoomed.clone(), tab.focused.clone()))
+    else {
         let empty = Paragraph::new("^T starts a terminal")
             .style(Style::default().fg(t.dim).bg(t.canvas))
             .alignment(Alignment::Center);
@@ -770,13 +910,19 @@ fn draw_pane(
     let header = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
     let border = if focused { t.input } else { t.border };
     f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
-    f.buffer_mut().set_style(Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 }, Style::default().bg(border));
+    f.buffer_mut()
+        .set_style(Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 }, Style::default().bg(border));
     let body = Rect { x: area.x, y: area.y + 2, width: area.width, height: area.height.saturating_sub(2) };
     // The header: a glyph, the terminal's name, where it works.
     if let Some(term) = &terminal {
         f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(t.dim).bg(t.chrome));
         let name = truncate(if pane_name.is_empty() { term.display() } else { &pane_name }, 30);
-        f.buffer_mut().set_string(area.x + 3, area.y, &name, Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD));
+        f.buffer_mut().set_string(
+            area.x + 3,
+            area.y,
+            &name,
+            Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD),
+        );
         let folder = tilde(&term.cwd);
         let where_ = match term.machine() {
             Some(machine) => format!("{machine}:{folder}"),
@@ -785,9 +931,15 @@ fn draw_pane(
         let at = area.x + 4 + name.width() as u16;
         let room = area.width.saturating_sub(name.width() as u16 + 16);
         if !where_.is_empty() && room > 8 {
-            f.buffer_mut().set_string(at, area.y, truncate(&where_, room as usize), Style::default().fg(t.dim).bg(t.chrome));
+            f.buffer_mut().set_string(
+                at,
+                area.y,
+                truncate(&where_, room as usize),
+                Style::default().fg(t.dim).bg(t.chrome),
+            );
         }
-        // The status word at the right of the header.
+        // The status word at the right of the header, left of the Chat / Term
+        // switch and pane buttons so neither overwrites the other.
         let word = match term.attention() {
             "working" => Some(("◐ working", t.working)),
             "blocked" => Some(("◉ needs you", t.blocked)),
@@ -795,7 +947,7 @@ fn draw_pane(
             _ => None,
         };
         if let Some((word, color)) = word {
-            let at = area.right().saturating_sub(word.width() as u16 + 10);
+            let at = area.right().saturating_sub(word.width() as u16 + 23);
             if at > area.x + 20 {
                 f.buffer_mut().set_string(at, area.y, word, Style::default().fg(color).bg(t.chrome));
             }
@@ -834,8 +986,10 @@ fn draw_pane(
     hits.push((Hit::Pane(pane.to_string()), body));
     // The body: the terminal, or the chat with the composer under it.
     match side {
-        RightSide::Terminal => draw_terminal(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), focused),
-        RightSide::Chat => draw_chat(f, app, t, body, (!address.is_empty()).then_some(address.as_str())),
+        RightSide::Terminal => {
+            draw_terminal(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), focused)
+        }
+        RightSide::Chat => draw_chat(f, app, t, body, (!address.is_empty()).then_some(address.as_str()), hits),
     }
 }
 
@@ -911,7 +1065,16 @@ fn colors(cell: &Cell, frame: &crate::vt::Frame) -> (Color, Option<Color>) {
 
 // ---- chat --------------------------------------------------------------
 
-fn draw_chat(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: Option<&str>) {
+const OPEN_TERM_LABEL: &str = " Open Terminal (^T) ";
+
+fn draw_chat(
+    f: &mut Frame,
+    app: &mut App,
+    t: &Theme,
+    area: Rect,
+    address: Option<&str>,
+    hits: &mut Vec<(Hit, Rect)>,
+) {
     f.render_widget(Block::default().style(Style::default().bg(t.background)), area);
     let Some(address) = address else { return };
     let blocks = app.chat_blocks(address);
@@ -920,16 +1083,42 @@ fn draw_chat(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: Optio
     if blocks.is_empty()
         && let Some(missing) = app.chat_missing(address)
     {
-        let say = wrap(&missing.say(), width);
-        let top = area.y + (area.height.saturating_sub(say.len() as u16) / 2);
-        let lines: Vec<Line> = say.into_iter().map(|l| Line::from(Span::styled(l, Style::default().fg(t.dim)))).collect();
+        let mut button_line = None;
+        let lines: Vec<Line> = match &missing {
+            crate::chat::Missing::Prompt { what } => {
+                let mut out = Vec::new();
+                button_line = Some(push_prompt_lines(&mut out, what, width, t));
+                out
+            }
+            crate::chat::Missing::Failed { what } => {
+                let mut out = Vec::new();
+                push_error_lines(&mut out, what, width, t);
+                out.push(Line::from(Span::styled("^T shows its terminal", Style::default().fg(t.dim))));
+                out
+            }
+            _ => wrap(&missing.say(), width)
+                .into_iter()
+                .map(|l| Line::from(Span::styled(l, Style::default().fg(t.dim))))
+                .collect(),
+        };
+        let top = area.y + (area.height.saturating_sub(lines.len() as u16) / 2);
         f.render_widget(
             Paragraph::new(lines).style(Style::default().bg(t.background)),
             Rect { x: left, y: top, width: width as u16, height: area.height.saturating_sub(top - area.y) },
         );
+        if let Some(btn_idx) = button_line {
+            let btn_y = top + btn_idx as u16;
+            if btn_y < area.bottom() {
+                hits.push((
+                    Hit::Terminal,
+                    Rect { x: left, y: btn_y, width: (OPEN_TERM_LABEL.width() as u16).min(width as u16), height: 1 },
+                ));
+            }
+        }
         return;
     }
     let mut lines: Vec<Line> = vec![Line::from("")];
+    let mut prompt_button_line: Option<usize> = None;
     for block in &blocks {
         match block {
             ChatBlock::User(text) => {
@@ -948,18 +1137,35 @@ fn draw_chat(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: Optio
                 lines.push(Line::from(""));
             }
             ChatBlock::Tools(n) => {
-                lines.push(Line::from(Span::styled(format!("▸ Ran {n} command{}", if *n == 1 { "" } else { "s" }), Style::default().fg(t.dim))));
+                lines.push(Line::from(Span::styled(
+                    format!("▸ Ran {n} command{}", if *n == 1 { "" } else { "s" }),
+                    Style::default().fg(t.dim),
+                )));
                 lines.push(Line::from(""));
             }
             ChatBlock::Tool { what, detail } => {
-                lines.push(Line::from(Span::styled(format!("▸ {what} {}", first_line(detail)), Style::default().fg(t.dim))));
+                lines.push(Line::from(Span::styled(
+                    format!("▸ {what} {}", first_line(detail)),
+                    Style::default().fg(t.dim),
+                )));
             }
             ChatBlock::Thought(text) => {
                 wrap_into(&mut lines, text, width, Style::default().fg(t.dim).add_modifier(Modifier::ITALIC));
             }
+            ChatBlock::Prompt(text) => {
+                prompt_button_line = Some(push_prompt_lines(&mut lines, text, width, t));
+                lines.push(Line::from(""));
+            }
+            ChatBlock::Error(text) => {
+                push_error_lines(&mut lines, text, width, t);
+                lines.push(Line::from(""));
+            }
             ChatBlock::Time(clock) => {
                 let pad = width.saturating_sub(clock.width());
-                lines.push(Line::from(vec![Span::raw(" ".repeat(pad)), Span::styled(clock.clone(), Style::default().fg(t.dim))]));
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(clock.clone(), Style::default().fg(t.dim)),
+                ]));
                 lines.push(Line::from(""));
             }
         }
@@ -973,6 +1179,66 @@ fn draw_chat(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: Optio
     }
     let column = Rect { x: left, y: area.y, width: width as u16, height: area.height };
     f.render_widget(Paragraph::new(visible).style(Style::default().bg(t.background)), column);
+    if let Some(btn_idx) = prompt_button_line
+        && btn_idx >= skip
+    {
+        let row_in_area = blank + (btn_idx - skip);
+        if row_in_area < height {
+            hits.push((
+                Hit::Terminal,
+                Rect {
+                    x: left,
+                    y: area.y + row_in_area as u16,
+                    width: (OPEN_TERM_LABEL.width() as u16).min(width as u16),
+                    height: 1,
+                },
+            ));
+        }
+    }
+}
+
+/// Renders an interactive confirmation prompt from the terminal screen with an
+/// attention header and a clickable button to switch to Term mode. Returns the
+/// line index of the button within `lines`.
+fn push_prompt_lines(lines: &mut Vec<Line<'static>>, text: &str, width: usize, t: &Theme) -> usize {
+    let accent = Style::default().fg(t.blocked).add_modifier(Modifier::BOLD);
+    let rail = Style::default().fg(t.blocked);
+    let body = Style::default().fg(t.foreground);
+    for chunk in wrap("◉ Pending confirmation", width) {
+        lines.push(Line::from(Span::styled(chunk, accent)));
+    }
+    let inner = width.saturating_sub(2).max(1);
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            lines.push(Line::from(Span::styled("│", rail)));
+            continue;
+        }
+        for chunk in wrap(raw, inner) {
+            lines.push(Line::from(vec![Span::styled("│ ", rail), Span::styled(chunk, body)]));
+        }
+    }
+    lines.push(Line::from(""));
+    let btn_idx = lines.len();
+    lines.push(Line::from(Span::styled(
+        OPEN_TERM_LABEL,
+        Style::default().fg(t.solid_foreground).bg(t.blocked).add_modifier(Modifier::BOLD),
+    )));
+    btn_idx
+}
+
+fn push_error_lines(lines: &mut Vec<Line<'static>>, text: &str, width: usize, t: &Theme) {
+    let prefix = Style::default().fg(t.blocked).add_modifier(Modifier::BOLD);
+    let body = Style::default().fg(t.blocked);
+    let inner = width.saturating_sub(2).max(1);
+    let mut first = true;
+    for raw in text.lines() {
+        let cleaned = if first { raw.trim_start().strip_prefix('■').map(str::trim_start).unwrap_or(raw) } else { raw };
+        for chunk in wrap(cleaned, inner) {
+            let lead = if first { "■ " } else { "  " };
+            first = false;
+            lines.push(Line::from(vec![Span::styled(lead, prefix), Span::styled(chunk, body)]));
+        }
+    }
 }
 
 fn first_line(s: &str) -> String {
@@ -1001,7 +1267,10 @@ fn wrap_markdown(lines: &mut Vec<Line<'static>>, text: &str, width: usize, t: &T
             continue;
         }
         if let Some(rest) = line.strip_prefix("# ") {
-            lines.push(Line::from(Span::styled(rest.to_string(), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))));
+            lines.push(Line::from(Span::styled(
+                rest.to_string(),
+                Style::default().fg(t.foreground).add_modifier(Modifier::BOLD),
+            )));
             continue;
         }
         for chunk in wrap(line, width) {
@@ -1022,7 +1291,10 @@ fn inline(line: &str, t: &Theme) -> Vec<Span<'static>> {
             if start > 0 {
                 spans.push(Span::styled(rest[..start].to_string(), plain));
             }
-            spans.push(Span::styled(rest[start + 1..start + 1 + end].to_string(), Style::default().fg(t.foreground).bg(t.pill)));
+            spans.push(Span::styled(
+                rest[start + 1..start + 1 + end].to_string(),
+                Style::default().fg(t.foreground).bg(t.pill),
+            ));
             rest = &rest[start + 2 + end..];
             continue;
         }
@@ -1032,7 +1304,10 @@ fn inline(line: &str, t: &Theme) -> Vec<Span<'static>> {
             if start > 0 {
                 spans.push(Span::styled(rest[..start].to_string(), plain));
             }
-            spans.push(Span::styled(rest[start + 2..start + 2 + end].to_string(), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD)));
+            spans.push(Span::styled(
+                rest[start + 2..start + 2 + end].to_string(),
+                Style::default().fg(t.foreground).add_modifier(Modifier::BOLD),
+            ));
             rest = &rest[start + 4 + end..];
             continue;
         }
@@ -1126,10 +1401,16 @@ fn draw_composer(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut
     let (text, _) = app.composer_lines(inner.width);
     let hint_row = inner.height.saturating_sub(1);
     let (start, shown) = if text.is_empty() {
-        f.buffer_mut().set_string(inner.x, inner.y + hint_row, "+  Enter send · Alt+Enter newline · ^T terminal", Style::default().fg(t.dim).bg(t.background));
+        f.buffer_mut().set_string(
+            inner.x,
+            inner.y + hint_row,
+            "+  Enter send · Alt+Enter newline · ^T terminal",
+            Style::default().fg(t.dim).bg(t.background),
+        );
         (0, String::new())
     } else {
-        let paragraph = Paragraph::new(text.clone()).style(Style::default().fg(t.foreground)).wrap(Wrap { trim: false });
+        let paragraph =
+            Paragraph::new(text.clone()).style(Style::default().fg(t.foreground)).wrap(Wrap { trim: false });
         f.render_widget(paragraph, inner);
         (0, text)
     };
@@ -1165,7 +1446,12 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         let width = (text.width() as u16).min(area.width);
         let pop = Rect { x: area.x, y: area.y, width, height: 1 };
         f.buffer_mut().set_style(pop, Style::default().bg(color));
-        f.buffer_mut().set_string(pop.x + 1, pop.y, truncate(&text, width as usize - 1), Style::default().fg(t.solid_foreground).bg(color));
+        f.buffer_mut().set_string(
+            pop.x + 1,
+            pop.y,
+            truncate(&text, width as usize - 1),
+            Style::default().fg(t.solid_foreground).bg(color),
+        );
         hits.push((Hit::Toast, pop));
         return;
     }
@@ -1192,11 +1478,17 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     if let Some(branch) = &app.branch {
         put(&format!(" · {branch}"), Style::default().fg(t.accent));
     }
-    put(&format!("   {} agents", agents.len()), Style::default().fg(t.dim));
+    let agents_word = if agents.len() == 1 { "agent" } else { "agents" };
+    put(&format!("   {} {agents_word}", agents.len()), Style::default().fg(t.dim));
     if needs > 0 {
         put(&format!(" · {needs} needs you"), Style::default().fg(t.blocked));
     }
     put("   ? help", Style::default().fg(t.dim));
+    drop(put);
+    let help_x = x.saturating_sub(6);
+    if help_x + 6 <= area.right() {
+        hits.push((Hit::Help, Rect { x: help_x, y: area.y, width: 6, height: 1 }));
+    }
     let hint = match app.focus {
         Focus::Composer => "Tab focus · Enter send · Alt+Enter newline · ^T terminal · ? help · ^Q quit",
         Focus::Pane => "^T terminal · ^E chat · ^B sidebar · ^P commands · ^N split · ^Q quit",
@@ -1220,8 +1512,8 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
 // ---- overlays ----------------------------------------------------------
 
 /// A prompt as a dialog: its question, a field, and what Enter and Esc do.
-fn draw_prompt(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
-    let Some(prompt) = &app.prompt else { return };
+fn draw_prompt(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Option<Rect> {
+    let prompt = app.prompt.as_ref()?;
     let width = 66.min(area.width.saturating_sub(4)).max(24);
     let height = 7.min(area.height);
     let pop = Rect {
@@ -1244,8 +1536,11 @@ fn draw_prompt(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         .split(inner);
     let title: String = prompt.title.chars().take(inner.width.saturating_sub(1) as usize).collect();
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" {title}"), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))))
-            .style(Style::default().bg(t.surface)),
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {title}"),
+            Style::default().fg(t.foreground).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.surface)),
         rows[0],
     );
     let field = rows[1];
@@ -1276,6 +1571,7 @@ fn draw_prompt(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     }
     let at = (field.x + 3 + shown.width() as u16).min(field.right().saturating_sub(2));
     f.set_cursor_position((at, field.y));
+    Some(pop)
 }
 
 /// The end of `text` that fits in `room` columns, with the cursor in it.
@@ -1322,7 +1618,12 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
         crate::app::Panel::None => return,
     };
     f.buffer_mut().set_style(rows[0], Style::default().bg(t.surface));
-    f.buffer_mut().set_string(area.x + 1, rows[0].y, truncate(&title, area.width as usize - 2), Style::default().fg(t.foreground).bg(t.surface));
+    f.buffer_mut().set_string(
+        area.x + 1,
+        rows[0].y,
+        truncate(&title, area.width as usize - 2),
+        Style::default().fg(t.foreground).bg(t.surface),
+    );
     f.buffer_mut().set_string(area.right().saturating_sub(2), rows[0].y, "×", Style::default().fg(t.dim).bg(t.surface));
     hits.push((Hit::PanelClose, Rect { x: area.right().saturating_sub(2), y: rows[0].y, width: 2, height: 1 }));
     // The list.
@@ -1347,7 +1648,11 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
                 ));
             }
             for (path, entries) in &panel.open {
-                lines.push((format!(" ▾ {}", truncate(path, area.width as usize - 4)), Style::default().fg(t.muted), None));
+                lines.push((
+                    format!(" ▾ {}", truncate(path, area.width as usize - 4)),
+                    Style::default().fg(t.muted),
+                    None,
+                ));
                 for entry in entries {
                     let glyph = if entry.dir { "▸" } else { "·" };
                     let child = format!("{}/{}", path.trim_end_matches('/'), entry.name);
@@ -1399,12 +1704,19 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
         crate::app::Panel::None => None,
     };
     if let Some((path, text)) = preview {
-        f.buffer_mut().set_style(Rect { x: area.x, y: rows[2].y.saturating_sub(1), width: area.width, height: 1 }, Style::default().bg(t.border));
+        f.buffer_mut().set_style(
+            Rect { x: area.x, y: rows[2].y.saturating_sub(1), width: area.width, height: 1 },
+            Style::default().bg(t.border),
+        );
         let _ = path;
         let lines: Vec<Line> = match &app.panel {
             // A diff is drawn with its line-number gutter, as the app shows it.
             crate::app::Panel::Changes(_) => diff_lines(&text, list.width as usize, t),
-            _ => text.lines().take(200).map(|line| Line::from(Span::styled(line.to_string(), Style::default().fg(t.muted)))).collect(),
+            _ => text
+                .lines()
+                .take(200)
+                .map(|line| Line::from(Span::styled(line.to_string(), Style::default().fg(t.muted))))
+                .collect(),
         };
         let top = rows[1].y + (rows[1].height / 2).max(2).min(rows[1].height.saturating_sub(1));
         let rect = Rect { x: list.x, y: top, width: list.width, height: list.bottom().saturating_sub(top) };
@@ -1416,18 +1728,44 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
     match &app.panel {
         crate::app::Panel::Files(panel) => {
             let back = Rect { x: area.x + 1, y: footer.y, width: 2, height: 1 };
-            f.buffer_mut().set_string(back.x, back.y, "←", Style::default().fg(if panel.open.is_empty() && panel.preview.is_none() { t.dim } else { t.accent }).bg(t.chrome));
+            f.buffer_mut().set_string(
+                back.x,
+                back.y,
+                "←",
+                Style::default()
+                    .fg(if panel.open.is_empty() && panel.preview.is_none() { t.dim } else { t.accent })
+                    .bg(t.chrome),
+            );
             hits.push((Hit::FilesBack, back));
             let what = panel.preview.as_ref().map(|(path, _)| format!(" {path}")).unwrap_or_default();
-            f.buffer_mut().set_string(area.x + 4, footer.y, truncate(&what, area.width as usize - 6), Style::default().fg(t.dim).bg(t.chrome));
+            f.buffer_mut().set_string(
+                area.x + 4,
+                footer.y,
+                truncate(&what, area.width as usize - 6),
+                Style::default().fg(t.dim).bg(t.chrome),
+            );
         }
         crate::app::Panel::Changes(panel) => {
             let field = Rect { x: area.x + 1, y: footer.y, width: area.width.saturating_sub(10), height: 1 };
-            f.buffer_mut().set_string(field.x, field.y, truncate("▸ A commit message", field.width as usize), Style::default().fg(t.dim).bg(t.chrome));
+            f.buffer_mut().set_string(
+                field.x,
+                field.y,
+                truncate("▸ A commit message", field.width as usize),
+                Style::default().fg(t.dim).bg(t.chrome),
+            );
             hits.push((Hit::CommitField, field));
             let button = Rect { x: area.right().saturating_sub(8), y: footer.y, width: 8, height: 1 };
             let on = !panel.changes.is_empty();
-            f.buffer_mut().set_string(button.x, button.y, " Commit ", Style::default().fg(if on { t.solid_foreground } else { t.dim }).bg(if on { t.solid } else { t.chrome }));
+            f.buffer_mut().set_string(
+                button.x,
+                button.y,
+                " Commit ",
+                Style::default().fg(if on { t.solid_foreground } else { t.dim }).bg(if on {
+                    t.solid
+                } else {
+                    t.chrome
+                }),
+            );
             if on {
                 hits.push((Hit::CommitButton, button));
             }
@@ -1455,8 +1793,8 @@ fn diff_lines(text: &str, width: usize, t: &Theme) -> Vec<Line<'static>> {
 }
 
 /// A confirm dialog: the question, what it ends, and the two buttons.
-fn draw_confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
-    let Some(confirm) = &app.confirm else { return };
+fn draw_confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Option<Rect> {
+    let confirm = app.confirm.as_ref()?;
     let width = 60.min(area.width.saturating_sub(4)).max(24);
     let height = 7.min(area.height);
     let pop = Rect {
@@ -1478,12 +1816,17 @@ fn draw_confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" {}", confirm.title), Style::default().fg(t.foreground).add_modifier(Modifier::BOLD))))
-            .style(Style::default().bg(t.surface)),
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {}", confirm.title),
+            Style::default().fg(t.foreground).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.surface)),
         rows[0],
     );
     f.render_widget(
-        Paragraph::new(confirm.detail.clone()).wrap(Wrap { trim: true }).style(Style::default().fg(t.muted).bg(t.surface)),
+        Paragraph::new(confirm.detail.clone())
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(t.muted).bg(t.surface)),
         rows[1],
     );
     let yes = Rect { x: rows[2].x, y: rows[2].y, width: 16, height: 1 };
@@ -1492,13 +1835,14 @@ fn draw_confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
     f.buffer_mut().set_string(no.x, no.y, " Esc cancel ", Style::default().fg(t.foreground).bg(t.surface));
     hits.push((Hit::DialogOk, yes));
     hits.push((Hit::DialogCancel, no));
+    Some(pop)
 }
 
 /// The palette: a query line and what it keeps, over the window. In command
 /// mode it lists every command with what it does; otherwise spaces, tabs and
 /// agents.
-fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
-    let Some(palette) = &app.palette else { return };
+fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Option<Rect> {
+    let palette = app.palette.as_ref()?;
     // (name, what it is or does) for each row, in the order Enter picks.
     let rows: Vec<(String, String)> = if palette.commands {
         crate::find::commands(&palette.query)
@@ -1506,7 +1850,10 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
             .map(|cmd| {
                 // The command's key, then what it does, as the app's palette shows.
                 let key = crate::command::key_for(cmd.name).unwrap_or("");
-                (cmd.name.to_string(), if key.is_empty() { cmd.about.to_string() } else { format!("{key}  ·  {}", cmd.about) })
+                (
+                    cmd.name.to_string(),
+                    if key.is_empty() { cmd.about.to_string() } else { format!("{key}  ·  {}", cmd.about) },
+                )
             })
             .collect()
     } else {
@@ -1526,23 +1873,30 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
                     };
                     (format!("  {mark}{label}"), "tab".into())
                 }
-                crate::find::PickerRow::Earlier { count, shown } => {
-                    (format!("earlier: {count} quiet space{}", if count == 1 { "" } else { "s" }), if shown { "▴" } else { "▾" }.into())
-                }
+                crate::find::PickerRow::Earlier { count, shown } => (
+                    format!("earlier: {count} quiet space{}", if count == 1 { "" } else { "s" }),
+                    if shown { "▴" } else { "▾" }.into(),
+                ),
                 crate::find::PickerRow::NewTab => ("+ new tab".into(), String::new()),
-                crate::find::PickerRow::NewSpace { machine } => {
-                    (match machine {
+                crate::find::PickerRow::NewSpace { machine } => (
+                    match machine {
                         Some(m) => format!("+ new space on {m}"),
                         None => "+ new space".into(),
-                    }, String::new())
-                }
+                    },
+                    String::new(),
+                ),
             })
             .collect()
     };
     let pick = palette.pick;
     let height = (rows.len() as u16 + 3).min(area.height.saturating_sub(2)).max(5);
     let width = 70.min(area.width.saturating_sub(4)).max(24);
-    let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height.saturating_sub(height)) / 3, width, height };
+    let pop = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 3,
+        width,
+        height,
+    };
     f.render_widget(Clear, pop);
     let title = if palette.commands { " Commands " } else { " Go to " };
     let block = Block::default()
@@ -1552,38 +1906,62 @@ fn draw_palette(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<
         .title(Span::styled(title, Style::default().fg(t.dim)));
     let inner = block.inner(pop);
     f.render_widget(block, pop);
-    let parts = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(1)]).split(inner);
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" ▸ {}", palette.query), Style::default().fg(t.foreground)))).style(Style::default().bg(t.surface)),
+        Paragraph::new(Line::from(Span::styled(format!(" ▸ {}", palette.query), Style::default().fg(t.foreground))))
+            .style(Style::default().bg(t.surface)),
         parts[0],
     );
     let room = parts[1].height as usize;
     let first = pick.saturating_sub(room.saturating_sub(1));
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, (name, aside_text)) in rows.iter().enumerate().skip(first).take(room) {
-        let on = i == pick;
-        let style = if on { Style::default().fg(t.foreground).bg(t.selected) } else { Style::default().fg(t.foreground) };
-        let aside = Style::default().fg(t.dim).bg(if on { t.selected } else { t.surface });
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {:<24}", truncate(name, 24)), style),
-            Span::styled(truncate(aside_text, (parts[1].width as usize).saturating_sub(26)), aside),
-        ]));
-        let row = Rect { x: parts[1].x, y: parts[1].y + (i - first) as u16, width: parts[1].width, height: 1 };
-        hits.push((Hit::Menu(i), row));
+    if rows.is_empty() {
+        f.buffer_mut().set_string(parts[1].x + 1, parts[1].y, "nothing matches", Style::default().fg(t.dim).bg(t.surface));
+    } else {
+        for (i, (name, aside_text)) in rows.iter().enumerate().skip(first).take(room) {
+            let on = i == pick;
+            let bg = if on { t.pill } else { t.surface };
+            let row = Rect { x: parts[1].x, y: parts[1].y + (i - first) as u16, width: parts[1].width, height: 1 };
+            f.buffer_mut().set_style(row, Style::default().bg(bg));
+            if on {
+                f.buffer_mut().set_string(row.x, row.y, "▸", Style::default().fg(t.accent).bg(bg));
+            }
+            let style = if on {
+                Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.foreground).bg(bg)
+            };
+            let aside = Style::default().fg(if on { t.muted } else { t.dim }).bg(bg);
+            f.buffer_mut().set_string(row.x + 1, row.y, truncate(name, 24), style);
+            let aside_x = row.x + 26;
+            if aside_x < row.right() {
+                f.buffer_mut().set_string(
+                    aside_x,
+                    row.y,
+                    truncate(aside_text, row.right().saturating_sub(aside_x) as usize),
+                    aside,
+                );
+            }
+            hits.push((Hit::Menu(i), row));
+        }
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(" nothing matches", Style::default().fg(t.dim))));
-    }
-    f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), parts[1]);
+    Some(pop)
 }
 
 /// The new-tab menu the tab bar's `+` opens: a terminal, the startable
 /// agents (the installed ones first, the rest dimmed), and a new space.
-fn draw_new_menu(f: &mut Frame, t: &Theme, menu: &crate::app::NewMenu, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+fn draw_new_menu(f: &mut Frame, t: &Theme, menu: &crate::app::NewMenu, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Rect {
     let rows = menu.rows();
     let width = 42.min(area.width.saturating_sub(4)).max(20);
     let height = (rows.len() as u16 + 3).min(area.height.saturating_sub(2));
-    let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height.saturating_sub(height)) / 3, width, height };
+    let pop = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 3,
+        width,
+        height,
+    };
     f.render_widget(Clear, pop);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1613,21 +1991,52 @@ fn draw_new_menu(f: &mut Frame, t: &Theme, menu: &crate::app::NewMenu, area: Rec
             crate::app::NewRow::NewWorktree => ("New worktree…".to_string(), String::new(), true),
             crate::app::NewRow::OpenWorktree => ("Open worktree…".to_string(), String::new(), true),
         };
-        let fg = if !enabled { t.dim } else if on { t.foreground } else { t.muted };
-        let style = Style::default().fg(fg).bg(if on { t.selected } else { t.popover });
+        let fg = if !enabled {
+            t.dim
+        } else if on {
+            t.foreground
+        } else {
+            t.muted
+        };
+        let bg = if on { t.pill } else { t.popover };
+        let style = if on {
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(fg).bg(bg)
+        };
         let line = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
         f.buffer_mut().set_style(line, style);
+        if on {
+            f.buffer_mut().set_string(inner.x, line.y, "▸", Style::default().fg(t.accent).bg(bg));
+        }
         f.buffer_mut().set_string(inner.x + 1, line.y, truncate(&label, inner.width as usize - 12), style);
         let at = inner.right().saturating_sub(hint.width() as u16 + 1);
-        f.buffer_mut().set_string(at, line.y, &hint, Style::default().fg(t.dim).bg(if on { t.selected } else { t.popover }));
+        f.buffer_mut().set_string(
+            at,
+            line.y,
+            &hint,
+            Style::default().fg(if on { t.muted } else { t.dim }).bg(bg),
+        );
         hits.push((Hit::NewMenuRow(i), line));
     }
+    pop
 }
 
 /// A menu under a click: the pane's items.
-fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Rect {
     let _ = app;
-    let width = 24.min(area.width.saturating_sub(2)).max(12);
+    let content_w = menu
+        .items
+        .iter()
+        .map(|(label, action)| {
+            let key = crate::command::key_for(&action.name).unwrap_or("");
+            let gap = if key.is_empty() { 0 } else { 2 + key.width() };
+            label.width() + gap + 5
+        })
+        .chain(std::iter::once(menu.title.width() + 6))
+        .max()
+        .unwrap_or(20) as u16;
+    let width = content_w.max(18).min(area.width.saturating_sub(2)).max(12);
     let height = (menu.items.len() as u16 + 2).min(area.height);
     let x = menu.at.x.min(area.right().saturating_sub(width));
     let y = menu.at.y.min(area.bottom().saturating_sub(height));
@@ -1636,7 +2045,7 @@ fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits:
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(t.border))
-        .style(Style::default().bg(t.surface))
+        .style(Style::default().bg(t.popover))
         .title(Span::styled(format!(" {} ", menu.title), Style::default().fg(t.dim)));
     let inner = block.inner(pop);
     f.render_widget(block, pop);
@@ -1645,18 +2054,33 @@ fn draw_menu(f: &mut Frame, app: &App, t: &Theme, menu: &Menu, area: Rect, hits:
             break;
         }
         let on = i == menu.pick;
-        let style = if on { Style::default().fg(t.foreground).bg(t.selected) } else { Style::default().fg(t.foreground).bg(t.surface) };
+        let bg = if on { t.pill } else { t.popover };
+        let style = if on {
+            Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.foreground).bg(bg)
+        };
         let row = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
         f.buffer_mut().set_style(row, style);
+        if on {
+            f.buffer_mut().set_string(inner.x, row.y, "▸", Style::default().fg(t.accent).bg(bg));
+        }
         // The command's key at the row's right end, as the app's menus hint.
         let key = crate::command::key_for(&action.name).unwrap_or("");
-        let room = (inner.width as usize).saturating_sub(key.len() + 2);
+        let room = (inner.width as usize).saturating_sub(key.len() + 3);
         f.buffer_mut().set_string(inner.x + 1, row.y, truncate(label, room), style);
         if !key.is_empty() {
-            f.buffer_mut().set_string(inner.right().saturating_sub(key.len() as u16 + 1), row.y, key, style.fg(t.dim));
+            let key_fg = if on { t.muted } else { t.dim };
+            f.buffer_mut().set_string(
+                inner.right().saturating_sub(key.len() as u16 + 1),
+                row.y,
+                key,
+                Style::default().fg(key_fg).bg(bg),
+            );
         }
         hits.push((Hit::Menu(i), row));
     }
+    pop
 }
 
 /// The find bar over the bottom of the shown terminal.
@@ -1665,14 +2089,23 @@ fn draw_find(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
     let width = 60.min(area.width.saturating_sub(4)).max(24);
     let pop = Rect { x: area.x + (area.width - width) / 2, y: area.bottom().saturating_sub(3), width, height: 1 };
     f.render_widget(Clear, pop);
-    let count = if find.matches.is_empty() { "no matches".to_string() } else { format!("{}/{}", find.at + 1, find.matches.len()) };
+    let count = if find.matches.is_empty() {
+        "no matches".to_string()
+    } else {
+        format!("{}/{}", find.at + 1, find.matches.len())
+    };
     let text = format!(" find: {}   {count}  Enter next · Esc close ", find.query);
     f.buffer_mut().set_style(pop, Style::default().bg(t.pill));
-    f.buffer_mut().set_string(pop.x + 1, pop.y, truncate(&text, width as usize - 2), Style::default().fg(t.foreground).bg(t.pill));
+    f.buffer_mut().set_string(
+        pop.x + 1,
+        pop.y,
+        truncate(&text, width as usize - 2),
+        Style::default().fg(t.foreground).bg(t.pill),
+    );
 }
 
 /// `?`: every key and every mouse gesture, over the window.
-fn draw_keys(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
+fn draw_keys(f: &mut Frame, app: &App, t: &Theme, area: Rect) -> Rect {
     // The person's own keys, from keys.json, each with what it does; the
     // window's fixed gestures after them. A filter narrows by key or action.
     let filter = app.help_filter.to_lowercase();
@@ -1726,6 +2159,7 @@ fn draw_keys(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(" type to filter · Esc closes ", Style::default().fg(t.dim))));
     f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
+    pop
 }
 
 /// A peeked terminal over the tab: a bar that says whose it is, how it stands,
@@ -1748,7 +2182,12 @@ fn draw_peek(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     // Whose it is: its parent, as the app's peek bar says.
     let from = term.and_then(|t| t.parent.clone()).map(|p| format!(" · from {p}")).unwrap_or_default();
     let text = format!(" peek · {name} · {word}{from}   {hint}   [Esc] close ");
-    f.buffer_mut().set_string(area.x + 1, area.y, truncate(&text, area.width as usize - 2), Style::default().fg(t.foreground).bg(t.pill));
+    f.buffer_mut().set_string(
+        area.x + 1,
+        area.y,
+        truncate(&text, area.width as usize - 2),
+        Style::default().fg(t.foreground).bg(t.pill),
+    );
     if has_pane {
         hits.push((Hit::PeekGo, bar));
     } else {
@@ -1779,9 +2218,9 @@ fn tilde(path: &str) -> String {
 }
 
 /// The settings sheet: look, alerts and machines, in the window, with where
-/// the files live. ←/→ switch sections; Esc closes.
-fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
-    let width = 64.min(area.width.saturating_sub(4)).max(30);
+/// the files live. ←/→ switch sections; click or ↑↓ change look/alerts; Esc closes.
+fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Rect {
+    let width = 66.min(area.width.saturating_sub(4)).max(30);
     let height = 16.min(area.height);
     let pop = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     f.render_widget(Clear, pop);
@@ -1792,64 +2231,199 @@ fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
         .title(Span::styled(" Settings ", Style::default().fg(t.dim)));
     let inner = block.inner(pop);
     f.render_widget(block, pop);
-    let mut lines: Vec<Line> = vec![Line::from("")];
-    // The section tabs, the open one picked out.
-    let mut tabs: Vec<Span> = Vec::new();
-    for (i, (id, label)) in [("look", "Look"), ("alerts", "Alerts"), ("machines", "Machines")].iter().enumerate() {
-        let on = app.settings_section == *id;
-        let style = if on { Style::default().fg(t.foreground).add_modifier(Modifier::BOLD) } else { Style::default().fg(t.dim) };
-        if i > 0 {
-            tabs.push(Span::styled("   ", Style::default().fg(t.dim)));
+    f.buffer_mut().set_style(inner, Style::default().bg(t.surface));
+
+    // Row 1: clickable section tabs.
+    let tab_y = inner.y + 1;
+    if tab_y < inner.bottom() {
+        let mut x = inner.x + 1;
+        for (id, label) in [("look", "Look"), ("alerts", "Alerts"), ("machines", "Machines")] {
+            let on = app.settings_section == id;
+            let text = format!(" {label} ");
+            let w = text.width() as u16;
+            let style = if on {
+                Style::default().fg(t.foreground).bg(t.selected).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.dim).bg(t.surface)
+            };
+            if x + w <= inner.right() {
+                f.buffer_mut().set_string(x, tab_y, &text, style);
+                hits.push((Hit::SettingsTab(id.into()), Rect { x, y: tab_y, width: w, height: 1 }));
+            }
+            x += w + 2;
         }
-        tabs.push(Span::styled(format!(" {label} "), style));
     }
-    lines.push(Line::from(tabs));
-    lines.push(Line::from(""));
-    let files = crate::config::home().map(|p| p.display().to_string()).unwrap_or_else(|| "~/.config/herdr-tui".into());
+
+    let files = app
+        .config_home
+        .clone()
+        .or_else(crate::config::home)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/herdr-tui".into());
+    let mut y = inner.y + 3;
+    let body_bottom = inner.bottom().saturating_sub(2);
     match app.settings_section.as_str() {
         "alerts" => {
-            lines.push(Line::from(Span::styled(
-                format!(" sounds (the terminal bell): {}", if app.sounds { "on" } else { "off" }),
-                Style::default().fg(t.foreground),
-            )));
-            lines.push(Line::from(Span::styled("   an agent needing you or finishing rings it", Style::default().fg(t.dim))));
-            lines.push(Line::from(Span::styled(format!("   set \"sounds\" in {files}/settings.json"), Style::default().fg(t.dim))));
+            if y < body_bottom {
+                let mark = if app.sounds { "[●]" } else { "[ ]" };
+                let label = format!(" {mark} sounds (the terminal bell): {}", if app.sounds { "on" } else { "off" });
+                let row = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                let hovered = app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
+                let bg = if hovered { t.hover } else { t.surface };
+                f.buffer_mut().set_style(row, Style::default().bg(bg));
+                f.buffer_mut().set_string(
+                    inner.x,
+                    y,
+                    truncate(&label, inner.width as usize),
+                    Style::default().fg(t.foreground).bg(bg),
+                );
+                hits.push((Hit::SettingsSounds, row));
+                y += 1;
+            }
+            if y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x,
+                    y,
+                    "   an agent needing you or finishing rings it (Space/click)",
+                    Style::default().fg(t.dim).bg(t.surface),
+                );
+                y += 1;
+            }
+            if y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x,
+                    y,
+                    truncate(&format!("   set \"sounds\" in {files}/settings.json"), inner.width as usize),
+                    Style::default().fg(t.dim).bg(t.surface),
+                );
+            }
         }
         "machines" => {
-            if app.model.machines.is_empty() {
-                lines.push(Line::from(Span::styled(" no other machines; add one with + Add machine", Style::default().fg(t.dim))));
+            let visible: Vec<_> = app.model.machines.values().filter(|m| !m.temporary).collect();
+            if visible.is_empty() && y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x,
+                    y,
+                    " no other machines; add one with + Add machine",
+                    Style::default().fg(t.dim).bg(t.surface),
+                );
+                y += 1;
             }
-            for machine in app.model.machines.values().filter(|m| !m.temporary) {
+            for machine in visible {
+                if y >= body_bottom {
+                    break;
+                }
                 let word = if machine.connected() { "connected".to_string() } else { machine.note().to_string() };
-                lines.push(Line::from(Span::styled(
-                    format!(" ● {}   {word}", machine.name),
-                    Style::default().fg(if machine.connected() { t.done } else { t.blocked }),
-                )));
+                let row = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                let fg = if machine.connected() { t.done } else { t.blocked };
+                let text = format!(" ● {}   {word}", machine.name);
+                f.buffer_mut().set_string(
+                    inner.x,
+                    y,
+                    truncate(&text, inner.width as usize),
+                    Style::default().fg(fg).bg(t.surface),
+                );
+                if !machine.connected() {
+                    hits.push((Hit::MachineConnect(machine.name.clone()), row));
+                }
+                y += 1;
+            }
+            if y + 1 < body_bottom {
+                y += 1;
+                let add = " + Add machine ";
+                let rect = Rect { x: inner.x + 1, y, width: add.width() as u16, height: 1 };
+                f.buffer_mut().set_string(rect.x, y, add, Style::default().fg(t.foreground).bg(t.hover));
+                hits.push((Hit::AddMachine, rect));
             }
         }
         _ => {
-            lines.push(Line::from(Span::styled(" theme", Style::default().fg(t.dim))));
-            let mut row: Vec<Span> = Vec::new();
-            for (name, _) in crate::theme::THEMES {
-                let on = app.theme == *name;
-                let style = if on {
-                    Style::default().fg(t.solid_foreground).bg(t.accent)
-                } else {
-                    Style::default().fg(t.foreground)
-                };
-                row.push(Span::styled(format!(" {name} "), style));
-                row.push(Span::raw(" "));
+            if y < body_bottom {
+                f.buffer_mut().set_string(inner.x + 1, y, "theme (click or ↑/↓)", Style::default().fg(t.dim).bg(t.surface));
+                y += 1;
             }
-            lines.push(Line::from(row));
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(format!(" sidebar: {}", if app.sidebar_open { "shown" } else { "hidden" }), Style::default().fg(t.foreground))));
-            lines.push(Line::from(Span::styled(format!(" agents list: {}", if app.agents_open { "shown" } else { "hidden" }), Style::default().fg(t.foreground))));
-            lines.push(Line::from(Span::styled(format!(" settings.json, keys.json: {files}"), Style::default().fg(t.dim))));
+            if y < body_bottom {
+                let mut x = inner.x + 1;
+                for (name, _) in crate::theme::THEMES {
+                    let on = app.theme == *name;
+                    let pill = format!(" {name} ");
+                    let w = pill.width() as u16;
+                    if x + w > inner.right() {
+                        y += 1;
+                        x = inner.x + 1;
+                        if y >= body_bottom {
+                            break;
+                        }
+                    }
+                    let rect = Rect { x, y, width: w, height: 1 };
+                    let hovered = app.hover.is_some_and(|(hx, hy)| rect.contains((hx, hy).into()));
+                    let style = if on {
+                        Style::default().fg(t.solid_foreground).bg(t.accent).add_modifier(Modifier::BOLD)
+                    } else if hovered {
+                        Style::default().fg(t.foreground).bg(t.hover)
+                    } else {
+                        Style::default().fg(t.foreground).bg(t.surface)
+                    };
+                    f.buffer_mut().set_string(x, y, &pill, style);
+                    hits.push((Hit::SettingsTheme((*name).into()), rect));
+                    x += w + 1;
+                }
+                y += 2;
+            }
+            if y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x + 1,
+                    y,
+                    format!("sidebar: {}", if app.sidebar_open { "shown" } else { "hidden" }),
+                    Style::default().fg(t.foreground).bg(t.surface),
+                );
+                y += 1;
+            }
+            if y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x + 1,
+                    y,
+                    format!("agents list: {}", if app.agents_open { "shown" } else { "hidden" }),
+                    Style::default().fg(t.foreground).bg(t.surface),
+                );
+                y += 1;
+            }
+            if y < body_bottom {
+                f.buffer_mut().set_string(
+                    inner.x + 1,
+                    y,
+                    truncate(&format!("settings.json, keys.json: {files}"), inner.width.saturating_sub(2) as usize),
+                    Style::default().fg(t.dim).bg(t.surface),
+                );
+                y += 1;
+            }
+            if y < body_bottom {
+                let btn = " Reload config (r) ";
+                let rect = Rect { x: inner.x + 1, y, width: btn.width() as u16, height: 1 };
+                let hovered = app.hover.is_some_and(|(hx, hy)| rect.contains((hx, hy).into()));
+                f.buffer_mut().set_string(
+                    rect.x,
+                    y,
+                    btn,
+                    Style::default().fg(t.foreground).bg(if hovered { t.selected } else { t.hover }),
+                );
+                hits.push((Hit::SettingsReload, rect));
+            }
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(" ←/→ section · Esc close ", Style::default().fg(t.dim))));
-    f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
+    if inner.bottom() > inner.y + 1 {
+        let hint = match app.settings_section.as_str() {
+            "alerts" => " ←/→ section · Space toggle sounds · r reload · Esc close ",
+            "machines" => " ←/→ section · r reload config · Esc close ",
+            _ => " ←/→ section · ↑/↓ theme · r reload config · Esc close ",
+        };
+        f.buffer_mut().set_string(
+            inner.x,
+            inner.bottom() - 1,
+            truncate(hint, inner.width as usize),
+            Style::default().fg(t.dim).bg(t.surface),
+        );
+    }
+    pop
 }
 
 /// The axis a split goes along, for the header's label.

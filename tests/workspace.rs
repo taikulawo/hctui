@@ -55,9 +55,7 @@ fn another_screen_reading_the_same_core_sees_the_splits() {
     // A second window on the same core reads the document and draws the same
     // two panes.
     let mut second = Window::open(&session);
-    second.until("both panes", |w| {
-        w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2)
-    });
+    second.until("both panes", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2));
     assert!(second.screen().contains("second pane"), "the other screen's split shows here too");
 }
 
@@ -76,10 +74,54 @@ fn closing_a_pane_ends_its_terminal_and_leaves_the_other() {
     window.until("one pane", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 1));
     // The core ends the closed terminal, and the other keeps running.
     common::wait_until("the closed terminal to finish", || {
-        session.json(&["get", "t1"])["state"] != "live" || session.json(&["ls"])["terminals"].as_array().map(Vec::len) == Some(1)
+        session.json(&["get", "t1"])["state"] != "live"
+            || session.json(&["ls"])["terminals"].as_array().map(Vec::len) == Some(1)
     });
     session.wait_live(&one);
     assert!(session.text(&one).contains("stays"));
+}
+
+#[test]
+fn a_pane_closes_when_its_program_exits() {
+    // The app closes a pane whose program ended (a kept shell is the only one
+    // that stays): the pane is gone, not left drawing "starting…" forever.
+    let session = Session::new();
+    session.run_showing(&["--name", "first", "sh", "-c", &marker("first")], "first");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("first"));
+    chord(&mut window, 'n', CTRL);
+    window.type_text("printf 'brief\\n'; sleep 0.4");
+    window.press(KeyCode::Enter, NONE);
+    window.until("the split", |w| w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2));
+    window.until("the brief program to end and its pane to close", |w| {
+        w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 1)
+    });
+    window.draw();
+    assert!(!window.screen().contains("starting…"), "no dead pane is left:\n{}", window.screen());
+}
+
+#[test]
+fn a_pane_whose_terminal_the_core_lost_does_not_stay_starting() {
+    // A document another client wrote may name a terminal this core never had
+    // (a screen that outlived a restart, a hand-edited document). That pane is
+    // dropped, not drawn as "starting…" forever.
+    let session = Session::new();
+    session.run_showing(&["--name", "real", "sh", "-c", &marker("real")], "real");
+    session.rpc(
+        "doc.set",
+        serde_json::json!({"name": "herdr-app", "version": 0, "value": {
+            "spaces": [{
+                "id": "sp1", "folder": "/tmp", "name": "",
+                "tabs": [{"id": "tb1", "name": "", "root": {
+                    "id": "p1", "type": "block", "content": {"terminal": "t9"}
+                }}]
+            }]
+        }}),
+    );
+    let mut window = Window::open(&session);
+    window.settle(std::time::Duration::from_millis(2500));
+    window.draw();
+    assert!(!window.screen().contains("starting…"), "a pane with no terminal is dropped:\n{}", window.screen());
 }
 
 #[test]
@@ -140,9 +182,7 @@ fn an_agent_that_finished_is_seen_once_a_person_looks_at_it() {
     // A program that reports it is done, then waits.
     let line = "printf '\\033]7501;state=done:app=claude\\033\\\\'; cat";
     let address = session.run(&["sh", "-c", line]);
-    common::wait_until("the core to record done", || {
-        session.json(&["get", &address])["status"]["state"] == "done"
-    });
+    common::wait_until("the core to record done", || session.json(&["get", &address])["status"]["state"] == "done");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.contains_key(&address));
     // The window shows the agent, so it marks the turn seen, as every client
@@ -168,7 +208,9 @@ fn a_pinned_agent_goes_first_in_the_sidebar() {
     });
     let mut window = Window::open(&session);
     window.until("both agents", |w| w.app.model.agents(&w.app.ws).len() == 2);
-    window.app.run_action(herdr_tui::command::Action::new("terminal.pin").with("terminal", two.clone()).with("pinned", true));
+    window
+        .app
+        .run_action(herdr_tui::command::Action::new("terminal.pin").with("terminal", two.clone()).with("pinned", true));
     common::wait_until("the pin label", || {
         session.json(&["get", &two])["labels"]["herdr.pinned"].as_str() == Some("1")
     });
@@ -261,12 +303,9 @@ fn a_sub_agent_shows_under_its_parent_and_folds_away() {
     let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
-    window.until("the tree", |w| {
-        w.app.model.children(&parent).iter().any(|(k, _)| k.address == child)
-    });
-    window.until("the child's row", |w| {
-        w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone()))
-    });
+    window.until("the tree", |w| w.app.model.children(&parent).iter().any(|(k, _)| k.address == child));
+    window
+        .until("the child's row", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::SubRow(child.clone())));
     // The chevron folds it away, and the row goes.
     let fold = window
         .app
@@ -284,7 +323,13 @@ fn a_sub_agent_shows_under_its_parent_and_folds_away() {
         "the folded tree draws no child"
     );
     // Clicking again brings it back.
-    let fold = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone())).map(|(_, r)| *r).unwrap();
+    let fold = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::FoldAgent(parent.clone()))
+        .map(|(_, r)| *r)
+        .unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), fold.x, fold.y);
     window.mouse(MouseEventKind::Up(MouseButton::Left), fold.x, fold.y);
     window.draw();
@@ -333,7 +378,8 @@ fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
     assert_eq!(names, ["tab.rename", "tab.new", "tab.close"]);
     window.press(KeyCode::Esc, NONE);
     // A space's row: rename or close.
-    let space = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| *r).unwrap();
+    let space =
+        window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Right), space.x + 1, space.y);
     let menu = window.app.menu.as_ref().expect("the space's menu");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
@@ -341,6 +387,32 @@ fn a_right_click_on_a_tab_or_a_space_offers_its_own_actions() {
     assert_eq!(names[0], "space.rename");
     assert!(names.contains(&"worktree.new"), "it offers a new worktree: {names:?}");
     assert_eq!(names.last(), Some(&"space.close"));
+}
+
+#[test]
+fn the_windows_menu_offers_herdrs_global_items() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the space", |w| w.screen().contains("x"));
+    // A right-click on nothing (the status line's empty stretch) is the
+    // window's own menu, which carries the app's global items.
+    window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
+    let menu = window.app.menu.as_ref().expect("the window's menu");
+    let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+    for wanted in ["app.settings", "app.help", "app.reload_config", "app.detach"] {
+        assert!(names.contains(&wanted), "the menu offers {wanted}: {names:?}");
+    }
+    // In the app's global order: settings, keybinds, reload config, detach.
+    let at = |name: &str| names.iter().position(|n| *n == name).expect(name);
+    assert!(at("app.settings") < at("app.help"));
+    assert!(at("app.help") < at("app.reload_config"));
+    assert!(at("app.reload_config") < at("app.detach"));
+    window.draw();
+    let screen = window.screen();
+    for label in ["Settings", "Keybinds", "Reload config", "Detach"] {
+        assert!(screen.contains(label), "the row says {label}: {screen}");
+    }
 }
 
 #[test]
@@ -376,7 +448,13 @@ fn a_space_row_marks_an_agent_that_needs_you() {
     // The row draws its status dot at the right, not the agent's row only.
     let row = window.row(0);
     let _ = row;
-    let space_row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_))).map(|(_, r)| r.y).expect("the space row");
+    let space_row = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::Space(_)))
+        .map(|(_, r)| r.y)
+        .expect("the space row");
     // The sidebar's width, not the whole window row: the pane beside it is
     // drawn on the same line.
     let sidebar: String = window.row(space_row).chars().take(window.app.sidebar_width as usize).collect();
@@ -415,8 +493,19 @@ fn a_remote_agents_row_names_its_machine() {
         },
     );
     // A space on that machine, with the agent in it.
-    let pane = herdr_tui::layout::Pane { id: "p9".into(), terminal: address.clone(), size: Default::default(), name: String::new() };
-    let space = herdr_tui::workspace::Space::new("sp9", "remote", "/repo", Some("vps".into()), herdr_tui::workspace::Tab::new("tb9", "", pane));
+    let pane = herdr_tui::layout::Pane {
+        id: "p9".into(),
+        terminal: address.clone(),
+        size: Default::default(),
+        name: String::new(),
+    };
+    let space = herdr_tui::workspace::Space::new(
+        "sp9",
+        "remote",
+        "/repo",
+        Some("vps".into()),
+        herdr_tui::workspace::Tab::new("tb9", "", pane),
+    );
     window.app.ws.add_space(space);
     let mut agents = herdr_tui::app::App::new();
     agents.model = window.app.model.clone();
@@ -427,7 +516,10 @@ fn a_remote_agents_row_names_its_machine() {
     let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
     terminal.draw(|f| herdr_tui::ui::draw(f, &mut agents)).expect("draws");
     let buffer = terminal.backend().buffer();
-    let screen: String = (0..40).map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let screen: String = (0..40)
+        .map(|y| (0..140).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(screen.contains("vps"), "the machine is named on the row: {screen}");
     assert!(screen.contains("remote"), "and the space above it: {screen}");
 }
@@ -438,7 +530,13 @@ fn a_zoomed_tab_says_so_on_its_pill() {
     session.run_showing(&["--name", "a", "sh", "-c", &marker("alpha")], "alpha");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.screen().contains("alpha"));
-    let tab_row = window.app.hits.iter().find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_))).map(|(_, r)| r.y).expect("the tab");
+    let tab_row = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, herdr_tui::app::Hit::Tab(_)))
+        .map(|(_, r)| r.y)
+        .expect("the tab");
     assert!(!window.row(tab_row).contains('Z'), "not zoomed at first");
     chord(&mut window, 'z', SHIFT_CTRL);
     window.draw();
@@ -452,9 +550,7 @@ fn enter_on_a_peeked_terminal_with_a_pane_goes_to_it() {
     let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("claude")]);
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
-    window.until("the child in the tree", |w| {
-        w.app.model.children(&parent).iter().any(|(k, _)| k.address == child)
-    });
+    window.until("the child in the tree", |w| w.app.model.children(&parent).iter().any(|(k, _)| k.address == child));
     // Peek the child, which has a pane; Enter goes to that pane.
     window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
     window.draw();
@@ -471,7 +567,13 @@ fn the_sidebar_footer_opens_the_settings_sheet() {
     window.until("the space", |w| w.screen().contains("x"));
     window.draw();
     assert!(window.screen().contains("Settings"), "the footer names it");
-    let settings = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Settings).map(|(_, r)| *r).expect("the settings button");
+    let settings = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::Settings)
+        .map(|(_, r)| *r)
+        .expect("the settings button");
     window.mouse(MouseEventKind::Down(MouseButton::Left), settings.x, settings.y);
     assert!(window.app.settings_open, "the settings sheet opened");
 }
@@ -487,7 +589,8 @@ fn keeping_a_sub_agent_lands_it_in_its_parents_space() {
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
     window.until("the parent's space", |w| {
-        w.app.ws.spaces.len() == 1 && w.app.ws.space().is_some_and(|s| s.tabs.iter().any(|t| t.addresses().iter().any(|a| a == &parent)))
+        w.app.ws.spaces.len() == 1
+            && w.app.ws.space().is_some_and(|s| s.tabs.iter().any(|t| t.addresses().iter().any(|a| a == &parent)))
     });
     let space = window.app.ws.space().map(|s| s.id.clone()).expect("the space");
     window.app.run_action(herdr_tui::command::Action::new("terminal.keep").with("terminal", child.clone()));
@@ -520,10 +623,20 @@ fn a_machine_that_is_down_offers_to_reconnect() {
         "remote",
         "/repo",
         Some("vps".into()),
-        herdr_tui::workspace::Tab::new("tb9", "", herdr_tui::layout::Pane { id: "p9".into(), terminal: String::new(), size: Default::default(), name: String::new() }),
+        herdr_tui::workspace::Tab::new(
+            "tb9",
+            "",
+            herdr_tui::layout::Pane {
+                id: "p9".into(),
+                terminal: String::new(),
+                size: Default::default(),
+                name: String::new(),
+            },
+        ),
     ));
     window.draw();
-    let button = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
+    let button =
+        window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::MachineConnect("vps".into())).map(|(_, r)| *r);
     assert!(button.is_some(), "the reconnect button is drawn: {}", window.screen());
 }
 
@@ -535,7 +648,10 @@ fn the_open_space_stays_in_view_on_a_short_sidebar() {
     for n in 0..16 {
         let folder = session.root.join("home").join(format!("space{n}"));
         std::fs::create_dir_all(&folder).unwrap();
-        addresses.push(session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker(&format!("marker{n}"))], &format!("marker{n}")));
+        addresses.push(session.run_showing(
+            &["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker(&format!("marker{n}"))],
+            &format!("marker{n}"),
+        ));
     }
     let mut window = Window::open(&session);
     window.until("the spaces", |w| w.app.ws.spaces.len() == 16);
@@ -547,7 +663,9 @@ fn the_open_space_stays_in_view_on_a_short_sidebar() {
     window.draw();
     let row = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Space(last.clone())).map(|(_, r)| *r);
     let hits: Vec<String> = window.app.hits.iter().map(|(h, _)| format!("{h:?}")).collect();
-    let row = row.unwrap_or_else(|| panic!("the open space is drawn; hits: {hits:?}\nscroll {}\n{}", window.app.sidebar_scroll, window.screen()));
+    let row = row.unwrap_or_else(|| {
+        panic!("the open space is drawn; hits: {hits:?}\nscroll {}\n{}", window.app.sidebar_scroll, window.screen())
+    });
     assert!(row.y < 14, "its row is inside the window: {row:?}");
     assert!(row.height > 0, "and it is not scrolled away");
     assert!(window.app.sidebar_scroll > 0, "the list scrolled to it: {}", window.screen());
@@ -560,12 +678,22 @@ fn adding_a_machine_offers_the_ssh_configs_hosts() {
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     // A config with two hosts, one of them a pattern.
     std::fs::create_dir_all(session.root.join("home/.ssh")).unwrap();
-    std::fs::write(session.root.join("home/.ssh/config"), "Host vps\n  HostName 10.0.0.2\nHost box\nHost *\n  ForwardAgent yes\n").unwrap();
+    std::fs::write(
+        session.root.join("home/.ssh/config"),
+        "Host vps\n  HostName 10.0.0.2\nHost box\nHost *\n  ForwardAgent yes\n",
+    )
+    .unwrap();
     let mut window = Window::open(&session);
     window.app.ssh_config = Some(session.root.join("home/.ssh/config"));
     window.until("the space", |w| w.screen().contains("x"));
     window.draw();
-    let add = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::AddMachine).map(|(_, r)| *r).expect("the add-machine row");
+    let add = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::AddMachine)
+        .map(|(_, r)| *r)
+        .expect("the add-machine row");
     window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
     let menu = window.app.menu.as_ref().expect("the hosts menu");
     assert!(menu.items.iter().any(|(label, _)| label.contains("vps")), "the config's host is offered");
@@ -606,7 +734,130 @@ fn a_context_menu_shows_each_rows_key() {
         at: ratatui::layout::Rect { x: 2, y: 2, width: 24, height: 3 },
     });
     window.draw();
-    let row = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).expect("the row");
+    let row =
+        window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).expect("the row");
     let text = window.row(row.y);
     assert!(text.contains("ctrl-shift-p") || text.contains("ctrl-p"), "the key is shown: {text}");
+}
+
+#[test]
+fn closing_or_reconciling_a_gone_terminal_never_shows_no_terminal_error() {
+    let session = Session::new();
+    let live = session.run_showing(&["sh", "-c", &marker("alive")], "alive");
+    let folder = session.root.join("home");
+    // Seed a shared document with both the real terminal and a ghost "t26".
+    let doc = serde_json::json!({
+        "spaces": [{
+            "id": "sp1",
+            "name": "repo",
+            "folder": folder.to_str().unwrap(),
+            "tabs": [
+                {"id": "tb1", "name": "ok", "root": {"type": "block", "id": "p1", "content": {"terminal": live}}},
+                {"id": "tb2", "name": "ghost", "root": {"type": "block", "id": "p2", "content": {"terminal": "t26"}}}
+            ]
+        }]
+    });
+    let current = session.document();
+    let version = current["version"].as_u64().unwrap_or(0);
+    session.rpc("doc.set", serde_json::json!({"name": "herdr-app", "version": version, "value": doc}));
+
+    let mut window = Window::open(&session);
+    window.until("live screen shown", |w| w.screen().contains("alive"));
+    window.settle(std::time::Duration::from_millis(300));
+    assert!(window.app.ws.pane_of("t26").is_none(), "ghost terminal t26 was reconciled away");
+    assert!(
+        window.app.notice.is_none(),
+        "stale terminal t26 must never flash an error in the status bar: {:?}",
+        window.app.notice
+    );
+
+    // Also test killing a terminal that is already gone on the core.
+    window.app.run_action(herdr_tui::command::Action::new("terminal.kill").with("terminal", "t26"));
+    window.settle(std::time::Duration::from_millis(300));
+    assert!(
+        window.app.notice.is_none(),
+        "killing an already-gone terminal must not show 'no terminal \"t26\"': {:?}",
+        window.app.notice
+    );
+}
+
+#[test]
+fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("cfg")], "cfg");
+    let mut window = Window::open(&session);
+    window.until("settings footer", |w| w.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::Settings));
+
+    let footer = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Settings).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), footer.x + 1, footer.y);
+    window.draw();
+    assert!(window.app.settings_open);
+
+    // Click the "ink" theme pill.
+    let ink = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsTheme("ink".into()))
+        .map(|(_, r)| *r)
+        .expect("ink theme button drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), ink.x + 1, ink.y);
+    window.draw();
+    assert_eq!(window.app.theme, "ink", "clicking theme pill switches theme immediately");
+
+    // Click the "Alerts" tab, then toggle sounds.
+    let alerts = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsTab("alerts".into()))
+        .map(|(_, r)| *r)
+        .expect("Alerts tab drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), alerts.x + 1, alerts.y);
+    window.draw();
+    assert_eq!(window.app.settings_section, "alerts");
+
+    let before = window.app.sounds;
+    let sounds = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::SettingsSounds)
+        .map(|(_, r)| *r)
+        .expect("Sounds row drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), sounds.x + 2, sounds.y);
+    assert_eq!(window.app.sounds, !before, "clicking sounds toggles it");
+
+    // Clicking outside the settings sheet dismisses it.
+    window.mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+    assert!(!window.app.settings_open, "clicking outside closes settings");
+}
+
+#[test]
+fn palette_hover_and_click_activates_item_and_outside_click_closes() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("pal")], "pal");
+    let mut window = Window::open(&session);
+    window.until("the screen", |w| w.screen().contains("pal"));
+
+    // Open command palette with ^P and filter for `app.settings`.
+    window.chord(KeyCode::Char('p'), CTRL);
+    for ch in "app.settings".chars() {
+        window.press(KeyCode::Char(ch), NONE);
+    }
+    window.draw();
+    assert!(window.app.palette.is_some());
+
+    let row0 = window.app.hits.iter().find(|(h, _)| *h == herdr_tui::app::Hit::Menu(0)).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), row0.x + 2, row0.y);
+    assert!(window.app.palette.is_none(), "clicking palette row closes palette");
+    assert!(window.app.settings_open, "clicking palette row ran app.settings");
+
+    // Re-open palette and dismiss by clicking outside.
+    window.press(KeyCode::Esc, NONE);
+    window.chord(KeyCode::Char('p'), CTRL);
+    window.draw();
+    assert!(window.app.palette.is_some());
+    window.mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+    assert!(window.app.palette.is_none(), "clicking outside closes palette");
 }
