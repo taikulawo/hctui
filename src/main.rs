@@ -86,6 +86,10 @@ Mouse
 
 fn run() -> Result<(), String> {
     let (tx, rx) = core::channel();
+    // Terminal input and core messages share one channel: the input thread
+    // forwards keys/mouse/paste as `Msg::Input`, so the main loop blocks on
+    // a single source instead of polling two.
+    core::spawn_input(tx.clone());
     let mut app = app::App::new();
     app.connect(tx)?;
     app::run(app, rx).map_err(|e| e.to_string())

@@ -861,3 +861,79 @@ fn palette_hover_and_click_activates_item_and_outside_click_closes() {
     window.mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
     assert!(window.app.palette.is_none(), "clicking outside closes palette");
 }
+
+#[test]
+fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
+    let session = Session::new();
+    let parent = session.run_showing(&["sh", "-c", &marker("parent")], "parent");
+    let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("claude")]);
+    common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
+    let mut window = Window::open(&session);
+    window.until("the agent list", |w| !w.app.model.all_agents().is_empty());
+    // Ensure `child` has no pane yet so peeking offers "Keep as tab".
+    if let Some(pid) = window.app.ws.pane_of(&child).map(|p| p.id.clone()) {
+        window.app.ws.remove_pane(&pid);
+    }
+
+    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.draw();
+
+    let screen = window.screen();
+    let lines: Vec<&str> = screen.lines().collect();
+    // Row 0 must NOT bleed tab bar Files/Diff buttons through the peek view.
+    assert!(!lines[0].contains("Files") && !lines[0].contains("Diff"), "peek clears the tab bar cleanly: {}", lines[0]);
+    // Bottom footer card uses rounded borders and sits near the bottom, not row 0.
+    assert!(screen.contains('╭') && screen.contains('╰'), "peek card uses rounded border:\n{screen}");
+    assert!(screen.contains("Close"), "peek card shows Close button:\n{screen}");
+    assert!(screen.contains("Keep as tab"), "peek card shows Keep as tab button:\n{screen}");
+
+    let close_rect = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekClose)
+        .map(|(_, r)| *r)
+        .expect("PeekClose button drawn");
+    let keep_rect = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekKeep)
+        .map(|(_, r)| *r)
+        .expect("PeekKeep button drawn");
+    assert!(close_rect.y > 10 && keep_rect.y == close_rect.y, "peek action buttons sit in the bottom card");
+    assert!(close_rect.right() < keep_rect.x, "Close sits to the left of Keep as tab");
+
+    // Hovering a peek button marks dirty for hover highlight.
+    let hovered = window.app.mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: keep_rect.x + 1,
+        row: keep_rect.y,
+        modifiers: NONE,
+    });
+    assert!(hovered, "hovering a peek button triggers redraw");
+
+    // Clicking Close dismisses the peek.
+    window.mouse(MouseEventKind::Down(MouseButton::Left), close_rect.x + 1, close_rect.y);
+    assert!(window.app.peek.is_none(), "clicking Close closes peek");
+
+    // Re-open peek and click Keep as tab -> keeps the child as a tab.
+    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.draw();
+    let keep_rect = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == herdr_tui::app::Hit::PeekKeep)
+        .map(|(_, r)| *r)
+        .expect("PeekKeep button drawn again");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), keep_rect.x + 1, keep_rect.y);
+    assert!(window.app.peek.is_none(), "clicking Keep closes peek");
+    assert!(window.app.ws.pane_of(&child).is_some(), "clicking Keep adds the peeked terminal as a tab");
+
+    // Peeking a terminal that already has a pane shows "Go to pane".
+    window.app.run_action(herdr_tui::command::Action::new("terminal.peek").with("terminal", child.clone()));
+    window.draw();
+    assert!(window.screen().contains("Go to pane"), "peek card shows Go to pane when terminal already has a pane");
+    assert!(window.app.hits.iter().any(|(h, _)| *h == herdr_tui::app::Hit::PeekGo));
+}

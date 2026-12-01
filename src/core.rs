@@ -74,6 +74,10 @@ pub enum Msg {
     Reply { tag: u64, result: Result<Value, RpcError> },
     /// The connection ended. Its programs keep running.
     Lost,
+    /// A terminal input event (key, paste, mouse, resize), forwarded by the
+    /// input thread onto the same channel the core speaks on, so the main
+    /// loop has one wakeup source instead of polling both.
+    Input(crossterm::event::Event),
 }
 
 enum Out {
@@ -247,6 +251,23 @@ fn read_loop(mut stream: std::process::ChildStdout, pending: Pending, credit: Se
 
 pub fn channel() -> (Sender<Msg>, Receiver<Msg>) {
     mpsc::channel()
+}
+
+/// Reads crossterm events and forwards them as `Msg::Input` on `tx`, so the
+/// main loop waits on one channel (this one) and never polls for a key.
+pub fn spawn_input(tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        loop {
+            match crossterm::event::read() {
+                Ok(ev) => {
+                    if tx.send(Msg::Input(ev)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
 }
 
 #[cfg(test)]
