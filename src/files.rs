@@ -153,17 +153,32 @@ pub fn parse_status(stdout: &str) -> Vec<Change> {
 
 /// `git diff --numstat -z` folded into the status list, by new path.
 pub fn apply_numstat(changes: &mut [Change], stdout: &str) {
-    let fields: Vec<&str> = stdout.split('\0').filter(|f| !f.is_empty()).collect();
+    let fields: Vec<&str> = stdout.split('\0').collect();
     let mut i = 0;
     while i < fields.len() {
         let field = fields[i];
+        if field.is_empty() {
+            i += 1;
+            continue;
+        }
         let mut parts = field.splitn(3, '\t');
         let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             i += 1;
             continue;
         };
-        // A rename's numstat has the old path as a further field.
-        let new_path = path.to_string();
+        // A rename's numstat has an empty path followed by two NUL fields: old, new.
+        let new_path = if path.is_empty() {
+            i += 2;
+            match fields.get(i) {
+                Some(p) if !p.is_empty() => (*p).to_string(),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            path.to_string()
+        };
         if let Some(change) = changes.iter_mut().find(|c| c.path == new_path) {
             change.added = added.parse().ok();
             change.removed = removed.parse().ok();
@@ -405,10 +420,11 @@ mod tests {
 
     #[test]
     fn numstat_counts_land_on_their_files() {
-        let mut changes = parse_status(" M a.rs\0 M b.rs\0");
-        apply_numstat(&mut changes, "3\t1\ta.rs\0-\t-\tb.rs\0");
+        let mut changes = parse_status(" M a.rs\0 M b.rs\0R  new.rs\0old.rs\0");
+        apply_numstat(&mut changes, "3\t1\ta.rs\0-\t-\tb.rs\x005\t2\t\0old.rs\0new.rs\0");
         assert_eq!((changes[0].added, changes[0].removed), (Some(3), Some(1)));
         assert_eq!(changes[1].added, None, "a binary file has no count");
+        assert_eq!((changes[2].added, changes[2].removed), (Some(5), Some(2)), "renamed file gets its counts");
     }
 
     #[test]

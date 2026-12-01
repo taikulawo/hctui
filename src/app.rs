@@ -11,9 +11,7 @@ use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthChar;
 
-use crate::chat::{self, Block as ChatBlock, Transcript};
 use crate::command::Action;
 use crate::core::{CLOSE, Core, DATA, Msg, RpcError};
 use crate::layout::{Axis, Pane};
@@ -24,10 +22,14 @@ use crate::workspace::{Document, Space, Tab, Workspace};
 /// The document name the desktop app uses for spaces, tabs and splits.
 pub const DOC: &str = "herdr-app";
 
+/// The sidebar's default, minimum and maximum widths in columns.
+pub const SIDEBAR_DEFAULT_WIDTH: u16 = 30;
+pub const SIDEBAR_MIN_WIDTH: u16 = 16;
+pub const SIDEBAR_MAX_WIDTH: u16 = 120;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
     Pane,
-    Composer,
     Agents,
     Tabs,
     Sidebar,
@@ -48,12 +50,11 @@ pub enum Hit {
     Pane(String),
     /// A pane's header line: dragging it swaps panes.
     PaneHeader(String),
-    /// The divider between two panes of a tab: (tab, the divider's index).
-    Divider(String, usize),
-    Composer,
-    /// The Chat / Terminal switch at the pane header's right end.
-    Chat,
-    Terminal,
+    /// The divider between two panes of a tab: (tab, the left/top pane id, the axis).
+    Divider(String, String, Axis),
+    /// The vertical divider between the sidebar and the main area: dragging it
+    /// resizes the sidebar.
+    SidebarDivider,
     /// The `+ New space` row under the spaces.
     NewSpace,
     /// A machine's `+`: a new space there.
@@ -100,6 +101,10 @@ pub enum Hit {
     Settings,
     /// A machine's "reconnect" on its header: dial it again.
     MachineConnect(String),
+    /// Open a mosh terminal to a machine.
+    MachineMosh(String),
+    /// `+ Mosh` in the settings sheet's machines section.
+    MoshMachine,
     /// The tab bar's panel buttons.
     PanelFiles,
     PanelChanges,
@@ -130,12 +135,6 @@ pub enum Hit {
     SettingsSounds,
     /// The reload-config button in the settings sheet.
     SettingsReload,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum RightSide {
-    Terminal,
-    Chat,
 }
 
 /// A request whose answer the UI waits for.
@@ -216,12 +215,6 @@ pub(crate) enum Pending {
         branch: String,
         exists: bool,
     },
-    /// The chat composer's `terminal.send`: the text is held so a failed send
-    /// puts it back in the box instead of silently dropping it.
-    Send {
-        address: String,
-        text: String,
-    },
     Other,
 }
 
@@ -229,7 +222,7 @@ pub(crate) enum Pending {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Place {
     /// A new space, then a new tab in it. `focus` false keeps the shown one.
-    NewSpace { name: String, folder: String, machine: Option<String>, focus: bool },
+    NewSpace { name: String, tab: String, folder: String, machine: Option<String>, focus: bool },
     /// A new tab in this space. `focus` false adds it last without showing it.
     NewTab { space: String, name: String, focus: bool },
     /// Beside this pane in its tab.
@@ -249,6 +242,8 @@ pub enum Ask {
     Split(Axis),
     /// How ssh reaches a machine.
     Machine,
+    /// A target to connect to over mosh.
+    Mosh,
     /// A name: for a space, tab or pane.
     Rename(Rename),
     /// A branch for a new worktree of the focused folder's repo.
@@ -448,12 +443,9 @@ pub struct App {
     /// The tail of an events line split across DATA frames.
     events_partial: Vec<u8>,
     pub focus: Focus,
-    pub right: RightSide,
     /// The sidebar row the keyboard is on.
     pub sidebar_cursor: Option<Hit>,
     pub tab_cursor: Option<String>,
-    pub composer: String,
-    pub composer_at: usize,
     pub prompt: Option<Prompt>,
     pub palette: Option<Palette>,
     pub menu: Option<Menu>,
@@ -485,10 +477,6 @@ pub struct App {
     pub settings_open: bool,
     /// The settings sheet's section: look, alerts, machines.
     pub settings_section: String,
-    /// `^E` in the chat: each tool call on its own row instead of a count.
-    pub show_tools: bool,
-    /// The Chat / Terminal side per terminal, so a peek keeps its choice.
-    pub sides: HashMap<String, RightSide>,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
     /// When the current notice appeared, so transient notices clear cleanly.
@@ -506,22 +494,6 @@ pub struct App {
     /// Each space's folder's branch, by space id, for the row's tail.
     pub space_branches: std::collections::BTreeMap<String, String>,
     pub(crate) pending: HashMap<u64, Pending>,
-    chats: HashMap<String, Transcript>,
-    /// The chat transcript is re-read on a clock, not only on redraw: the file
-    /// grows as the agent works without any core event, so a quiet window must
-    /// still wake to read its tail.
-    last_chat: Instant,
-    /// When each agent's session file was last looked for again (a new session
-    /// is a new file, and the chat follows it).
-    last_refind: HashMap<String, Instant>,
-    /// The chat's rendered lines, one per drawn row, rebuilt only when the
-    /// transcript grows (or the window width changes), not every frame.
-    chat_cache: HashMap<String, crate::ui::ChatRender>,
-    /// The chat's scroll in rows from the bottom: 0 is pinned to the newest,
-    /// and any manual scroll pauses the auto-follow until it returns to 0.
-    chat_scroll: HashMap<String, usize>,
-    /// The chat's body height in rows as last drawn, for page-at-a-time scroll.
-    chat_viewport: HashMap<String, u16>,
     pub(crate) quit: bool,
     /// Where clicks land, from the last draw.
     pub hits: Vec<(Hit, Rect)>,
@@ -535,8 +507,12 @@ pub struct App {
     /// The mode the command-made selection was marked in: `cell`, `word` or
     /// `line`, kept so `terminal.adjust_selection` re-marks it the same way.
     pub selection_mode: String,
-    /// The divider being dragged: (tab, index), and the pixel it started at.
-    pub divider_drag: Option<(String, usize, u16)>,
+    /// The divider being dragged: (tab, left/top pane id, axis, last coord).
+    pub divider_drag: Option<(String, String, Axis, u16)>,
+    /// Whether the sidebar divider is being dragged left or right.
+    pub sidebar_drag: bool,
+    /// The window's last drawn width in columns, for clamping drags.
+    pub window_width: u16,
     /// A pane being dragged by its header, and the point it was picked up at:
     /// released over another pane, they swap.
     pub pane_drag: Option<(String, (u16, u16))>,
@@ -571,9 +547,11 @@ pub struct App {
     /// was connected with, so a test's scratch home stays apart from the
     /// machine's.
     pub config_home: Option<std::path::PathBuf>,
-    /// The `HOME` from the environment this window connected with, so
-    /// transcript discovery stays inside a test's scratch home.
-    pub home: Option<std::path::PathBuf>,
+    /// Where this screen's local view state (`<session>.json`) is saved, from
+    /// the environment the window connected with.
+    pub state_path: Option<std::path::PathBuf>,
+    /// Whether workspace/terminal state changed since the last reconcile pass.
+    pub(crate) reconcile_dirty: bool,
     /// The parts of the window that can be hidden.
     pub sidebar_open: bool,
     pub agents_open: bool,
@@ -593,6 +571,8 @@ pub struct App {
     pub sidebar_scroll: u16,
     /// The ssh config the machine-add menu reads; None: `~/.ssh/config`.
     pub ssh_config: Option<std::path::PathBuf>,
+    /// Override for the `mosh` executable (tests); None uses `$HCTUI_MOSH` or `"mosh"`.
+    pub mosh_bin: Option<String>,
     /// Spaces closed this session, newest first, with the folder to reopen
     /// them in: the app's "recent spaces".
     pub recent_spaces: Vec<(String, String, Option<String>)>,
@@ -623,11 +603,8 @@ impl App {
             events_channel: None,
             events_partial: Vec::new(),
             focus: Focus::Pane,
-            right: RightSide::Terminal,
             sidebar_cursor: None,
             tab_cursor: None,
-            composer: String::new(),
-            composer_at: 0,
             prompt: None,
             palette: None,
             menu: None,
@@ -645,8 +622,6 @@ impl App {
             help_filter: String::new(),
             settings_open: false,
             settings_section: "look".into(),
-            show_tools: false,
-            sides: HashMap::new(),
             notice: None,
             notice_at: None,
             overlay_rect: None,
@@ -655,12 +630,6 @@ impl App {
             branch: None,
             space_branches: std::collections::BTreeMap::new(),
             pending: HashMap::new(),
-            chats: HashMap::new(),
-            last_chat: Instant::now(),
-            last_refind: HashMap::new(),
-            chat_cache: HashMap::new(),
-            chat_scroll: HashMap::new(),
-            chat_viewport: HashMap::new(),
             quit: false,
             hits: Vec::new(),
             drag: None,
@@ -668,6 +637,8 @@ impl App {
             selection_grid: None,
             selection_mode: "cell".to_string(),
             divider_drag: None,
+            sidebar_drag: false,
+            window_width: 0,
             pane_drag: None,
             seen_owed: HashMap::new(),
             where_written: HashMap::new(),
@@ -682,10 +653,11 @@ impl App {
             theme: "graphite".into(),
             keys: crate::config::Keys::default(),
             config_home: None,
-            home: None,
+            state_path: None,
+            reconcile_dirty: true,
             sidebar_open: true,
             agents_open: true,
-            sidebar_width: 30,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             folded: std::collections::BTreeSet::new(),
             agents_sort: crate::agents::Sort::Priority,
             folded_agents_list: std::collections::BTreeSet::new(),
@@ -693,6 +665,7 @@ impl App {
             agents_rows: Vec::new(),
             sidebar_scroll: 0,
             ssh_config: None,
+            mosh_bin: None,
             recent_spaces: Vec::new(),
             space_panels: std::collections::BTreeMap::new(),
             pane_rects: Vec::new(),
@@ -716,7 +689,7 @@ impl App {
         // from the machine's.
         let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = env.into_iter().collect();
         self.config_home = crate::config::home_in(&env);
-        self.home = env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| std::path::PathBuf::from(v));
+        self.state_path = Self::saved_path_in(&env);
         self.core = Some(Core::connect_with(tx, env)?);
         Ok(())
     }
@@ -737,7 +710,8 @@ impl App {
             }
             self.sidebar_open = config.settings.sidebar.unwrap_or(true);
             self.agents_open = config.settings.agents.unwrap_or(true);
-            self.sidebar_width = config.settings.sidebar_width.unwrap_or(30).clamp(16, 120);
+            self.sidebar_width =
+                config.settings.sidebar_width.unwrap_or(SIDEBAR_DEFAULT_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             self.sounds = config.settings.sounds.unwrap_or(true);
             self.worktree_dir = config.settings.worktrees.as_ref().and_then(|w| w.directory.clone());
         }
@@ -791,13 +765,20 @@ impl App {
         self.ws = ws;
         if let Some(saved) = saved {
             saved.apply(&mut self.ws);
-            self.theme = saved.theme.unwrap_or_else(|| self.theme.clone());
-            self.sidebar_open = saved.sidebar.unwrap_or(true);
-            self.agents_open = saved.agents.unwrap_or(true);
+            if let Some(theme) = saved.theme {
+                self.theme = theme;
+            }
+            if let Some(sidebar) = saved.sidebar {
+                self.sidebar_open = sidebar;
+            }
+            if let Some(agents) = saved.agents {
+                self.agents_open = agents;
+            }
             if let Some(sort) = saved.agents_sort.as_deref().and_then(crate::agents::Sort::from_id) {
                 self.agents_sort = sort;
             }
-            self.sidebar_width = saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(20, 80);
+            self.sidebar_width =
+                saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             self.space_panels = saved.panels;
         }
         // Spaces in the document whose terminals are gone are not shown.
@@ -806,15 +787,38 @@ impl App {
             self.prune_dead_panes();
             self.prune_unknown_panes();
         }
+        // If a loaded document had duplicate/stale entries from an earlier bug,
+        // persist the clean deduplicated version right away.
+        let loaded_machines: Vec<Option<String>> = self.documents.keys().cloned().collect();
+        for machine in loaded_machines {
+            self.save_document(machine);
+        }
         self.prune_views();
         self.attach_all();
         self.subscribe();
         // Ask once for any document not already read synchronously above; from
         // here on, the core's `doc` events drive re-reads, never a timer.
         self.poll_documents();
-        // A coding agent opens on its chat, whose box takes the keys.
-        if self.focused_terminal().is_some_and(Terminal::is_agent) {
-            self.focus = Focus::Composer;
+        self.reconcile_dirty = true;
+    }
+
+    /// The widest the sidebar can be in the current window while leaving room
+    /// for its 1-column divider, at least 20 columns for the main area, and any
+    /// open right-hand panel.
+    pub fn sidebar_max_width(&self) -> u16 {
+        if self.window_width == 0 {
+            return SIDEBAR_MAX_WIDTH;
+        }
+        let panel = if matches!(self.panel, Panel::None) { 0 } else { 40.min(self.window_width / 2) };
+        self.window_width.saturating_sub(panel + 21).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+    }
+
+    /// The sidebar's width in columns as drawn, or 0 when hidden.
+    pub fn sidebar_rendered_width(&self) -> u16 {
+        if self.sidebar_open {
+            self.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, self.sidebar_max_width())
+        } else {
+            0
         }
     }
 
@@ -842,11 +846,14 @@ impl App {
                 }
             }
         }
+        let mut machines = std::collections::BTreeSet::new();
         for (pane, machine) in panes {
             self.ws.remove_pane(&pane);
-            if self.core.is_some() {
-                self.save_document(machine);
-            }
+            machines.insert(machine);
+        }
+        self.reconcile_dirty = true;
+        for machine in machines {
+            self.save_document(machine);
         }
     }
 
@@ -941,7 +948,7 @@ impl App {
         }
     }
 
-    /// Drops the views and chats of terminals that are gone.
+    /// Drops the views of terminals that are gone.
     fn prune_views(&mut self) {
         let mut live: Vec<String> = self.ws.addresses();
         live.extend(self.showing.values().cloned());
@@ -949,10 +956,6 @@ impl App {
             live.push(peek.address.clone());
         }
         self.views.retain(|a, _| live.contains(a));
-        self.chats.retain(|a, _| live.contains(a));
-        self.chat_cache.retain(|a, _| live.contains(a));
-        self.chat_scroll.retain(|a, _| live.contains(a));
-        self.chat_viewport.retain(|a, _| live.contains(a));
     }
 
     /// Makes sure a view exists for `address` and is streaming.
@@ -980,266 +983,6 @@ impl App {
             view.resize(core, cols, rows);
         }
         view
-    }
-
-    /// Observed error detail for a terminal: the core's status message (when
-    /// error/blocked) and any error line currently drawn on its screen.
-    fn terminal_error(&mut self, address: &str, include_status_msg: bool) -> Option<String> {
-        let status_msg = if include_status_msg {
-            self.model
-                .terminals
-                .get(address)
-                .map(|t| t.message.trim().to_string())
-                .filter(|m| !m.is_empty())
-        } else {
-            None
-        };
-        let screen_err = self.views.get_mut(address).and_then(|view| {
-            let screen = view.frame().lines().join("\n");
-            chat::failure(&screen)
-        });
-        match (status_msg, screen_err) {
-            (Some(msg), Some(err)) => {
-                let m = msg.to_lowercase();
-                let e = err.to_lowercase();
-                if e.contains(&m) {
-                    Some(err)
-                } else if m.contains(&e) {
-                    Some(msg)
-                } else {
-                    Some(format!("{msg}\n{err}"))
-                }
-            }
-            (None, Some(err)) => Some(err),
-            (Some(msg), None) => Some(msg),
-            (None, None) => None,
-        }
-    }
-
-    /// Observed interactive confirmation / review / approval prompt currently
-    /// shown on the terminal's live screen.
-    fn terminal_prompt(&mut self, address: &str, blocked: bool) -> Option<String> {
-        self.views.get_mut(address).and_then(|view| {
-            let screen = view.frame().lines().join("\n");
-            chat::pending_prompt(&screen, blocked)
-        })
-    }
-
-    /// Why the chat has nothing to draw, when it has nothing: None once there
-    /// is a transcript with a turn in it.
-    pub fn chat_missing(&mut self, address: &str) -> Option<chat::Missing> {
-        let (agent, cwd, state) = {
-            let t = self.model.terminals.get(address)?;
-            (t.agent.clone(), t.cwd.clone(), t.state.clone())
-        };
-        if let Some(transcript) = self.chats.get(address)
-            && !transcript.blocks.is_empty()
-        {
-            return None;
-        }
-        let needs_you = matches!(state.as_str(), "error" | "blocked");
-        // An interactive confirmation/trust prompt on screen (for example
-        // Codex's "Hooks need review" right after launch) is why the chat has
-        // no turns yet — show it instead of an empty pane.
-        if state != "error"
-            && let Some(prompt) = self.terminal_prompt(address, state == "blocked")
-        {
-            return Some(chat::Missing::Prompt { what: prompt });
-        }
-        // What the program printed (or reported via status) that reads as an
-        // error: the reason a chat is empty is usually on the terminal, not in
-        // a file.
-        if let Some(failure) = self.terminal_error(address, needs_you) {
-            return Some(chat::Missing::Failed { what: failure });
-        }
-        let missing = match &self.home {
-            Some(home) => chat::Transcript::missing_with(&agent, &cwd, home),
-            None => chat::Transcript::missing(&agent, &cwd),
-        };
-        Some(missing)
-    }
-
-    /// The transcript's blocks, with the screen's live prompt and errors folded
-    /// in. Pure, so the chat renderer can cache its output and re-run only when
-    /// the transcript (or the terminal's status) changes.
-    pub fn base_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
-        let Some(t) = self.model.terminals.get(address) else {
-            return Vec::new();
-        };
-        let (agent, cwd, state, blocked_for, status_ms) =
-            (t.agent.clone(), t.cwd.clone(), t.state.clone(), t.blocked_for.clone(), t.status_ms);
-        if !self.chats.contains_key(address) {
-            let found = match &self.home {
-                Some(home) => Transcript::find_with(&agent, &cwd, home),
-                None => Transcript::find(&agent, &cwd),
-            };
-            match found {
-                Some(t) => {
-                    self.chats.insert(address.into(), t);
-                }
-                None => return Vec::new(),
-            }
-        }
-        // A session the agent has left behind is followed to the newest one,
-        // so a new file is read from the start rather than missed entirely.
-        let look = self.last_refind.get(address).is_none_or(|at| at.elapsed() > Duration::from_secs(2));
-        if look {
-            self.last_refind.insert(address.into(), Instant::now());
-            let home = self.home.clone();
-            if let Some(transcript) = self.chats.get_mut(address) {
-                match &home {
-                    Some(home) => {
-                        transcript.refind_with(&agent, &cwd, home);
-                    }
-                    None => {
-                        transcript.refind(&agent, &cwd);
-                    }
-                }
-            }
-        }
-        let transcript = self.chats.get_mut(address).expect("just found");
-        transcript.poll();
-        let mut blocks = if self.show_tools { transcript.blocks.clone() } else { chat::blocks(&transcript.blocks) };
-        // Surface an active confirmation prompt, error, or block on screen even
-        // when earlier turns (or a prior session in the same folder) exist.
-        let needs_you = matches!(state.as_str(), "error" | "blocked");
-        let unanswered_user = state != "working" && matches!(blocks.last(), Some(ChatBlock::User(_)));
-        if !blocks.is_empty() && state != "working" {
-            if state != "error"
-                && let Some(prompt) = self.terminal_prompt(address, state == "blocked")
-            {
-                blocks.push(ChatBlock::Prompt(prompt));
-            } else if needs_you || unanswered_user {
-                if let Some(err) = self.terminal_error(address, needs_you) {
-                    let norm = |s: &str| s.trim().trim_start_matches('■').trim().to_lowercase();
-                    let dup = matches!(blocks.last(), Some(ChatBlock::Error(prev)) if {
-                        let p = norm(prev);
-                        let e = norm(&err);
-                        p == e || p.contains(&e) || e.contains(&p)
-                    });
-                    if !dup {
-                        blocks.push(ChatBlock::Error(err));
-                    }
-                } else if needs_you && !matches!(blocks.last(), Some(ChatBlock::Error(_))) {
-                    let fallback = match blocked_for.as_deref() {
-                        Some(kind) => format!("Needs you ({kind}) · ^T to open terminal"),
-                        None if state == "error" => "Agent reported an error · ^T to open terminal".into(),
-                        None => "Needs you · ^T to open terminal".into(),
-                    };
-                    blocks.push(ChatBlock::Error(fallback));
-                }
-            }
-        }
-        // A finished turn gets its time, as the app stamps it. Only stamp when
-        // there is content, so an empty transcript still falls through to
-        // `chat_missing` (which reports startup/screen errors).
-        if !blocks.is_empty() && state != "working" && status_ms > 0 {
-            blocks.push(ChatBlock::Time(chat::clock(status_ms)));
-        }
-        blocks
-    }
-
-    /// The chat's blocks, cached by transcript length so the renderer only
-    /// re-wraps when new lines arrived. The screen's prompt and error status
-    /// are folded in only when the transcript has changed or the chat is
-    /// re-rendered for another reason; the live terminal's own `ChatBlock`
-    /// additions in `base_blocks` are ephemeral on top of a stable transcript.
-    pub fn chat_blocks(&mut self, address: &str) -> Vec<ChatBlock> {
-        let blocks = self.base_blocks(address);
-        let len = self.chats.get(address).map(|t| t.len).unwrap_or(blocks.len());
-        if let Some(cache) = self.chat_cache.get(address)
-            && cache.len == len
-            && cache.blocks == blocks
-        {
-            return cache.blocks.clone();
-        }
-        self.chat_cache.insert(address.to_string(), crate::ui::ChatRender { len, blocks: blocks.clone(), width: None, lines: Vec::new(), prompt_button: None });
-        blocks
-    }
-
-    /// The chat's rendered rows for `address` at `width`, rebuilt only when the
-    /// transcript or the width changed.
-    pub fn chat_render(&mut self, address: &str, width: usize, t: &crate::theme::Theme) -> Vec<ratatui::text::Line<'static>> {
-        let blocks = self.chat_blocks(address);
-        let cached = self.chat_cache.get(address);
-        if let Some(c) = cached
-            && c.blocks == blocks
-            && c.width == Some(width)
-        {
-            return c.lines.clone();
-        }
-        let agent = self.model.terminals.get(address).map(|t| t.display().to_string()).unwrap_or_default();
-        let (lines, prompt_button) = crate::ui::render_chat_blocks(&blocks, width, &agent, t);
-        if let Some(c) = self.chat_cache.get_mut(address) {
-            c.blocks = blocks;
-            c.width = Some(width);
-            c.lines = lines.clone();
-            c.prompt_button = prompt_button;
-        }
-        lines
-    }
-
-    /// The chat's scroll offset in rows from the bottom, 0 pinned to the newest.
-    pub fn chat_scroll(&self, address: &str) -> usize {
-        self.chat_scroll.get(address).copied().unwrap_or(0)
-    }
-
-    /// The cached row holding the "Open Terminal" button, when a pending
-    /// confirmation prompt is on screen.
-    pub fn chat_prompt_button(&self, address: &str) -> Option<usize> {
-        self.chat_cache.get(address).and_then(|c| c.prompt_button)
-    }
-
-    /// The chat's body height in rows as last drawn, for page-at-a-time scroll.
-    pub fn set_chat_viewport(&mut self, address: &str, height: u16) {
-        self.chat_viewport.insert(address.to_string(), height);
-    }
-
-    /// The chat's body height in rows as last drawn, for the wheel and pages.
-    pub fn chat_viewport_rows(&self, address: &str) -> u16 {
-        self.chat_viewport.get(address).copied().unwrap_or(10)
-    }
-
-    /// Scrolls the chat by `delta` rows (up positive, as the terminal's history
-    /// uses). Manual scrolling leaves 0, so the view stays where the person put
-    /// it; any positive offset keeps the newest lines off the bottom.
-    pub fn scroll_chat(&mut self, address: &str, delta: i64, viewport: usize) {
-        let current = self.chat_scroll(address) as i64;
-        let max = self.chat_cache.get(address).map_or(0, |c| c.lines.len().saturating_sub(viewport));
-        let next = (current + delta).clamp(0, max as i64);
-        self.chat_scroll.insert(address.to_string(), next as usize);
-    }
-
-    /// Scrolls the chat by a page, using the last drawn viewport height.
-    pub fn scroll_chat_page(&mut self, address: &str, up: bool) {
-        let viewport = self.chat_viewport.get(address).copied().unwrap_or(10) as usize;
-        let page = (viewport.saturating_sub(1)).max(1) as i64;
-        self.scroll_chat(address, if up { page } else { -page }, viewport);
-    }
-
-    /// The model the focused agent runs, as its transcript names it.
-    pub fn focused_model(&self) -> Option<String> {
-        let address = self.focused_address()?;
-        self.chats.get(&address)?.model.clone()
-    }
-
-    pub fn composer_lines(&self, width: u16) -> (String, (u16, u16)) {
-        (self.composer.clone(), cursor_in(&self.composer, self.composer_at, width))
-    }
-
-    /// Whether the composer draws the terminal's cursor: whenever it has the
-    /// keys. Anything else drawing the cursor (the shown terminal's own, a
-    /// dialog's field) would point where typing does not go.
-    /// Where the keys go once a terminal is shown: the chat's message box
-    /// when that side is in front, else the pane.
-    pub fn focus_on_shown(&mut self) {
-        if self.focus == Focus::Pane && self.right_side() == RightSide::Chat {
-            self.focus = Focus::Composer;
-        }
-    }
-
-    pub fn composer_has_cursor(&self) -> bool {
-        self.focus == Focus::Composer && self.prompt.is_none() && self.palette.is_none()
     }
 
     // ---- what is on screen ------------------------------------------------
@@ -1282,30 +1025,6 @@ impl App {
     /// The agents panel as it is drawn: the sort, the folded groups, the trees.
     pub fn agents_list(&self) -> crate::agents::List {
         crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list, &self.folded_agents)
-    }
-
-    /// The side (terminal or chat) the shown terminal is on.
-    pub fn right_side(&self) -> RightSide {
-        self.shown_address().and_then(|a| self.side_of(&a)).unwrap_or(self.right)
-    }
-
-    /// The side a terminal shows on: the one a person picked for it, else the
-    /// chat for a coding agent (what people watch most) and the terminal for
-    /// anything else, a shell included.
-    pub fn side_of(&self, address: &str) -> Option<RightSide> {
-        if let Some(side) = self.sides.get(address) {
-            return Some(*side);
-        }
-        let t = self.model.terminals.get(address)?;
-        let coding_agent = crate::programs::name_for(&t.agent).is_some();
-        Some(if coding_agent { RightSide::Chat } else { RightSide::Terminal })
-    }
-
-    pub fn set_side(&mut self, side: RightSide) {
-        if let Some(address) = self.shown_address() {
-            self.sides.insert(address, side);
-        }
-        self.right = side;
     }
 
     // ---- core messages ---------------------------------------------------
@@ -1376,6 +1095,7 @@ impl App {
                         // The label was this screen's write landing: it owes
                         // nothing more, and a "done" just turned "idle".
                         self.seen_owed.remove(&address);
+                        self.reconcile_dirty = true;
                         true
                     }
                     "created" | "restarted" | "lost" | "finished" | "removed" => {
@@ -1390,15 +1110,12 @@ impl App {
                         }
                         if kind == "removed" {
                             self.views.remove(&address);
-                            self.chats.remove(&address);
-                            self.chat_cache.remove(&address);
-                            self.chat_scroll.remove(&address);
-                            self.chat_viewport.remove(&address);
                             self.model.terminals.remove(&address);
                         }
                         if kind == "created" || kind == "restarted" {
                             self.adopt_new_terminals();
                         }
+                        self.reconcile_dirty = true;
                         kind != "title"
                     }
                     "doc" => {
@@ -1418,6 +1135,7 @@ impl App {
                         self.model.terminals.insert(t.address.clone(), t);
                     }
                 }
+                self.reconcile_dirty = true;
                 true
             }
             _ => false,
@@ -1550,6 +1268,7 @@ impl App {
                     // A pane whose terminal this list doesn't name is gone.
                     self.prune_dead_panes();
                     self.prune_unknown_panes();
+                    self.reconcile_dirty = true;
                 }
                 true
             }
@@ -1578,15 +1297,20 @@ impl App {
                         let version = v["version"].as_u64().unwrap_or(0);
                         self.versions.insert(machine.clone(), version);
                         self.documents.insert(machine.clone(), document);
+                        if self.write_again.remove(&machine).unwrap_or(false) {
+                            self.save_document(machine);
+                        }
                     }
                     Err(e) => {
-                        self.notice = Some(format!("the layout did not save: {}", e.message));
-                        // Read it again: the screen must show what is shared.
-                        self.read_doc_after_event(machine.clone());
+                        // Clear queued retry before re-reading so `apply_document`
+                        // accepts the authoritative version from the core instead
+                        // of looping with a stale version.
+                        self.write_again.remove(&machine);
+                        if e.kind.as_deref() != Some("conflict") {
+                            self.set_notice(format!("the layout did not save: {}", e.message));
+                        }
+                        self.read_doc_after_event(machine);
                     }
-                }
-                if self.write_again.remove(&machine).unwrap_or(false) {
-                    self.save_document(machine);
                 }
                 true
             }
@@ -1777,6 +1501,7 @@ impl App {
                 if result["code"].as_i64() == Some(0) {
                     let place = Place::NewSpace {
                         name: String::new(),
+                        tab: String::new(),
                         folder: path.clone(),
                         machine: machine.clone(),
                         focus: true,
@@ -1829,6 +1554,7 @@ impl App {
                         self.absorb_list(&json!({"terminals": v["terminals"]}));
                         self.prune_dead_panes();
                         self.prune_unknown_panes();
+                        self.reconcile_dirty = true;
                     }
                     self.events_channel = v["channel"].as_u64().map(|c| c as u32);
                 }
@@ -1870,24 +1596,6 @@ impl App {
                     && !e.is_not_found()
                 {
                     self.set_notice(e.message);
-                }
-                true
-            }
-            Some(Pending::Send { address, text }) => {
-                match result {
-                    Ok(_) => {}
-                    Err(e) => {
-                        // A refused send keeps the text in the box, so it is
-                        // never lost; the notice says why it did not go.
-                        self.set_notice(format!("not sent: {}", e.message));
-                        if self.composer.is_empty()
-                            && (self.focused_address().as_deref() == Some(address.as_str())
-                                || self.ws.pane_of(&address).is_some())
-                        {
-                            self.composer = text;
-                            self.composer_at = self.composer.len();
-                        }
-                    }
                 }
                 true
             }
@@ -1937,44 +1645,51 @@ impl App {
             self.prune_dead_panes();
             self.prune_unknown_panes();
         }
+        // Heal a newly arrived corrupted/bloated doc (e.g. duplicate space ids)
+        // if our deduplicated view differs from what was stored.
+        let clean = Document::capture(&self.ws, machine.as_deref(), Some(&doc));
+        if clean != doc && self.core.is_some() {
+            self.save_document(machine);
+        }
+        self.reconcile_dirty = true;
         self.prune_views();
         self.attach_all();
     }
 
     /// This screen's workspace as a document, for one machine.
     fn projected(&self, machine: Option<&str>) -> Document {
-        let mut doc = self.documents.get(&machine.map(str::to_owned)).cloned().unwrap_or_default();
-        let spaces: Vec<Space> = self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine).cloned().collect();
-        doc.apply(machine, &self.ws, &Workspace { spaces, active: None });
-        doc
+        Document::capture(&self.ws, machine, self.documents.get(&machine.map(str::to_owned)))
     }
 
-    /// Writes a machine's document after an edit: applied to what was read,
-    /// so fields this build doesn't know survive. An edit made while a write
-    /// is in flight waits for its answer: the version it lands on is the
-    /// answer's.
     /// Remembers that this screen is ending a terminal, so its `herdr.space`
     /// label doesn't bring it back as a new pane while the core ends it.
     pub(crate) fn closing(&mut self, address: &str) {
         self.closing.insert(address.into());
     }
 
+    /// Writes a machine's document after an edit: applied to what was read,
+    /// so fields this build doesn't know survive. An edit made while a write
+    /// is in flight waits for its answer: the version it lands on is the
+    /// answer's.
     pub(crate) fn save_document(&mut self, machine: Option<String>) {
+        self.reconcile_dirty = true;
+        if self.core.is_none() {
+            return;
+        }
         if self.writing.get(&machine).copied().unwrap_or(false) {
             self.write_again.insert(machine, true);
             return;
         }
-        let mut doc = self.documents.get(&machine).cloned().unwrap_or_default();
-        let spaces: Vec<Space> =
-            self.ws.spaces.iter().filter(|s| s.machine.as_deref() == machine.as_deref()).cloned().collect();
-        let after = Workspace { spaces, active: None };
-        doc.apply(machine.as_deref(), &self.ws, &after);
+        let mut doc = Document::capture(&self.ws, machine.as_deref(), self.documents.get(&machine));
         if self.documents.get(&machine) == Some(&doc) {
             // Nothing changed in the shared part (a focus or a zoom is this
             // screen's alone): no write at all.
             return;
         }
-        self.documents.insert(machine.clone(), doc.clone());
+        if let Err(bytes) = doc.fit_limit() {
+            self.set_notice(format!("the layout did not save: document is {bytes} bytes (limit 1 MiB)"));
+            return;
+        }
         let version = self.versions.get(&machine).copied().unwrap_or(0);
         let tag = self.core().new_tag();
         self.writing.insert(machine.clone(), true);
@@ -2110,11 +1825,13 @@ impl App {
                 }
             }
         }
+        let mut machines = std::collections::BTreeSet::new();
         for (pane, machine) in dead {
             self.ws.remove_pane(&pane);
-            if self.core.is_some() {
-                self.save_document(machine);
-            }
+            machines.insert(machine);
+        }
+        for machine in machines {
+            self.save_document(machine);
         }
     }
 
@@ -2148,11 +1865,13 @@ impl App {
                 }
             }
         }
+        let mut machines = std::collections::BTreeSet::new();
         for (pane, machine) in unknown {
             self.ws.remove_pane(&pane);
-            if self.core.is_some() {
-                self.save_document(machine);
-            }
+            machines.insert(machine);
+        }
+        for machine in machines {
+            self.save_document(machine);
         }
     }
 
@@ -2167,9 +1886,9 @@ impl App {
             name: String::new(),
         };
         match place.clone() {
-            Place::NewSpace { name, folder, machine: on, focus } => {
+            Place::NewSpace { name, tab: tab_name, folder, machine: on, focus } => {
                 let folder = if cwd.is_empty() { folder } else { cwd };
-                let tab = Tab::new(&crate::model::fresh_id("tb"), "", pane);
+                let tab = Tab::new(&crate::model::fresh_id("tb"), &tab_name, pane);
                 let space = Space::new(&crate::model::fresh_id("sp"), &name, &folder, on.clone(), tab);
                 let id = space.id.clone();
                 self.ws.add_space(space);
@@ -2285,7 +2004,7 @@ impl App {
     /// turns "done" into "idle" on every client.
     fn mark_seen(&mut self) {
         let Some(address) = self.focused_address() else { return };
-        if !matches!(self.focus, Focus::Pane | Focus::Composer | Focus::Tabs) {
+        if !matches!(self.focus, Focus::Pane | Focus::Tabs) {
             return;
         }
         let Some(t) = self.model.terminals.get(&address) else { return };
@@ -2339,13 +2058,10 @@ impl App {
 
     // ---- timers ----------------------------------------------------------
 
-    /// Low-frequency work that doesn't depend on a clock:
+    /// Low-frequency work:
     /// 1. Expire transient notice / toast by wall-clock.
-    /// 2. Re-read the shown chat's transcript, which grows as the agent works
-    ///    without any core event to wake the loop. This is pure file I/O and
-    ///    needs no core connection.
-    /// 3. Label updates (mark seen, write where) that happen in O(#visible)
-    ///    with no disk IO.
+    /// 2. Reconcile newly arrived/exited terminals and label updates (`herdr.seen`,
+    ///    `where`) only when workspace or terminal state changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         self.remember_panel();
@@ -2367,30 +2083,34 @@ impl App {
             self.toast = None;
             changed = true;
         }
-        // The shown chat's transcript: re-read its tail on a clock, so a turn
-        // that only writes its file still appears. `chat_blocks` is cheap when
-        // nothing grew (it returns the cached blocks), so this is not the old
-        // 700ms full re-wrap. This needs no core connection: the file and the
-        // terminal's screen are read directly.
-        if self.right_side() == RightSide::Chat && self.last_chat.elapsed() > Duration::from_millis(700) {
-            self.last_chat = Instant::now();
-            if let Some(address) = self.focused_address() {
-                let before = self.chats.get(&address).map(|t| t.len).unwrap_or(0);
-                self.chat_blocks(&address);
-                if self.chats.get(&address).map(|t| t.len).unwrap_or(0) != before {
-                    changed = true;
-                }
-            }
-        }
         if self.core.is_none() {
             return changed;
         }
-        // Pure in-memory side effects — no file I/O, no network.
-        self.adopt_new_terminals();
-        self.prune_dead_panes();
+        if self.reconcile_dirty {
+            self.reconcile_dirty = false;
+            self.adopt_new_terminals();
+            self.prune_dead_panes();
+            self.write_where();
+        }
         self.mark_seen();
-        self.write_where();
         changed
+    }
+
+    /// How long the main loop may sleep before waking for a notice or toast
+    /// expiry. None when nothing time-bounded is active.
+    pub(crate) fn next_timeout(&self) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        if self.notice.is_some() {
+            let left = self
+                .notice_at
+                .map_or(Duration::from_secs(8), |at| Duration::from_secs(8).saturating_sub(at.elapsed()));
+            soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
+        }
+        if let Some(toast) = &self.toast {
+            let left = Duration::from_millis(toast.until.saturating_sub(now_ms()));
+            soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
+        }
+        soonest
     }
 
     pub fn quitting(&self) -> bool {
@@ -2415,21 +2135,33 @@ impl App {
     // ---- saving ----------------------------------------------------------
 
     /// Beside the core's state, one file per session (what `hc` calls it).
-    fn saved_path() -> Option<std::path::PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map_or_else(|| std::path::PathBuf::from(home).join(".local/state"), Into::into);
-        let session = std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into());
+    fn saved_path_in(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<std::path::PathBuf> {
+        let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let state = match var("XDG_STATE_HOME") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => std::path::PathBuf::from(var("HOME")?).join(".local/state"),
+        };
+        let session = var("HC_SESSION")
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".into());
         Some(state.join("hctui").join(format!("{session}.json")))
     }
 
+    fn saved_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.state_path {
+            return Some(path.clone());
+        }
+        Self::saved_path_in(&std::env::vars_os().collect::<Vec<_>>())
+    }
+
     fn load_saved(&self) -> Option<Saved> {
-        let path = Self::saved_path()?;
+        let path = self.saved_path()?;
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
     pub fn save(&self) {
-        let Some(path) = Self::saved_path() else {
+        let Some(path) = self.saved_path() else {
             return;
         };
         if let Some(dir) = path.parent() {
@@ -2489,38 +2221,13 @@ impl Prompt {
     }
 }
 
-/// Where byte `at` of `text` sits when wrapped at `width`: (column, row).
-/// Wide characters (CJK, emoji, …) occupy two columns, so the cursor is
-/// placed where the next character actually draws, not just after the byte.
-pub fn cursor_in(text: &str, at: usize, width: u16) -> (u16, u16) {
-    let width = width.max(1) as usize;
-    // `at` is a byte offset; snap it back to a character boundary so a
-    // mis-set cursor never slices through a multi-byte character.
-    let at = (0..=at.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-    let (mut row, mut col) = (0usize, 0usize);
-    for ch in text[..at].chars() {
-        if ch == '\n' {
-            row += 1;
-            col = 0;
-            continue;
-        }
-        let w = ch.width().unwrap_or(0);
-        if col + w > width {
-            row += 1;
-            col = 0;
-        }
-        col += w;
-    }
-    (col as u16, row as u16)
-}
-
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The loop: draw, then wait for a terminal input event or a core message, or
-/// a short timeout so the chat's transcript can be re-read while the agent
-/// works. The timeout is the transcript's own cadence, not a busy poll.
+/// The loop: draw, then block until a terminal input event, a core message, or
+/// the next transient notice/toast expiry. Coalesces bursts with a bounded drain
+/// budget so continuous heavy terminal output never starves rendering or input.
 pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<()> {
     app.start();
     let mut terminal = ratatui::init();
@@ -2536,20 +2243,33 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
             terminal.draw(|f| crate::ui::draw(f, &mut app))?;
             dirty = false;
         }
-        // Block for the next message — a terminal input event or a core
-        // message. A short timeout wakes the loop even when nothing happened,
-        // so `tick` can re-read the shown chat's transcript as the agent
-        // writes it (the file grows without any core event).
-        let msg = rx.recv_timeout(Duration::from_millis(150));
-        match msg {
-            Ok(msg) => dirty |= app.message(msg),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        // Drain any messages that arrived while handling the last one, so a
-        // burst never waits for the next wakeup.
-        while let Ok(msg) = rx.try_recv() {
+        let received = match app.next_timeout() {
+            Some(wait) => match rx.recv_timeout(wait.max(Duration::from_millis(50))) {
+                Ok(msg) => Some(msg),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(msg) => Some(msg),
+                Err(_) => break,
+            },
+        };
+        if let Some(msg) = received {
             dirty |= app.message(msg);
+        }
+        // Drain queued messages to coalesce bursts into one frame, bounded by
+        // wall time (~8ms) and count so a continuous flood of PTY output never
+        // starves drawing.
+        let batch_start = Instant::now();
+        let mut drained = 0usize;
+        while drained < 256 && batch_start.elapsed() < Duration::from_millis(8) {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    dirty |= app.message(msg);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
         }
         dirty |= app.tick();
     }
@@ -2570,22 +2290,6 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_composer_wraps_and_reports_its_cursor() {
-        assert_eq!(cursor_in("hello world", 11, 20), (11, 0));
-        assert_eq!(cursor_in("hello world", 11, 5), (1, 2), "a 5-column box wraps twice");
-        assert_eq!(cursor_in("a\nb", 3, 5), (1, 1), "a newline starts a row");
-    }
-
-    #[test]
-    fn a_wide_character_counts_two_columns_for_the_cursor() {
-        // 你 is two columns wide; the cursor after it sits at column 2, not 1.
-        assert_eq!(cursor_in("你", "你".len(), 20), (2, 0));
-        assert_eq!(cursor_in("a你", "a你".len(), 20), (3, 0));
-        // A wide character that cannot fit on the row wraps to the next.
-        assert_eq!(cursor_in("a你", "a你".len(), 2), (2, 1));
-    }
 
     #[test]
     fn a_broken_settings_file_leaves_the_window_as_it_was() {
@@ -2682,333 +2386,17 @@ mod tests {
     }
 
     #[test]
-    fn prompt_and_composer_handle_multibyte_utf8_cursor_movement() {
+    fn prompt_handles_multibyte_utf8_cursor_movement() {
         let mut app = App::new();
-        app.focus = Focus::Composer;
-        for ch in "你好世界".chars() {
-            app.key(KeyEvent::new(KeyCode::Char(ch), crossterm::event::KeyModifiers::NONE), None);
-        }
-        assert_eq!(app.composer, "你好世界");
-        app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
-        app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
-        app.key(KeyEvent::new(KeyCode::Char('!'), crossterm::event::KeyModifiers::NONE), None);
-        assert_eq!(app.composer, "你好!世界");
-        app.key(KeyEvent::new(KeyCode::Home, crossterm::event::KeyModifiers::NONE), None);
-        app.key(KeyEvent::new(KeyCode::Delete, crossterm::event::KeyModifiers::NONE), None);
-        assert_eq!(app.composer, "好!世界");
-
         app.open_prompt("Rename", "中文标题", "hint", Ask::Rename(Rename::Tab("tb1".into())));
         app.key(KeyEvent::new(KeyCode::Left, crossterm::event::KeyModifiers::NONE), None);
         app.key(KeyEvent::new(KeyCode::Backspace, crossterm::event::KeyModifiers::NONE), None);
         assert_eq!(app.prompt.as_ref().unwrap().text, "中文题");
-    }
-
-    #[test]
-    fn chat_blocks_surfaces_terminal_screen_and_status_errors_after_prior_turns() {
-        let dir = std::env::temp_dir().join(format!("hctui-chat-err-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rollout.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"earlier answer"}]}}}"#,
-                "\n",
-                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"Text","text":"你好"}]}}}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-
-        let mut app = App::new();
-        app.home = Some(dir.clone());
-        app.model.terminals.insert(
-            "t1p".into(),
-            Terminal {
-                address: "t1p".into(),
-                agent: "codex".into(),
-                state: "error".into(),
-                cwd: dir.to_string_lossy().into_owned(),
-                live: true,
-                status_ms: 1_700_000_000_000,
-                ..Default::default()
-            },
-        );
-        app.chats.insert("t1p".into(), Transcript::open(path.clone()));
-        let mut view = View::new("t1p", 100, 24);
-        view.screen.write(b"\r\n\xe2\x96\xa0 Missing environment variable: `SUPER_RELAY_KEY`.\r\n");
-        app.views.insert("t1p".into(), view);
-
-        let blocks = app.chat_blocks("t1p");
-        assert!(
-            blocks.iter().any(|b| matches!(b, ChatBlock::Error(m) if m.contains("SUPER_RELAY_KEY"))),
-            "screen error is surfaced even after earlier turns: {blocks:?}"
-        );
-
-        // If the transcript itself records the same error, do not duplicate it.
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(
-                    f,
-                    r#"{{"type":"event_msg","payload":{{"type":"error","message":"Missing environment variable: `SUPER_RELAY_KEY`."}}}}"#
-                )
-            })
-            .unwrap();
-        let blocks = app.chat_blocks("t1p");
-        let err_count = blocks.iter().filter(|b| matches!(b, ChatBlock::Error(_))).count();
-        assert_eq!(err_count, 1, "transcript error and screen error must not duplicate: {blocks:?}");
-
-        // Status message alone (without a screen error line) is also shown.
-        app.views.insert("t1p".into(), View::new("t1p", 100, 24));
-        app.model.terminals.get_mut("t1p").unwrap().state = "blocked".into();
-        app.model.terminals.get_mut("t1p").unwrap().message = "Permission required: run git push".into();
-        app.chats.get_mut("t1p").unwrap().blocks.pop();
-        let blocks = app.chat_blocks("t1p");
-        assert!(
-            blocks.iter().any(|b| matches!(b, ChatBlock::Error(m) if m.contains("Permission required"))),
-            "core status.msg is shown in chat mode: {blocks:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_surfaces_pending_confirmation_prompt_when_empty_and_after_prior_turns() {
-        let dir = std::env::temp_dir().join(format!("hctui-chat-prompt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mut app = App::new();
-        app.home = Some(dir.clone());
-        app.model.terminals.insert(
-            "t2p".into(),
-            Terminal {
-                address: "t2p".into(),
-                agent: "codex".into(),
-                state: "blocked".into(),
-                cwd: dir.to_string_lossy().into_owned(),
-                live: true,
-                ..Default::default()
-            },
-        );
-        let mut view = View::new("t2p", 100, 24);
-        view.screen.write(
-            b"Hooks need review\r\n> 1. Review hooks\r\n  2. Trust all and continue\r\nenter confirm \xc2\xb7 esc skip\r\n",
-        );
-        app.views.insert("t2p".into(), view);
-
-        // Brand-new codex with no rollout file yet: chat_missing surfaces the prompt instead of empty/no session.
-        assert!(app.chat_blocks("t2p").is_empty());
-        let missing = app.chat_missing("t2p").expect("missing reason");
-        assert!(
-            matches!(missing, chat::Missing::Prompt { ref what } if what.contains("Hooks need review") && what.contains("Trust all and continue")),
-            "empty chat surfaces pending confirmation prompt: {missing:?}"
-        );
-
-        // Even when a prior rollout exists in the same folder, chat_blocks appends ChatBlock::Prompt.
-        let path = dir.join("prior.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"Text","text":"codex"}]}}}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-        app.chats.insert("t2p".into(), Transcript::open(path));
-        let blocks = app.chat_blocks("t2p");
-        assert!(
-            blocks.iter().any(|b| matches!(b, ChatBlock::Prompt(p) if p.contains("Hooks need review"))),
-            "chat_blocks surfaces pending confirmation prompt after prior turns: {blocks:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_chat_render_is_keyed_by_transcript_length() {
-        let dir = std::env::temp_dir().join(format!("hctui-chat-len-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s.jsonl");
-        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
-
-        let mut app = App::new();
-        app.home = Some(dir.clone());
-        app.model.terminals.insert(
-            "t".into(),
-            Terminal {
-                address: "t".into(),
-                agent: "claude".into(),
-                state: "idle".into(),
-                cwd: dir.to_string_lossy().into_owned(),
-                live: true,
-                ..Default::default()
-            },
-        );
-        app.chats.insert("t".into(), Transcript::open(path.clone()));
-
-        let first = app.chat_blocks("t");
-        assert!(!first.is_empty(), "the first poll reads the line: {first:?}");
-        let len_after_first = app.chats.get("t").unwrap().len;
-        // A second call with nothing new appended must not add a block.
-        let second = app.chat_blocks("t");
-        assert_eq!(second, first, "an unchanged transcript returns the cached blocks");
-        assert_eq!(app.chats.get("t").unwrap().len, len_after_first, "no new lines means no re-read");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_failed_send_puts_the_text_back_in_the_composer() {
-        let mut app = App::new();
-        app.focus = Focus::Composer;
-        app.model.terminals.insert(
-            "t".into(),
-            Terminal { address: "t".into(), agent: "codex".into(), state: "blocked".into(), live: true, ..Default::default() },
-        );
-        app.ws.add_space(crate::workspace::Space::new(
-            "sp1",
-            "repo",
-            "/repo",
-            None,
-            crate::workspace::Tab::new(
-                "tb1",
-                "one",
-                crate::layout::Pane { id: "p1".into(), terminal: "t".into(), size: Default::default(), name: String::new() },
-            ),
-        ));
-        app.composer = "do the thing".into();
-        app.composer_at = app.composer.len();
-
-        // A refused send (blocked agent) holds the text and puts it back.
-        app.pending.insert(9, Pending::Send { address: "t".into(), text: "do the thing".into() });
-        app.reply(9, Err(RpcError { message: "t is blocked (permission)".into(), kind: Some("blocked".into()) }));
-        assert_eq!(app.composer, "do the thing", "a failed send restores the composer");
-        assert_eq!(app.composer_at, app.composer.len());
-        assert!(app.notice.as_deref().is_some_and(|n| n.contains("not sent")), "the notice says why: {:?}", app.notice);
-
-        // A successful send leaves it cleared (and does not resurrect it).
-        app.composer.clear();
-        app.composer_at = 0;
-        app.pending.insert(10, Pending::Send { address: "t".into(), text: "gone".into() });
-        app.reply(10, Ok(json!({"status": "working", "turn": 1})));
-        assert_eq!(app.composer, "", "a sent message stays cleared");
-    }
-
-    #[test]
-    fn the_tick_re_reads_the_shown_chats_transcript_without_a_core() {
-        let dir = std::env::temp_dir().join(format!("hctui-tick-chat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s.jsonl");
-        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
-
-        let mut app = App::new();
-        app.home = Some(dir.clone());
-        app.model.terminals.insert(
-            "t".into(),
-            Terminal {
-                address: "t".into(),
-                agent: "claude".into(),
-                state: "idle".into(),
-                cwd: dir.to_string_lossy().into_owned(),
-                live: true,
-                ..Default::default()
-            },
-        );
-        // The terminal is the shown chat, so the transcript must be re-read.
-        app.ws.add_space(crate::workspace::Space::new(
-            "sp1",
-            "repo",
-            &dir.to_string_lossy(),
-            None,
-            crate::workspace::Tab::new(
-                "tb1",
-                "one",
-                crate::layout::Pane { id: "p1".into(), terminal: "t".into(), size: Default::default(), name: String::new() },
-            ),
-        ));
-        app.ws.active = Some("sp1".into());
-        app.sides.insert("t".into(), RightSide::Chat);
-        app.right = RightSide::Chat;
-        // Force the next tick past the 700ms gate.
-        app.last_chat = Instant::now() - Duration::from_secs(1);
-
-        // No core is connected: the transcript read must still happen.
-        assert!(app.core.is_none());
-        // First poll: read the seed, so a later append is what tick picks up.
-        let mut t = Transcript::open(path.clone());
-        t.poll();
-        app.chats.insert("t".into(), t);
-        assert_eq!(app.chats.get("t").unwrap().len, 1);
-
-        // The agent appends its answer while nothing else changes.
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "{{\"type\":\"assistant\",\"message\":{{\"content\":\"done\"}}}}")
-            })
-            .unwrap();
-
-        // tick re-reads the file even though there was no core message.
-        assert!(app.tick(), "the transcript grew, so tick reports a change");
-        assert_eq!(app.chats.get("t").unwrap().len, 2, "the appended answer was read");
-
-        // A second tick with nothing new is a no-op.
-        assert!(!app.tick(), "no growth, no change");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_chat_render_shows_new_lines_after_the_transcript_grows() {
-        let dir = std::env::temp_dir().join(format!("hctui-chat-render-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s.jsonl");
-        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
-
-        let mut app = App::new();
-        app.home = Some(dir.clone());
-        app.model.terminals.insert(
-            "t".into(),
-            Terminal {
-                address: "t".into(),
-                agent: "codex".into(),
-                state: "working".into(),
-                cwd: dir.to_string_lossy().into_owned(),
-                live: true,
-                ..Default::default()
-            },
-        );
-        app.chats.insert("t".into(), Transcript::open(path.clone()));
-
-        let t = crate::theme::GRAPHITE;
-        let first = app.chat_render("t", 40, &t);
-        let text = |lines: &[ratatui::text::Line]| {
-            lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
-        };
-        assert!(text(&first).contains("hi"), "the seed line renders: {}", text(&first));
-
-        // The agent writes its answer; the render must pick it up on the next
-        // call (this is what a frame after tick sees).
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "{{\"type\":\"assistant\",\"message\":{{\"content\":\"done\"}}}}")
-            })
-            .unwrap();
-        let second = app.chat_render("t", 40, &t);
-        assert!(text(&second).contains("done"), "the new answer renders after growth: {}", text(&second));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        app.key(KeyEvent::new(KeyCode::Home, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Delete, crossterm::event::KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().unwrap().text, "文题");
+        app.key(KeyEvent::new(KeyCode::End, crossterm::event::KeyModifiers::NONE), None);
+        app.key(KeyEvent::new(KeyCode::Char('!'), crossterm::event::KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().unwrap().text, "文题!");
     }
 }

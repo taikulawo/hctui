@@ -194,8 +194,6 @@ pub const DEFAULT_KEYS: &str = r#"{
     "ctrl-p": "app.palette",
     "ctrl-k": "app.picker",
     "ctrl-n": "pane.split:right",
-    "ctrl-t": "terminal.side_terminal",
-    "ctrl-e": "terminal.side_chat",
     "ctrl-b": "layout.focus_sidebar",
     "ctrl-shift-t": "tab.new",
     "ctrl-shift-w": "tab.close",

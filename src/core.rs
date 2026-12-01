@@ -194,6 +194,21 @@ fn write_loop(mut to_core: std::process::ChildStdin, rx: Receiver<Out>) {
         if to_core.write_all(&bytes).is_err() {
             return;
         }
+        // Coalesce back-to-back frames (e.g. bursts of CREDIT frames) before
+        // flushing so we avoid redundant flush syscalls.
+        while let Ok(next) = rx.try_recv() {
+            match next {
+                Out::Bytes(more) => {
+                    if to_core.write_all(&more).is_err() {
+                        return;
+                    }
+                }
+                Out::Shut => {
+                    let _ = to_core.flush();
+                    return;
+                }
+            }
+        }
         let _ = to_core.flush();
     }
 }

@@ -29,8 +29,8 @@ herdr-core, discussed there.
 - Every action reports what was observed: the core's word for a terminal's
   status, the core's answer to a call. Never infer.
 - Keys go to the program first; only the app's own chords are taken
-  (ctrl+t/e/b/k/n/q and ?), and the composer takes text. A chord that steals a
-  key a shell or an editor wants is a bug.
+  (ctrl+p/b/k/n/q and ?). A chord that steals a key a shell or an editor
+  wants is a bug.
 - Machines are the core's (`hc machine add`), never configured here. A
   terminal on one is addressed `machine/t7`; its folder is its own space,
   never the same path here. The sidebar groups spaces under a header per

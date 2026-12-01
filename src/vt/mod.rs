@@ -418,9 +418,9 @@ impl Terminal {
     /// A row's text, in grid coordinates: 0 is the live screen's top row,
     /// negative rows are history. Wide characters count once.
     pub fn row_text(&self, line: i32) -> Option<String> {
+        let history = self.term.grid().history_size() as i32;
         let screen = self.term.screen_lines() as i32;
-        let offset = self.term.grid().display_offset() as i32;
-        if line < -offset || line >= screen - offset {
+        if line < -history || line >= screen {
             return None;
         }
         let row = &self.term.grid()[Line(line)];
@@ -439,36 +439,69 @@ impl Terminal {
     }
 
     /// Every occurrence of `needle` in the visible screen and the history
-    /// above it, as a match per line. Case folding is ASCII's, which is
-    /// enough for commands and paths.
+    /// above it, as a match per line. Case folding is Unicode lowercase, with
+    /// an allocation-free fast path for ASCII characters.
     pub fn find(&self, needle: &str) -> Vec<Match> {
         if needle.is_empty() {
             return Vec::new();
         }
         let lower: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle_len = lower.len();
+        let first_needle = lower[0];
         let mut out = Vec::new();
-        let history = self.term.grid().history_size() as i32;
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let history = grid.history_size() as i32;
         let screen = self.term.screen_lines() as i32;
+        let mut folded: Vec<char> = Vec::with_capacity(cols);
+        let mut owner: Vec<u16> = Vec::with_capacity(cols);
         for line in -history..screen {
-            let Some(text) = self.row_text(line) else { continue };
-            // Fold each cell, remembering which cell every folded char came
-            // from, so a match maps back to the cells it covers.
-            let mut folded: Vec<char> = Vec::new();
-            let mut owner: Vec<usize> = Vec::new();
-            let cells: Vec<char> = text.chars().collect();
-            for (i, c) in cells.iter().enumerate() {
-                for low in c.to_lowercase() {
-                    folded.push(low);
-                    owner.push(i);
+            let row = &grid[Line(line)];
+            folded.clear();
+            owner.clear();
+            let mut visual_col = 0u16;
+            for column in 0..cols {
+                let cell = &row[Column(column)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN) {
+                    continue;
                 }
+                let c = cell.c;
+                if c.is_ascii() {
+                    folded.push(c.to_ascii_lowercase());
+                    owner.push(visual_col);
+                } else {
+                    for low in c.to_lowercase() {
+                        folded.push(low);
+                        owner.push(visual_col);
+                    }
+                }
+                if let Some(extra) = cell.zerowidth() {
+                    for &ec in extra {
+                        if ec.is_ascii() {
+                            folded.push(ec.to_ascii_lowercase());
+                            owner.push(visual_col);
+                        } else {
+                            for low in ec.to_lowercase() {
+                                folded.push(low);
+                                owner.push(visual_col);
+                            }
+                        }
+                    }
+                }
+                visual_col += 1;
+            }
+            // Trim trailing spaces so matching matches `row_text` semantics.
+            while folded.last() == Some(&' ') {
+                folded.pop();
+                owner.pop();
             }
             let mut at = 0;
-            while at + lower.len() <= folded.len() {
-                if folded[at..at + lower.len()] == lower[..] {
+            while at + needle_len <= folded.len() {
+                if folded[at] == first_needle && folded[at..at + needle_len] == lower[..] {
                     let first = owner[at];
-                    let last = owner[at + lower.len() - 1];
-                    out.push(Match { line, col: first as u16, len: (last - first + 1) as u16 });
-                    at += lower.len().max(1);
+                    let last = owner[at + needle_len - 1];
+                    out.push(Match { line, col: first, len: last - first + 1 });
+                    at += needle_len;
                 } else {
                     at += 1;
                 }
@@ -545,9 +578,17 @@ impl Terminal {
 
     /// Moves the viewport `delta` rows (negative is up, into history).
     pub fn scroll(&mut self, delta: i64) {
-        let delta = delta.clamp(-i64::from(i32::MAX), i64::from(i32::MAX)) as i32;
+        let history = self.term.grid().history_size() as i64;
         // A positive display offset shows older lines, so up is a positive delta here.
-        self.term.scroll_display(Scroll::Delta(-delta));
+        let step = delta.saturating_neg().clamp(-history, history) as i32;
+        if step != 0 {
+            self.term.scroll_display(Scroll::Delta(step));
+        }
+    }
+
+    /// Scrolls to the oldest line in scrollback history.
+    pub fn scroll_to_top(&mut self) {
+        self.term.scroll_display(Scroll::Top);
     }
 
     /// Scrolls back to the live screen.
@@ -630,6 +671,73 @@ impl Terminal {
         let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
         selection.update(end, Side::Right);
         Some(selection)
+    }
+
+    /// Visits every visible cell of the screen without allocating a `Frame` or
+    /// per-cell `String`s. Used by the TUI renderer to draw directly into the
+    /// ratatui buffer with zero heap allocations on the common path.
+    pub fn visit_frame(
+        &mut self,
+        mut draw_cell: impl FnMut(u16, u16, char, Option<&str>, Rgb, Rgb, CellAttrs),
+    ) -> FrameMeta {
+        self.end_stale_sync();
+        let (cols, rows) = self.size();
+        let colors = self.term.colors();
+        let default_fg = colors[NamedColor::Foreground].map_or(self.default_fg, to_rgb);
+        let default_bg = colors[NamedColor::Background].map_or(self.default_bg, to_rgb);
+        let content = self.term.renderable_content();
+        let offset = content.display_offset as i32;
+        let mut cursor = None;
+        if content.cursor.shape != CursorShape::Hidden {
+            let x = content.cursor.point.column.0 as i32;
+            let y = content.cursor.point.line.0 + offset;
+            if x >= 0 && y >= 0 && x < i32::from(cols) && y < i32::from(rows) {
+                cursor = Some((x as u16, y as u16));
+            }
+        }
+        let mut combined = String::new();
+        for indexed in content.display_iter {
+            let x = indexed.point.column.0 as u16;
+            let y_i32 = indexed.point.line.0 + offset;
+            if x >= cols || y_i32 < 0 || y_i32 >= i32::from(rows) {
+                continue;
+            }
+            let y = y_i32 as u16;
+            let cell = indexed.cell;
+            let flags = cell.flags;
+            let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
+            let hidden = flags.contains(Flags::HIDDEN);
+            let bg = match cell.bg {
+                AnsiColor::Named(NamedColor::Background) => default_bg,
+                other => resolve_fast(other, colors, default_fg, default_bg, false).unwrap_or(default_bg),
+            };
+            let fg = if hidden {
+                bg
+            } else {
+                match cell.fg {
+                    AnsiColor::Named(NamedColor::Foreground) => default_fg,
+                    other => resolve_fast(other, colors, default_fg, default_bg, true).unwrap_or(default_fg),
+                }
+            };
+            let attrs = CellAttrs {
+                bold: flags.contains(Flags::BOLD),
+                italic: flags.contains(Flags::ITALIC),
+                underline: flags.intersects(Flags::ALL_UNDERLINES),
+                strikethrough: flags.contains(Flags::STRIKEOUT),
+                inverse: flags.contains(Flags::INVERSE) ^ selected,
+            };
+            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) || hidden {
+                draw_cell(x, y, ' ', None, fg, bg, attrs);
+            } else if let Some(extra) = cell.zerowidth() {
+                combined.clear();
+                combined.push(cell.c);
+                combined.extend(extra);
+                draw_cell(x, y, cell.c, Some(combined.as_str()), fg, bg, attrs);
+            } else {
+                draw_cell(x, y, cell.c, None, fg, bg, attrs);
+            }
+        }
+        FrameMeta { cols, rows, default_fg, default_bg, cursor }
     }
 
     /// The screen as cells with their styles.
@@ -884,6 +992,70 @@ fn read_cell(cell: &TermCell, colors: &Colors, palette: &[Rgb; 256], default_fg:
         inverse: flags.contains(Flags::INVERSE),
         invisible: flags.contains(Flags::HIDDEN),
         wide: flags.contains(Flags::WIDE_CHAR),
+    }
+}
+
+/// Lightweight style flags passed to [`Terminal::visit_frame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellAttrs {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub inverse: bool,
+}
+
+/// Frame dimensions, default colors and cursor returned by [`Terminal::visit_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub cols: u16,
+    pub rows: u16,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor: Option<(u16, u16)>,
+}
+
+/// Direct color resolution without materializing a 256-entry palette array.
+#[inline]
+fn resolve_fast(
+    color: AnsiColor,
+    colors: &Colors,
+    default_fg: Rgb,
+    default_bg: Rgb,
+    foreground: bool,
+) -> Option<Rgb> {
+    match color {
+        AnsiColor::Spec(rgb) => Some(to_rgb(rgb)),
+        AnsiColor::Indexed(index) => {
+            let index = usize::from(index);
+            Some(colors[index].map_or_else(|| default_palette(index), to_rgb))
+        }
+        AnsiColor::Named(named) => match named {
+            NamedColor::Foreground => (!foreground).then_some(default_fg),
+            NamedColor::Background => foreground.then_some(default_bg),
+            NamedColor::Cursor => Some(colors[named].map_or(default_fg, to_rgb)),
+            NamedColor::BrightForeground => Some(colors[15].map_or_else(|| default_palette(15), to_rgb)),
+            NamedColor::DimForeground => Some(dim(colors[NamedColor::Foreground].map_or(default_fg, to_rgb))),
+            NamedColor::DimBlack
+            | NamedColor::DimRed
+            | NamedColor::DimGreen
+            | NamedColor::DimYellow
+            | NamedColor::DimBlue
+            | NamedColor::DimMagenta
+            | NamedColor::DimCyan
+            | NamedColor::DimWhite => {
+                let base = named as usize - NamedColor::DimBlack as usize;
+                Some(colors[named].map_or_else(|| dim(colors[base].map_or_else(|| default_palette(base), to_rgb)), to_rgb))
+            }
+            other => {
+                let index = other as usize;
+                if index < 16 {
+                    Some(colors[index].map_or_else(|| default_palette(index), to_rgb))
+                } else {
+                    Some(default_fg)
+                }
+            }
+        },
     }
 }
 

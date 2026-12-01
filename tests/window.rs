@@ -5,7 +5,7 @@ mod common;
 
 use common::{Session, Window, agent_line, marker};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use hctui::app::{Focus, RightSide};
+use hctui::app::Focus;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -64,7 +64,6 @@ fn a_typed_key_reaches_the_program() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.contains_key(&address));
-    window.chord(KeyCode::Char('t'), CTRL);
     window.type_text("hi there");
     session.wait_text(&address, "hi there");
 }
@@ -79,7 +78,6 @@ fn a_control_chord_reaches_the_program() {
     session.wait_live(&address);
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.contains_key(&address));
-    window.chord(KeyCode::Char('t'), CTRL);
     // ctrl+a is 0x01; the shell echoes it as ^A and the program prints it.
     window.press(KeyCode::Char('a'), CTRL);
     window.press(KeyCode::Enter, NONE);
@@ -99,9 +97,8 @@ fn the_sidebar_chord_is_not_sent_to_the_program() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane", |w| w.app.views.contains_key(&address));
-    window.chord(KeyCode::Char('t'), CTRL);
     window.chord(KeyCode::Char('b'), CTRL);
-    assert_eq!(window.focus(), Focus::Agents, "ctrl+b is the app's");
+    assert_eq!(window.focus(), Focus::Sidebar, "ctrl+b focuses the sidebar");
     // The program saw nothing of it: its screen still ends at `ready`.
     std::thread::sleep(std::time::Duration::from_millis(300));
     let text = session.text(&address);
@@ -150,33 +147,6 @@ fn the_quit_button_and_ctrl_q_both_leave_with_the_programs_running() {
     // What it leaves behind is the core's: the program keeps running.
     session.wait_live(&address);
     assert!(session.text(&address).contains("stays"));
-}
-
-#[test]
-fn the_composer_shows_a_cursor_even_when_it_is_empty() {
-    let session = Session::new();
-    session.run_showing(&["sh", "-c", &marker("x")], "x");
-    let mut window = Window::open(&session);
-    window.until("the terminal", |w| w.screen().contains("x"));
-    // In the pane, the terminal's own cursor is the one that shows.
-    window.chord(KeyCode::Char('e'), CTRL);
-    assert!(window.app.composer_has_cursor(), "the chat composer took the keys");
-    assert!(window.app.composer.is_empty());
-    // A typed message keeps the cursor after it.
-    window.type_text("hi");
-    assert_eq!(window.app.composer_lines(40).1, (2, 0));
-}
-
-#[test]
-fn ctrl_q_quits_from_the_composer_too() {
-    let session = Session::new();
-    session.run_showing(&["sh", "-c", &marker("x")], "x");
-    let mut window = Window::open(&session);
-    window.until("the terminal", |w| w.screen().contains("x"));
-    window.chord(KeyCode::Char('e'), CTRL);
-    assert_eq!(window.focus(), Focus::Composer);
-    window.chord(KeyCode::Char('q'), CTRL);
-    assert!(window.app.quitting(), "a typed ^Q still quits");
 }
 
 #[test]
@@ -316,23 +286,6 @@ fn shift_wheel_walks_history_and_the_plain_wheel_goes_to_the_program() {
 }
 
 #[test]
-fn the_chat_side_has_a_composer_that_sends_to_the_agent() {
-    let session = Session::new();
-    let address = session.run(&["sh", "-c", "printf 'ready\\n'; cat"]);
-    session.wait_text(&address, "ready");
-    let mut window = Window::open(&session);
-    window.until("the pane", |w| w.app.views.contains_key(&address));
-    window.chord(KeyCode::Char('e'), CTRL);
-    assert_eq!(window.app.right_side(), RightSide::Chat);
-    assert_eq!(window.focus(), Focus::Composer);
-    window.type_text("hello agent");
-    window.chord(KeyCode::Enter, NONE);
-    // The core pastes and submits; `cat` echoes it back on the screen.
-    session.wait_text(&address, "hello agent");
-    assert!(window.app.composer.is_empty(), "the composer clears after sending");
-}
-
-#[test]
 fn a_program_that_takes_the_mouse_gets_the_click() {
     let session = Session::new();
     // Ask for the mouse (SGR), then print what a click decodes to.
@@ -344,7 +297,6 @@ fn a_program_that_takes_the_mouse_gets_the_click() {
     window.until("the pane to take the mouse", |w| {
         w.app.views.get(&address).is_some_and(hctui::term::View::takes_mouse)
     });
-    window.chord(KeyCode::Char('t'), CTRL);
     let pane =
         window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), pane.x + 1, pane.y);
@@ -624,7 +576,6 @@ fn a_send_binding_types_into_the_program() {
     session.wait_text(&address, "ready");
     let mut window = Window::open(&session);
     window.until("the pane attached", |w| w.app.views.get(&address).is_some_and(|v| v.channel.is_some()));
-    window.chord(KeyCode::Char('t'), CTRL);
     // `send:<text>` types text the key names, not a command.
     window.app.run_action(hctui::command::Action::new("__send").with("text", "typed by send"));
     window.pump();
@@ -973,111 +924,9 @@ fn a_keys_file_object_binding_runs_its_command() {
     window.until("the rename", |w| w.app.ws.space().map(|s| s.name.clone()) == Some("from the key".into()));
 }
 
-#[test]
-fn a_coding_agent_opens_as_its_chat_and_the_header_switches() {
-    let session = Session::new();
-    let address = session.run(&["sh", "-c", &agent_line("claude")]);
-    session.wait_live(&address);
-    let mut window = Window::open(&session);
-    window.until("the agent", |w| w.app.model.terminals.get(&address).is_some_and(|t| t.is_agent()));
-    // An agent opens on its chat, not its raw screen.
-    assert_eq!(window.app.right_side(), RightSide::Chat, "an agent opens as its chat");
-    window.draw();
-    let screen = window.screen();
-    assert!(screen.contains(" Chat "), "the header offers the switch: {screen}");
-    assert!(screen.contains(" Term "));
-    // The header's Term button shows the live terminal; Chat goes back.
-    let term = window
-        .app
-        .hits
-        .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::Terminal)
-        .map(|(_, r)| *r)
-        .expect("the Term button");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), term.x, term.y);
-    assert_eq!(window.app.right_side(), RightSide::Terminal, "the switch shows the terminal");
-    window.draw();
-    let chat = window
-        .app
-        .hits
-        .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::Chat)
-        .map(|(_, r)| *r)
-        .expect("the Chat button");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), chat.x, chat.y);
-    assert_eq!(window.app.right_side(), RightSide::Chat);
-}
-
-#[test]
-fn a_shell_opens_as_its_terminal() {
-    let session = Session::new();
-    let address = session.run_showing(&["sh", "-c", &marker("a shell")], "a shell");
-    let mut window = Window::open(&session);
-    window.until("the pane", |w| w.screen().contains("a shell"));
-    assert_eq!(window.app.right_side(), RightSide::Terminal, "a shell is not an agent");
-    let _ = address;
-}
-
-#[test]
-fn clicking_the_chat_box_puts_the_keys_in_it() {
-    let session = Session::new();
-    // `cat` echoes what it is given, so the screen proves where typing went.
-    let address = session.run(&["sh", "-c", "printf 'ready\\n'; cat"]);
-    session.wait_text(&address, "ready");
-    let mut window = Window::open(&session);
-    window.until("the pane", |w| w.app.views.contains_key(&address));
-    window.chord(KeyCode::Char('e'), CTRL);
-    window.draw();
-    // The box is a click target: a click on it takes the keys, and typing
-    // lands in the composer, not in the program.
-    let box_ = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Composer).map(|(_, r)| *r);
-    let box_ = box_.expect("the message box is a click target");
-    window.app.focus = Focus::Pane;
-    window.mouse(MouseEventKind::Down(MouseButton::Left), box_.x + 2, box_.y + 1);
-    assert_eq!(window.focus(), Focus::Composer, "the click took the keys");
-    window.type_text("hello");
-    assert_eq!(window.app.composer, "hello");
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(!session.text(&address).contains("hello"), "nothing went to the program");
-}
-
-#[test]
-fn the_chat_box_shows_a_caret_with_and_without_the_keys() {
-    let session = Session::new();
-    let address = session.run(&["sh", "-c", &agent_line("claude")]);
-    session.wait_live(&address);
-    let mut window = Window::open(&session);
-    window.until("the agent", |w| w.app.model.terminals.get(&address).is_some_and(|t| t.is_agent()));
-    window.draw();
-    // An agent opens on its chat with the box holding the keys: the
-    // terminal's own cursor is put where the next character goes, inside the
-    // box (a terminal draws that as the blinking caret).
-    assert_eq!(window.focus(), Focus::Composer);
-    let (x, y) = window.caret();
-    let box_ = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Composer).map(|(_, r)| *r).unwrap();
-    assert!(
-        x > box_.x && x < box_.right() && y > box_.y && y < box_.bottom(),
-        "the caret is inside the box: ({x}, {y}) in {box_:?}"
-    );
-    // Typing moves it along.
-    window.type_text("hi");
-    window.draw();
-    let (x2, _) = window.caret();
-    assert_eq!(x2, x + 2, "the caret follows the text");
-    // Without the keys, the box keeps its own dim mark, so typing never
-    // seems to go to the hidden program.
-    window.press(KeyCode::Esc, NONE);
-    window.draw();
-    assert_eq!(window.focus(), Focus::Pane);
-    assert!(!window.app.composer_has_cursor(), "the box does not claim the caret");
-    let screen = window.screen();
-    assert!(screen.contains('▏'), "the box still marks where typing goes: {screen}");
-}
-
 /// Every click target the window handles must be drawn somewhere: a handler
-/// with nothing to click is invisible wiring, which is how the composer once
-/// lost its caret and its click. This checks the default window's targets as
-/// the frame lays them out.
+/// with nothing to click is invisible wiring. This checks the default window's
+/// targets as the frame lays them out.
 #[test]
 fn every_main_click_target_is_drawn() {
     use hctui::app::Hit;
@@ -1085,14 +934,11 @@ fn every_main_click_target_is_drawn() {
     let address = session.run(&["sh", "-c", &agent_line("claude")]);
     session.wait_live(&address);
     let mut window = Window::open(&session);
-    window.until("the agent's chat", |w| w.focus() == Focus::Composer);
+    window.until("the agent's pane", |w| w.app.model.terminals.get(&address).is_some_and(|t| t.is_agent()));
     window.draw();
     let drawn: Vec<Hit> = window.app.hits.iter().map(|(h, _)| h.clone()).collect();
     let has = |name: &str| drawn.iter().any(|h| format!("{h:?}").starts_with(name));
     for target in [
-        "Composer",
-        "Chat",
-        "Terminal",
         "Pane(",
         "PaneHeader(",
         "SplitRight",
@@ -1109,9 +955,13 @@ fn every_main_click_target_is_drawn() {
         "Settings",
         "Help",
         "Quit",
+        "SidebarDivider",
     ] {
         assert!(has(target), "{target} is handled by a click but never drawn: {drawn:?}");
     }
+    let screen = window.screen();
+    assert!(!screen.contains(" Chat "), "no Chat toggle is drawn:\n{screen}");
+    assert!(!screen.contains(" Term "), "no Term toggle is drawn:\n{screen}");
 }
 
 #[test]
@@ -1299,7 +1149,6 @@ fn right_click_respects_herdr_right_click_label_and_shift_override() {
     window.until("the pane to take the mouse", |w| {
         w.app.views.get(&address).is_some_and(hctui::term::View::takes_mouse)
     });
-    window.chord(KeyCode::Char('t'), CTRL);
     let pane = window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
 
     // Default (no herdr.right-click=program): right-click opens Herdr's pane menu.
@@ -1330,45 +1179,6 @@ fn right_click_respects_herdr_right_click_label_and_shift_override() {
         modifiers: crossterm::event::KeyModifiers::SHIFT,
     });
     assert!(window.app.menu.is_some(), "Shift+right-click always opens Herdr menu");
-}
-
-#[test]
-fn chat_mode_shows_concrete_error_message_not_just_needs_you() {
-    let session = Session::new();
-    let repo = session.root.join("home").join("scratch-repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    // Seed a synthetic rollout file inside the test's isolated scratch root.
-    let rollout_dir = session.root.join("home").join(".codex/sessions/2026/12/01");
-    std::fs::create_dir_all(&rollout_dir).unwrap();
-    let rollout = rollout_dir.join("rollout-2026-12-01-test.jsonl");
-    std::fs::write(
-        &rollout,
-        format!(
-            concat!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{cwd:?}}}}}\n",
-                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"AgentMessage\",\"content\":[{{\"type\":\"Text\",\"text\":\"earlier reply\"}}]}}}}}}\n",
-                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"UserMessage\",\"content\":[{{\"type\":\"Text\",\"text\":\"hello\"}}]}}}}}}\n"
-            ),
-            cwd = repo.to_str().unwrap(),
-        ),
-    )
-    .unwrap();
-
-    let script = "printf '\\033]7501;state=error:app=codex\\033\\\\■ Missing environment variable: `SUPER_RELAY_KEY`.\\n'; cat";
-    let address = session.run(&["--cwd", repo.to_str().unwrap(), "sh", "-c", script]);
-    common::wait_until("agent reports error", || session.json(&["get", &address])["status"]["state"] == "error");
-
-    let mut window = Window::open(&session);
-    let _ = rollout;
-    window.until("chat draws the concrete error", |w| {
-        w.app.right_side() == RightSide::Chat && w.screen().contains("SUPER_RELAY_KEY")
-    });
-    let screen = window.screen();
-    assert!(screen.contains("Needs you"), "sidebar still marks it Needs you:\n{screen}");
-    assert!(
-        screen.contains("Missing environment variable") && screen.contains("SUPER_RELAY_KEY"),
-        "chat mode shows the concrete error message:\n{screen}"
-    );
 }
 
 #[test]
@@ -1521,51 +1331,4 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
         .join("\n");
     let claude_line = screen.lines().find(|l| l.contains("Claude Code")).expect("Claude Code row drawn");
     assert!(!claude_line.contains("not installed"), "Claude Code must not show 'not installed':\n{claude_line}");
-}
-
-#[test]
-fn new_codex_waiting_on_confirmation_shows_prompt_in_chat_and_opens_terminal_on_click() {
-    let session = Session::new();
-    let repo = session.root.join("home").join("fresh-repo");
-    std::fs::create_dir_all(&repo).unwrap();
-
-    // Newly created codex blocked on an interactive confirmation dialog, with
-    // no session rollout file created yet.
-    let script = concat!(
-        "printf '\\033]7501;state=blocked:app=codex\\033\\\\",
-        "Hooks need review\\n",
-        "Hooks will run shell commands from your workspace config.\\n\\n",
-        "> 1. Review hooks\\n",
-        "  2. Trust all and continue\\n",
-        "  3. Continue without trusting (hooks will not run)\\n\\n",
-        "enter confirm · esc skip\\n'; cat"
-    );
-    let address = session.run(&["--cwd", repo.to_str().unwrap(), "sh", "-c", script]);
-    common::wait_until("codex reports blocked", || session.json(&["get", &address])["status"]["state"] == "blocked");
-
-    let mut window = Window::open(&session);
-    window.until("chat draws the pending confirmation prompt", |w| {
-        w.app.right_side() == RightSide::Chat && w.screen().contains("Hooks need review")
-    });
-    let screen = window.screen();
-    assert!(
-        screen.contains("Pending confirmation"),
-        "chat explains a confirmation is waiting in terminal:\n{screen}"
-    );
-    assert!(screen.contains("Trust all and continue"), "confirmation options are visible in chat:\n{screen}");
-    assert!(screen.contains("Open Terminal (^T)"), "one-click switch button is drawn:\n{screen}");
-
-    // Clicking the in-chat Open Terminal button switches straight to Term mode.
-    let open_btn = window
-        .app
-        .hits
-        .iter()
-        .filter(|(h, _)| *h == hctui::app::Hit::Terminal)
-        .max_by_key(|(_, r)| r.y)
-        .map(|(_, r)| *r)
-        .expect("in-chat Open Terminal button hit");
-    assert!(open_btn.y > 2, "button is inside the chat body, not just the header: {open_btn:?}");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), open_btn.x + 2, open_btn.y);
-    assert_eq!(window.app.right_side(), RightSide::Terminal, "clicking the button switches to Terminal mode");
-    assert_eq!(window.app.focus, hctui::app::Focus::Pane, "focus goes to the terminal pane for immediate input");
 }

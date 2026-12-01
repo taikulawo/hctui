@@ -12,7 +12,7 @@
 //! a space: an agent whose pane was closed still reports, and the app's panel
 //! still lists it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::model::{Model, Terminal};
 use crate::workspace::{Space, Workspace};
@@ -79,6 +79,12 @@ pub enum Line {
         /// The last of its siblings: the tree draws └ rather than ├.
         last: bool,
         pinned: bool,
+        /// Number of live descendants under this agent (precomputed for fold badge).
+        descendants: usize,
+        /// Highest urgency rank among live descendants (for folded badge tint).
+        descendant_priority: u8,
+        /// The label of the space holding this agent, if any.
+        space_label: Option<String>,
     },
 }
 
@@ -123,40 +129,67 @@ fn section_status(rank: u8) -> Option<&'static str> {
     }
 }
 
-/// Every live agent, and the space it is in (None when no space holds it).
-fn top_level<'a>(model: &'a Model, ws: &'a Workspace) -> Vec<(&'a Terminal, Option<&'a Space>)> {
-    let mut agents: Vec<&Terminal> = model.terminals.values().filter(|t| t.is_agent() && t.live).collect();
-    agents.sort_by_key(|t| t.address.clone());
-    agents.into_iter().map(|t| (t, ws.space_of_address(&t.address))).collect()
-}
+/// Precomputed parent -> live children index (already in sorted address order
+/// because `model.terminals` is a `BTreeMap`).
+type ChildrenMap<'a> = HashMap<&'a str, Vec<&'a Terminal>>;
 
-/// A parent's urgency: its own, or its most urgent sub-agent's.
-fn urgency(model: &Model, t: &Terminal) -> u8 {
-    model.children(&t.address).iter().map(|(k, _)| k.kid_priority()).fold(t.priority(), u8::max)
-}
-
-/// The live sub-agents of `parent`, by address.
-fn kids<'a>(model: &'a Model, parent: &str) -> Vec<&'a Terminal> {
-    let mut out: Vec<&'a Terminal> =
-        model.terminals.values().filter(|t| t.live && t.parent.as_deref() == Some(parent)).collect();
-    out.sort_by_key(|t| t.address.clone());
-    out
+/// Recursively computes `(descendant_count, max_kid_priority)` for `addr`,
+/// marking every descendant in `nested` and caching results in `stats`.
+fn compute_descendants<'a>(
+    addr: &'a str,
+    children: &ChildrenMap<'a>,
+    nested: &mut HashSet<&'a str>,
+    stats: &mut HashMap<&'a str, (usize, u8)>,
+    visiting: &mut HashSet<&'a str>,
+) -> (usize, u8) {
+    if let Some(&cached) = stats.get(addr) {
+        return cached;
+    }
+    if !visiting.insert(addr) {
+        return (0, 0);
+    }
+    let mut count = 0usize;
+    let mut max_prio = 0u8;
+    if let Some(kids) = children.get(addr) {
+        for kid in kids {
+            nested.insert(kid.address.as_str());
+            let (sub_count, sub_prio) = compute_descendants(&kid.address, children, nested, stats, visiting);
+            count += 1 + sub_count;
+            max_prio = max_prio.max(kid.kid_priority()).max(sub_prio);
+        }
+    }
+    visiting.remove(addr);
+    stats.insert(addr, (count, max_prio));
+    (count, max_prio)
 }
 
 /// Pushes an agent's tree under its row, unless it is folded away.
-fn push_tree(lines: &mut Vec<Line>, model: &Model, agent: &Terminal, depth: usize, folded: &BTreeSet<String>) {
+#[allow(clippy::too_many_arguments)]
+fn push_tree<'a>(
+    lines: &mut Vec<Line>,
+    children: &ChildrenMap<'a>,
+    stats: &HashMap<&'a str, (usize, u8)>,
+    space_of: &HashMap<&'a str, &'a Space>,
+    agent: &'a Terminal,
+    depth: usize,
+    folded: &BTreeSet<String>,
+) {
     if folded.contains(&agent.address) {
         return;
     }
-    let children = kids(model, &agent.address);
-    for (i, kid) in children.iter().enumerate() {
+    let Some(kids) = children.get(agent.address.as_str()) else { return };
+    for (i, kid) in kids.iter().enumerate() {
+        let (descendants, descendant_priority) = stats.get(kid.address.as_str()).copied().unwrap_or((0, 0));
         lines.push(Line::Agent {
             address: kid.address.clone(),
             depth,
-            last: i + 1 == children.len(),
+            last: i + 1 == kids.len(),
             pinned: kid.pinned(),
+            descendants,
+            descendant_priority,
+            space_label: space_of.get(kid.address.as_str()).map(|s| s.label()),
         });
-        push_tree(lines, model, kid, depth + 1, folded);
+        push_tree(lines, children, stats, space_of, kid, depth + 1, folded);
     }
 }
 
@@ -172,42 +205,90 @@ pub fn build(
     folded: &BTreeSet<String>,
     folded_agents: &BTreeSet<String>,
 ) -> List {
-    let top = top_level(model, ws);
+    // O(S) map of terminal address -> space, with zero String allocations.
+    let mut space_of: HashMap<&str, &Space> = HashMap::new();
+    for space in &ws.spaces {
+        for tab in &space.tabs {
+            tab.root.for_each_terminal(&mut |addr| {
+                space_of.entry(addr).or_insert(space);
+            });
+        }
+    }
+
+    // Single O(N) pass over `model.terminals` (already sorted by address):
+    // collect live agents and build parent -> children adjacency list.
+    let mut children: ChildrenMap = HashMap::new();
+    let mut top: Vec<Placed> = Vec::new();
+    for t in model.terminals.values() {
+        if !t.live {
+            continue;
+        }
+        if let Some(parent) = t.parent.as_deref() {
+            children.entry(parent).or_default().push(t);
+        }
+        if t.is_agent() {
+            top.push((t, space_of.get(t.address.as_str()).copied()));
+        }
+    }
+
+    // Precompute descendants & max urgency once in O(N).
+    let mut nested: HashSet<&str> = HashSet::new();
+    let mut stats: HashMap<&str, (usize, u8)> = HashMap::with_capacity(top.len());
+    let mut visiting: HashSet<&str> = HashSet::new();
+    for &(t, _) in &top {
+        compute_descendants(&t.address, &children, &mut nested, &mut stats, &mut visiting);
+    }
+    let urgency_of = |t: &Terminal| -> u8 {
+        let kid_prio = stats.get(t.address.as_str()).map_or(0, |&(_, p)| p);
+        t.priority().max(kid_prio)
+    };
+
     // A sub-agent drawn in a parent's tree gets no row of its own, unless pinned.
-    let nested: BTreeSet<String> =
-        top.iter().flat_map(|(t, _)| model.children(&t.address).into_iter().map(|(k, _)| k.address.clone())).collect();
-    let mut base: Vec<Placed> = top.into_iter().filter(|(t, _)| t.pinned() || !nested.contains(&t.address)).collect();
+    let mut base: Vec<Placed> =
+        top.into_iter().filter(|(t, _)| t.pinned() || !nested.contains(t.address.as_str())).collect();
     base.sort_by_key(|(t, _)| {
-        (!t.pinned(), std::cmp::Reverse(urgency(model, t)), std::cmp::Reverse(t.status_ms.max(t.created_ms)))
+        (!t.pinned(), std::cmp::Reverse(urgency_of(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms)))
     });
     let order: Vec<String> = base.iter().map(|(t, _)| t.address.clone()).collect();
     let (pinned, rest): (Vec<Placed>, Vec<Placed>) = base.into_iter().partition(|(t, _)| t.pinned());
 
     let mut lines = Vec::new();
-    let group =
-        |lines: &mut Vec<Line>, key: String, label: String, status: Option<&'static str>, members: &[Placed]| {
-            if members.is_empty() {
-                return;
-            }
-            let is_folded = folded.contains(&key);
-            lines.push(Line::Header { key: key.clone(), label, count: members.len(), status, folded: is_folded });
-            if is_folded {
-                return;
-            }
-            for (t, _) in members {
-                lines.push(Line::Agent { address: t.address.clone(), depth: 0, last: false, pinned: t.pinned() });
-                push_tree(lines, model, t, 1, folded_agents);
-            }
-        };
+    let group = |lines: &mut Vec<Line>,
+                 key: String,
+                 label: String,
+                 status: Option<&'static str>,
+                 members: &[Placed]| {
+        if members.is_empty() {
+            return;
+        }
+        let is_folded = folded.contains(&key);
+        lines.push(Line::Header { key: key.clone(), label, count: members.len(), status, folded: is_folded });
+        if is_folded {
+            return;
+        }
+        for &(t, space) in members {
+            let (descendants, descendant_priority) = stats.get(t.address.as_str()).copied().unwrap_or((0, 0));
+            lines.push(Line::Agent {
+                address: t.address.clone(),
+                depth: 0,
+                last: false,
+                pinned: t.pinned(),
+                descendants,
+                descendant_priority,
+                space_label: space.map(Space::label),
+            });
+            push_tree(lines, &children, &stats, &space_of, t, 1, folded_agents);
+        }
+    };
 
     group(&mut lines, "pinned".into(), "Pinned".into(), None, &pinned);
     match sort {
         Sort::Priority => {
             // Buckets 4..1; a rank of 0 (no word) falls into idle, as the app does.
             let mut sections: [Vec<Placed>; 5] = Default::default();
-            for (t, space) in &rest {
-                let rank = urgency(model, t).clamp(1, 4) as usize;
-                sections[rank].push((*t, *space));
+            for &(t, space) in &rest {
+                let rank = urgency_of(t).clamp(1, 4) as usize;
+                sections[rank].push((t, space));
             }
             for rank in (1..=4).rev() {
                 group(
@@ -225,11 +306,11 @@ pub fn build(
             for space in &ws.spaces {
                 let members: Vec<Placed> =
                     rest.iter().copied().filter(|(_, s)| s.is_some_and(|s| s.id == space.id)).collect();
-                let status = members.iter().map(|(t, _)| urgency(model, t)).max().and_then(section_status);
+                let status = members.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
                 group(&mut lines, format!("sp-{}", space.id), space.label(), status, &members);
             }
             let loose: Vec<Placed> = rest.iter().copied().filter(|(_, s)| s.is_none()).collect();
-            let status = loose.iter().map(|(t, _)| urgency(model, t)).max().and_then(section_status);
+            let status = loose.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
             group(&mut lines, "sp-none".into(), "No space".into(), status, &loose);
         }
     }

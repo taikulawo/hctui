@@ -212,6 +212,8 @@ pub struct Machine {
     pub version: String,
     /// The target ssh reaches it at.
     pub target: String,
+    /// True when `target` is a custom `--via` command rather than an ssh target.
+    pub via: bool,
     /// A sandbox for a task, not one that stays.
     pub temporary: bool,
     /// False when its programs end at logout (null: unknown, or not applicable).
@@ -227,6 +229,7 @@ impl Machine {
             host: v["host"].as_str().unwrap_or_default().into(),
             version: v["version"].as_str().unwrap_or_default().into(),
             target: v["target"].as_str().unwrap_or_default().into(),
+            via: v["via"].as_bool().unwrap_or(false),
             temporary: v["temporary"].as_bool().unwrap_or(false),
             keeps_running_after_logout: v["keeps_running_after_logout"].as_bool(),
             why: v["why"].as_str().map(Into::into),
@@ -385,17 +388,47 @@ impl Model {
     /// A tab's most urgent agent status, across all its panes: blocked > done >
     /// working > idle, as the app's tab bar shows it. None when it has none.
     pub fn tab_status(&self, tab: &crate::workspace::Tab) -> Option<&'static str> {
-        tab.addresses()
-            .iter()
-            .filter_map(|a| self.terminals.get(a))
-            .filter(|t| t.is_agent() && t.live)
-            .map(Terminal::attention)
-            .max_by_key(|w| match *w {
-                "blocked" => 4,
-                "done" => 3,
-                "working" => 2,
-                _ => 1,
-            })
+        let mut best: Option<(&'static str, u8)> = None;
+        tab.root.for_each_terminal(&mut |a| {
+            if let Some(t) = self.terminals.get(a)
+                && t.is_agent()
+                && t.live
+            {
+                let word = t.attention();
+                let rank = match word {
+                    "blocked" => 4,
+                    "done" => 3,
+                    "working" => 2,
+                    _ => 1,
+                };
+                if best.is_none_or(|(_, r)| rank > r) {
+                    best = Some((word, rank));
+                }
+            }
+        });
+        best.map(|(w, _)| w)
+    }
+
+    /// Counts `(agents_in_workspace, blocked_agents_in_workspace)` without
+    /// allocating a `Vec`.
+    pub fn agent_counts(&self, ws: &Workspace) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut blocked = 0usize;
+        for space in &ws.spaces {
+            for tab in &space.tabs {
+                tab.root.for_each_terminal(&mut |a| {
+                    if let Some(t) = self.terminals.get(a)
+                        && t.is_agent()
+                    {
+                        total += 1;
+                        if t.attention() == "blocked" {
+                            blocked += 1;
+                        }
+                    }
+                });
+            }
+        }
+        (total, blocked)
     }
 
     /// A space's status: its most urgent agent across its tabs, or None when
@@ -442,9 +475,15 @@ impl Model {
     }
 }
 
+/// Cached `$HOME` so drawing and labels don't lock the process env mutex per call.
+pub(crate) fn home_dir() -> &'static str {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default()).as_str()
+}
+
 /// The last part of a folder, `~` for home.
 pub fn folder_name(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home_dir();
     if !home.is_empty() && path.trim_end_matches('/') == home.trim_end_matches('/') {
         return "~".into();
     }

@@ -29,6 +29,7 @@ impl App {
             "space.new" => {
                 let machine = action.str("machine").map(str::to_owned);
                 let name = action.str("name").unwrap_or_default().to_string();
+                let tab = action.str("tab").unwrap_or_default().to_string();
                 let folder = action.str("folder").unwrap_or_default().to_string();
                 // Given where it starts, it starts; without one, a person is
                 // asked for the folder, as the app's dialogs ask.
@@ -37,7 +38,7 @@ impl App {
                     return Ok(true);
                 }
                 let focus = action.bool("focus").unwrap_or(true);
-                let place = Place::NewSpace { name, folder: folder.clone(), machine: machine.clone(), focus };
+                let place = Place::NewSpace { name, tab, folder: folder.clone(), machine: machine.clone(), focus };
                 self.spawn_terminal(action.argv_task(), None, folder, machine, place)
             }
             "space.reopen" => {
@@ -57,6 +58,7 @@ impl App {
                     .or_else(|| self.recent_spaces.first().and_then(|(_, _, m)| m.clone()));
                 let place = Place::NewSpace {
                     name: String::new(),
+                    tab: String::new(),
                     folder: folder.clone(),
                     machine: machine.clone(),
                     focus: true,
@@ -76,7 +78,7 @@ impl App {
                 }
                 self.close_space(&id)
             }
-            "space.rename" => match action.str("name") {
+            "space.rename" => match action.args.get("name").and_then(Value::as_str) {
                 Some(name) => {
                     let id = self.target_space(action.str("id"))?;
                     self.rename_space(&id, name)
@@ -111,7 +113,7 @@ impl App {
                 let machine = self.ws.spaces[from].machine.clone();
                 let first = self.ws.spaces.iter().position(|s| s.machine == machine).unwrap_or(0);
                 let last = self.ws.spaces.iter().rposition(|s| s.machine == machine).unwrap_or(from);
-                let to = ((index.max(1) as usize) - 1).clamp(first, last);
+                let to = (first + (index.max(1) as usize) - 1).min(last);
                 let space = self.ws.spaces.remove(from);
                 self.ws.spaces.insert(to, space);
                 self.save_document(machine);
@@ -142,7 +144,11 @@ impl App {
             "tab.close" => {
                 let id = self.target_tab(action.str("id"))?;
                 if action.bool("confirmed") != Some(true) {
-                    let label = self.tab().map(|t| t.label(self.space().unwrap())).unwrap_or_default();
+                    let label = self
+                        .ws
+                        .space_of_tab(&id)
+                        .and_then(|s| s.tabs.iter().find(|t| t.id == id).map(|t| t.label(s)))
+                        .unwrap_or_default();
                     self.confirm(
                         &format!("Close the tab {label}?"),
                         "Every terminal in it ends.",
@@ -152,7 +158,7 @@ impl App {
                 }
                 self.close_tab(&id)
             }
-            "tab.rename" => match action.str("name") {
+            "tab.rename" => match action.args.get("name").and_then(Value::as_str) {
                 Some(name) => {
                     let id = self.target_tab(action.str("id"))?;
                     self.rename_tab(&id, name)
@@ -293,7 +299,8 @@ impl App {
                 // the theme, and no overlay.
                 self.sidebar_open = true;
                 self.agents_open = true;
-                self.sidebar_width = 30;
+                self.sidebar_width = crate::app::SIDEBAR_DEFAULT_WIDTH;
+                self.sidebar_drag = false;
                 self.theme = "graphite".into();
                 self.folded.clear();
                 self.prompt = None;
@@ -571,7 +578,7 @@ impl App {
                 // live screen; `to` jumps to either end.
                 if let Some(to) = action.str("to") {
                     match to {
-                        "top" => view.scroll(-(i64::MAX / 2)),
+                        "top" => view.scroll_to_top(),
                         "bottom" => view.scroll_to_bottom(),
                         other => return Err(format!("to must be top or bottom, not {other}")),
                     }
@@ -721,7 +728,10 @@ impl App {
             // ---- machines ----------------------------------------------
             "worktree.new" => {
                 let (folder, machine) = match action.str("folder") {
-                    Some(f) => (f.to_string(), self.space().and_then(|s| s.machine.clone())),
+                    Some(f) => (
+                        f.to_string(),
+                        action.str("machine").map(str::to_owned).or_else(|| self.space().and_then(|s| s.machine.clone())),
+                    ),
                     None => match self.focused_folder() {
                         (Some(f), m) => (f, m),
                         _ => return Err("no folder to make a worktree of".into()),
@@ -742,7 +752,10 @@ impl App {
             }
             "worktree.open" => {
                 let (folder, machine) = match action.str("folder") {
-                    Some(f) => (f.to_string(), self.space().and_then(|s| s.machine.clone())),
+                    Some(f) => (
+                        f.to_string(),
+                        action.str("machine").map(str::to_owned).or_else(|| self.space().and_then(|s| s.machine.clone())),
+                    ),
                     None => match self.focused_folder() {
                         (Some(f), m) => (f, m),
                         _ => return Err("no folder to list worktrees of".into()),
@@ -785,6 +798,15 @@ impl App {
                 self.ask(Ask::Machine, Action::new("machine.add"));
                 Ok(true)
             }
+            "__machine.mosh_menu" => {
+                self.open_mosh_menu();
+                Ok(true)
+            }
+            "__machine.mosh_ask" => {
+                self.ask(Ask::Mosh, Action::new("machine.mosh"));
+                Ok(true)
+            }
+            "machine.mosh" => self.start_mosh(action),
             "machine.connect" => {
                 let machine = action.str("machine").ok_or("machine.connect needs a machine")?.to_string();
                 let tag = self.core().new_tag();
@@ -903,7 +925,12 @@ impl App {
             }
             "layout.toggle" => {
                 match action.str("id") {
-                    Some("sidebar") => self.sidebar_open = !self.sidebar_open,
+                    Some("sidebar") => {
+                        self.sidebar_open = !self.sidebar_open;
+                        if !self.sidebar_open {
+                            self.sidebar_drag = false;
+                        }
+                    }
                     Some("agents") => self.agents_open = !self.agents_open,
                     Some(other) => return Err(format!("no part called {other}")),
                     None => return Err("layout.toggle needs id".into()),
@@ -934,6 +961,7 @@ impl App {
                 }
                 Some("sidebar") => {
                     self.sidebar_open = false;
+                    self.sidebar_drag = false;
                     Ok(true)
                 }
                 Some(other) => Err(format!("no part called {other}")),
@@ -966,30 +994,21 @@ impl App {
                     return Err("only the sidebar can be resized".into());
                 }
                 if let Some(px) = action.num("px") {
-                    self.sidebar_width = (px.clamp(16, 120)) as u16;
+                    self.sidebar_width = px
+                        .clamp(crate::app::SIDEBAR_MIN_WIDTH as i64, crate::app::SIDEBAR_MAX_WIDTH as i64)
+                        as u16;
                 }
                 Ok(true)
             }
             "layout.focus_sidebar" => {
-                self.focus = Focus::Agents;
+                self.sidebar_open = true;
+                self.focus = Focus::Sidebar;
                 self.sidebar_cursor = self
-                    .focused_address()
-                    .map(crate::app::Hit::AgentRow)
-                    .or_else(|| self.ws.active.clone().map(crate::app::Hit::Space));
-                Ok(true)
-            }
-            "terminal.side_terminal" => {
-                self.set_side(crate::app::RightSide::Terminal);
-                self.focus = Focus::Pane;
-                Ok(true)
-            }
-            "terminal.side_chat" => {
-                if self.right_side() == crate::app::RightSide::Chat {
-                    self.show_tools = !self.show_tools;
-                } else {
-                    self.set_side(crate::app::RightSide::Chat);
-                    self.focus = Focus::Composer;
-                }
+                    .ws
+                    .active
+                    .clone()
+                    .map(crate::app::Hit::Space)
+                    .or_else(|| self.sidebar_rows.first().cloned());
                 Ok(true)
             }
             // The dialogs' own commands, not part of the public list.
@@ -1000,8 +1019,10 @@ impl App {
                 let text = action.str("text").unwrap_or_default();
                 let address = self.focused_address().ok_or("no terminal to type into")?;
                 if let Some(bytes) = crate::keys::encode_named(text) {
-                    if let Some(view) = self.views.get(&address) {
-                        view.input(self.core(), &bytes);
+                    if let Some(view) = self.views.get(&address)
+                        && let Some(core) = self.core.as_ref()
+                    {
+                        view.input(core, &bytes);
                     }
                 } else {
                     self.paste_text(text.to_string());
@@ -1009,26 +1030,15 @@ impl App {
                 Ok(true)
             }
             "__tab.new" => self.start_tab(action),
-            "__side.terminal" => {
-                self.set_side(crate::app::RightSide::Terminal);
-                self.focus = Focus::Pane;
-                Ok(true)
-            }
-            "__side.chat" => {
-                if self.right_side() == crate::app::RightSide::Chat {
-                    self.show_tools = !self.show_tools;
-                } else {
-                    self.set_side(crate::app::RightSide::Chat);
-                    self.focus = Focus::Composer;
-                }
-                Ok(true)
-            }
             "__sidebar" => {
-                self.focus = Focus::Agents;
+                self.sidebar_open = true;
+                self.focus = Focus::Sidebar;
                 self.sidebar_cursor = self
-                    .focused_address()
-                    .map(crate::app::Hit::AgentRow)
-                    .or_else(|| self.ws.active.clone().map(crate::app::Hit::Space));
+                    .ws
+                    .active
+                    .clone()
+                    .map(crate::app::Hit::Space)
+                    .or_else(|| self.sidebar_rows.first().cloned());
                 Ok(true)
             }
             other => Err(format!("no command {other}")),
@@ -1109,7 +1119,6 @@ impl App {
         if self.ws.focus_address(address) {
             self.peek = None;
             self.focus = Focus::Pane;
-            self.focus_on_shown();
         } else {
             self.peek = Some(crate::app::Peek { address: address.into() });
         }
@@ -1310,7 +1319,9 @@ impl App {
     fn send_key(&mut self, address: &str, keys: &str) -> Result<(), String> {
         let Some(view) = self.views.get(address) else { return Err(format!("no view for {address}")) };
         let bytes = crate::keys::encode_named(keys).ok_or_else(|| format!("no key named {keys}"))?;
-        view.input(self.core(), &bytes);
+        if let Some(core) = self.core.as_ref() {
+            view.input(core, &bytes);
+        }
         Ok(())
     }
 
@@ -1369,8 +1380,103 @@ impl App {
         self.core().call(tag, "machine.exec", params);
     }
 
+    /// Opens the `+ Add machine` menu: `~/.ssh/config` hosts for SSH `machine.add`,
+    /// a typed SSH target, and a mosh submenu for UDP/roaming terminal connections.
+    pub(crate) fn open_add_machine_menu(&mut self) {
+        let hosts = self.ssh_hosts();
+        let mut items: Vec<(String, Action)> = hosts
+            .into_iter()
+            .map(|host| {
+                let action = Action::new("machine.add").with("target", host.clone()).with("name", host.clone());
+                (format!("Add {host}"), action)
+            })
+            .collect();
+        items.push(("Type a target…".into(), Action::new("__machine.ask")));
+        items.push(("Connect via mosh…".into(), Action::new("__machine.mosh_menu")));
+        let at = ratatui::layout::Rect { x: 1, y: 1, width: 30, height: items.len() as u16 + 2 };
+        self.menu = Some(crate::app::Menu { title: "Add a machine".into(), items, pick: 0, at });
+    }
+
+    /// Opens a menu listing known SSH machines and `~/.ssh/config` hosts to
+    /// connect to over `mosh`; falls back to a prompt when none are configured.
+    pub(crate) fn open_mosh_menu(&mut self) {
+        let mut seen: Vec<String> = Vec::new();
+        let mut items: Vec<(String, Action)> = Vec::new();
+        for m in self.model.machines.values().filter(|m| !m.temporary && !m.via) {
+            seen.push(m.name.clone());
+            items.push((format!("Mosh {}", m.name), Action::new("machine.mosh").with("target", m.name.clone())));
+        }
+        for host in self.ssh_hosts() {
+            if !seen.iter().any(|s| s == &host) {
+                seen.push(host.clone());
+                items.push((format!("Mosh {host}"), Action::new("machine.mosh").with("target", host)));
+            }
+        }
+        if items.is_empty() {
+            self.ask(Ask::Mosh, Action::new("machine.mosh"));
+            return;
+        }
+        items.push(("Type a target…".into(), Action::new("__machine.mosh_ask")));
+        let at = ratatui::layout::Rect { x: 1, y: 1, width: 30, height: items.len() as u16 + 2 };
+        self.menu = Some(crate::app::Menu { title: "Mosh to a machine".into(), items, pick: 0, at });
+    }
+
+    /// Starts a local terminal running `mosh` against a registered machine or
+    /// direct SSH target (`user@host[:port]`, `ssh://...`, or ssh config Host).
+    fn start_mosh(&mut self, action: &Action) -> Result<bool, String> {
+        let Some(raw) = action.str("target").or_else(|| action.str("machine")) else {
+            self.open_mosh_menu();
+            return Ok(true);
+        };
+        let (target_str, label) = match self.model.machines.get(raw) {
+            Some(m) if m.via => {
+                return Err(format!(
+                    "machine {} connects via a custom command, not ssh; give an ssh target for mosh",
+                    m.name
+                ));
+            }
+            Some(m) => {
+                let target = if m.target.is_empty() { m.name.as_str() } else { m.target.as_str() };
+                (target.to_string(), m.name.clone())
+            }
+            None => (raw.to_string(), String::new()),
+        };
+        let parsed = crate::mosh::parse_target(&target_str)?;
+        let tab_name = format!("mosh {}", if label.is_empty() { &parsed.label } else { &label });
+        let bin = self.mosh_bin.clone().unwrap_or_else(crate::mosh::program);
+        let extra = action.words("args");
+        let remote_cmd = action.argv();
+        let argv = crate::mosh::build_argv(&bin, &parsed, &extra, &remote_cmd);
+        let place_kind = action.str("place").unwrap_or("tab");
+        let place = match place_kind {
+            "right" | "down" => {
+                let axis = axis_of(place_kind).ok_or("bad place")?;
+                let local_pane = self.ws.focused().and_then(|p| {
+                    let on_local = self.ws.space_of_pane(&p.id).is_some_and(|s| s.machine.is_none());
+                    on_local.then(|| p.id.clone())
+                });
+                match local_pane {
+                    Some(pane) => Place::Split { pane, axis },
+                    None => self.local_tab_or_space(tab_name),
+                }
+            }
+            _ => self.local_tab_or_space(tab_name),
+        };
+        self.spawn_terminal(argv, None, String::new(), None, place)
+    }
+
+    fn local_tab_or_space(&self, name: String) -> Place {
+        if let Some(space) = self.space().filter(|s| s.machine.is_none()) {
+            return Place::NewTab { space: space.id.clone(), name, focus: true };
+        }
+        if let Some(space) = self.ws.spaces.iter().find(|s| s.machine.is_none()) {
+            return Place::NewTab { space: space.id.clone(), name, focus: true };
+        }
+        Place::NewSpace { name, tab: String::new(), folder: String::new(), machine: None, focus: true }
+    }
+
     /// The hosts `~/.ssh/config` names, for the machine-add menu: this
-    /// computer's config, and any `Include` beside it.
+    /// computer's config, and any `Include` beside it (including simple `*` globs).
     pub fn ssh_hosts(&self) -> Vec<String> {
         let Some(path) = self
             .ssh_config
@@ -1383,15 +1489,40 @@ impl App {
         let config = std::fs::read_to_string(&path).unwrap_or_default();
         let mut hosts = crate::ssh::hosts(&config);
         for include in crate::ssh::includes(&config) {
-            let path = if let Some(rest) = include.strip_prefix("~/") {
+            let pattern = if let Some(rest) = include.strip_prefix("~/") {
                 home.join(rest)
+            } else if include.starts_with('/') {
+                std::path::PathBuf::from(&include)
             } else {
                 home.join(".ssh").join(&include)
             };
-            if let Ok(text) = std::fs::read_to_string(path) {
-                for host in crate::ssh::hosts(&text) {
-                    if !hosts.contains(&host) {
-                        hosts.push(host);
+            let files: Vec<std::path::PathBuf> = if let Some(pat_str) = pattern.to_str()
+                && pat_str.contains('*')
+                && let (Some(dir), Some(file_pat)) = (pattern.parent(), pattern.file_name().and_then(|s| s.to_str()))
+            {
+                let mut matched: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| simple_glob(file_pat, n))
+                    })
+                    .collect();
+                matched.sort();
+                matched
+            } else {
+                vec![pattern]
+            };
+            for file in files {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    for host in crate::ssh::hosts(&text) {
+                        if !hosts.contains(&host) {
+                            hosts.push(host);
+                        }
                     }
                 }
             }
@@ -1590,6 +1721,9 @@ impl App {
     /// No periodic polling: a git branch rarely changes mid-session, and the
     /// space switcher re-asks on demand instead of on a timer.
     pub fn poll_branch(&mut self) {
+        if self.core.is_none() {
+            return;
+        }
         let Some(space) = self.ws.space().cloned() else { return };
         let folder = space.folder.clone();
         if folder.is_empty() {
@@ -1663,7 +1797,12 @@ impl App {
             Ask::Machine => (
                 "Add a machine".to_string(),
                 String::new(),
-                "How ssh reaches it: user@host[:port], or a Host from ~/.ssh/config".to_string(),
+                "How ssh reaches it: user@host[:port], Host from ~/.ssh/config, or mosh://target".to_string(),
+            ),
+            Ask::Mosh => (
+                "Mosh to a machine".to_string(),
+                String::new(),
+                "user@host[:port], a machine name, or a Host from ~/.ssh/config".to_string(),
             ),
             Ask::Rename(Rename::Space(_)) => {
                 ("Rename space".into(), String::new(), "Empty goes back to its folder's name".into())
@@ -1715,6 +1854,7 @@ impl App {
                 };
                 let place = Place::NewSpace {
                     name: String::new(),
+                    tab: String::new(),
                     folder: folder.clone(),
                     machine: machine.clone(),
                     focus: true,
@@ -1745,8 +1885,21 @@ impl App {
                     self.prompt = Some(Prompt { error: Some("a machine needs how ssh reaches it".into()), ..prompt });
                     return true;
                 }
-                self.run_action(Action::new("machine.add").with("target", line));
-                Ok(())
+                if line.starts_with("mosh://") || line.starts_with("mosh ") {
+                    let raw = line.strip_prefix("mosh ").map(str::trim).unwrap_or(line.as_str());
+                    self.start_mosh(&Action::new("machine.mosh").with("target", raw)).map(|_| ())
+                } else {
+                    self.run_action(Action::new("machine.add").with("target", line));
+                    Ok(())
+                }
+            }
+            Ask::Mosh => {
+                if line.is_empty() {
+                    self.prompt = Some(Prompt { error: Some("a mosh connection needs a target".into()), ..prompt });
+                    return true;
+                }
+                let raw = line.strip_prefix("mosh ").map(str::trim).unwrap_or(line.as_str());
+                self.start_mosh(&Action::new("machine.mosh").with("target", raw)).map(|_| ())
             }
             Ask::Rename(Rename::Space(id)) => self.rename_space(id, &line).map(|_| ()),
             Ask::Rename(Rename::Tab(id)) => self.rename_tab(id, &line).map(|_| ()),
@@ -1840,9 +1993,28 @@ impl App {
         } else {
             text.into_bytes()
         };
-        view.input(self.core(), &bytes);
+        if let Some(core) = self.core.as_ref() {
+            view.input(core, &bytes);
+        }
         true
     }
+}
+
+/// Matches a filename against a simple glob with `*` wildcards (for ssh Include).
+fn simple_glob(pattern: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == name;
+    }
+    let Some(mut rest) = name.strip_prefix(parts[0]) else { return false };
+    let last = parts[parts.len() - 1];
+    let Some(trimmed) = rest.strip_suffix(last) else { return false };
+    rest = trimmed;
+    for mid in &parts[1..parts.len() - 1] {
+        let Some(pos) = rest.find(mid) else { return false };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
 }
 
 /// The folder a typed path names, as a person wrote it: `~` is home, and a
@@ -1929,6 +2101,48 @@ mod tests {
     }
 
     #[test]
+    fn machine_mosh_refuses_via_machines_and_validates_targets_in_prompt() {
+        let mut app = App::new();
+        app.ssh_config = Some(std::path::PathBuf::from("/no/such/ssh/config"));
+        app.model.machines.insert(
+            "tunnel".into(),
+            crate::model::Machine {
+                name: "tunnel".into(),
+                target: "sh -c".into(),
+                via: true,
+                ..Default::default()
+            },
+        );
+        app.run_action(Action::new("machine.mosh").with("target", "tunnel"));
+        assert!(
+            app.notice.as_deref().is_some_and(|n| n.contains("custom command")),
+            "a --via machine explains why mosh cannot use it: {:?}",
+            app.notice
+        );
+
+        // No SSH machines and no ssh config: `machine.mosh` without a target opens the prompt.
+        app.run_action(Action::new("machine.mosh"));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(Ask::Mosh)));
+
+        // Typing a malformed target keeps the dialog open with an inline error.
+        if let Some(p) = app.prompt.as_mut() {
+            p.text = "user@host:99999".into();
+        }
+        app.submit_prompt();
+        let prompt = app.prompt.as_ref().expect("prompt stays open on bad target");
+        assert!(prompt.error.as_deref().is_some_and(|e| e.contains("bad port")), "{:?}", prompt.error);
+
+        // `Ask::Machine` routes `mosh://...` to mosh validation rather than SSH.
+        app.ask(Ask::Machine, Action::new("machine.add"));
+        if let Some(p) = app.prompt.as_mut() {
+            p.text = "mosh://user@host:0".into();
+        }
+        app.submit_prompt();
+        let prompt = app.prompt.as_ref().expect("prompt stays open on bad mosh URL");
+        assert!(prompt.error.as_deref().is_some_and(|e| e.contains("bad port")), "{:?}", prompt.error);
+    }
+
+    #[test]
     fn a_typed_folder_is_checked_before_a_space_starts_in_it() {
         assert_eq!(folder_here("/tmp"), Ok("/tmp".into()), "an absolute folder that is there");
         let err = folder_here("/no/such/folder").unwrap_err();
@@ -1938,5 +2152,145 @@ mod tests {
         assert_eq!(folder_here("~"), Ok(home.clone()));
         assert_eq!(folder_here(""), Ok(home.clone()), "empty is the home folder");
         assert_eq!(folder_here("/tmp/"), Ok("/tmp".into()));
+    }
+
+    #[test]
+    fn workspace_commands_cover_navigation_renaming_settling_resizing_swapping_and_errors() {
+        let mut app = App::new();
+        let pane = |id: &str, t: &str| crate::layout::Pane { id: id.into(), terminal: t.into(), size: Default::default(), name: String::new() };
+        let mut sp1 = crate::workspace::Space::new("sp1", "alpha", "/alpha", None, Tab::new("tb1", "one", pane("p1", "t1")));
+        sp1.tabs.push(Tab::new("tb2", "two", pane("p2", "t2")));
+        sp1.tabs.push(Tab::new("tb3", "three", pane("p3", "t3")));
+        let sp2 = crate::workspace::Space::new("sp2", "beta", "/beta", None, Tab::new("tb4", "four", pane("p4", "t4")));
+        let sp_r1 = crate::workspace::Space::new("vps/sr1", "r1", "/r1", Some("vps".into()), Tab::new("vps/tr1", "rt1", pane("vps/pr1", "vps/t1")));
+        let sp_r2 = crate::workspace::Space::new("vps/sr2", "r2", "/r2", Some("vps".into()), Tab::new("vps/tr2", "rt2", pane("vps/pr2", "vps/t2")));
+        app.ws.spaces = vec![sp1, sp2, sp_r1, sp_r2];
+        app.ws.active = Some("sp1".into());
+        for (addr, state) in [("t1", "working"), ("t2", "blocked"), ("t3", "idle"), ("t4", "done")] {
+            app.model.terminals.insert(addr.into(), crate::model::Terminal { address: addr.into(), agent: "claude".into(), state: state.into(), live: true, ..Default::default() });
+            let mut v = crate::term::View::new(addr, 40, 10);
+            for i in 0..20 {
+                v.feed(format!("line {i} hello world\r\n").as_bytes());
+            }
+            app.views.insert(addr.into(), v);
+        }
+
+        // space.select / next / prev / rename("") / move (including remote machine 1-based indexing!)
+        app.run_action(Action::new("space.select").with("index", 2));
+        assert_eq!(app.ws.active.as_deref(), Some("sp2"));
+        app.run_action(Action::new("space.prev"));
+        assert_eq!(app.ws.active.as_deref(), Some("sp1"));
+        app.run_action(Action::new("space.next"));
+        assert_eq!(app.ws.active.as_deref(), Some("sp2"));
+        app.run_action(Action::new("space.rename").with("id", "sp2").with("name", ""));
+        assert_eq!(app.ws.space_by_id("sp2").unwrap().name, "", "empty name clears custom space name");
+        app.run_action(Action::new("space.move").with("id", "vps/sr2").with("index", 1));
+        let vps_ids: Vec<&str> = app.ws.spaces.iter().filter(|s| s.machine.as_deref() == Some("vps")).map(|s| s.id.as_str()).collect();
+        assert_eq!(vps_ids, ["vps/sr2", "vps/sr1"], "remote space.move uses 1-based index within its machine");
+
+        // tab.close confirmation names the TARGET tab, not the active one.
+        app.run_action(Action::new("space.select").with("id", "sp1"));
+        app.run_action(Action::new("tab.close").with("id", "tb2"));
+        assert!(app.confirm.as_ref().unwrap().title.contains("two"), "confirm names target tab: {:?}", app.confirm.as_ref().unwrap().title);
+        app.run_action(Action::new("overlay.close"));
+        assert!(app.confirm.is_none());
+
+        // tab.rename("") clears tab name back to number; tab.settle / unsettle + tab.select skips settled.
+        app.run_action(Action::new("tab.rename").with("id", "tb1").with("name", ""));
+        assert_eq!(app.ws.tab("tb1").unwrap().name, "");
+        app.run_action(Action::new("tab.settle").with("id", "tb2"));
+        assert!(app.ws.tab("tb2").unwrap().settled.is_some());
+        app.run_action(Action::new("tab.select").with("index", 2));
+        assert_eq!(app.ws.space().unwrap().active.as_deref(), Some("tb3"), "tab.select skips settled tb2");
+        app.run_action(Action::new("tab.unsettle").with("id", "tb2"));
+        assert!(app.ws.tab("tb2").unwrap().settled.is_none());
+        app.run_action(Action::new("tab.move").with("id", "tb1").with("by", 1));
+        assert_eq!(app.ws.space().unwrap().tabs[1].id, "tb1");
+        app.run_action(Action::new("tab.move").with("id", "tb1"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("needs index or by")));
+
+        // pane.rename, pane.go, pane.resize, pane.swap, pane.focus, pane.zoom.
+        app.ws.tab_mut("tb1").unwrap().root.split("p1", Axis::Row, crate::layout::Node::pane("p1b", "t1b"), "s1");
+        app.run_action(Action::new("pane.focus").with("pane", "p1"));
+        app.run_action(Action::new("pane.rename").with("pane", "p1").with("name", "build"));
+        assert_eq!(app.ws.pane_of_id("p1").unwrap().name, "build");
+        app.run_action(Action::new("pane.go").with("direction", "right"));
+        assert_eq!(app.ws.focused().map(|p| p.id.as_str()), Some("p1b"));
+        app.run_action(Action::new("pane.resize").with("pane", "p1").with("direction", "right"));
+        app.run_action(Action::new("pane.swap").with("pane", "p1").with("direction", "right"));
+        assert_eq!(app.ws.pane_of_id("p1").unwrap().terminal, "t1b");
+        app.run_action(Action::new("pane.zoom").with("pane", "p1"));
+        assert_eq!(app.ws.tab("tb1").unwrap().zoomed.as_deref(), Some("p1"));
+        app.run_action(Action::new("pane.zoom").with("pane", "p1"));
+        assert_eq!(app.ws.tab("tb1").unwrap().zoomed, None);
+
+        // terminal.scroll / select_all / select / adjust_selection / clear_selection / send_key.
+        app.run_action(Action::new("pane.focus").with("terminal", "t2"));
+        app.run_action(Action::new("terminal.scroll").with("lines", -4));
+        assert!(app.views["t2"].offset > 0);
+        app.run_action(Action::new("terminal.scroll").with("to", "top"));
+        assert!(app.views["t2"].offset >= 4);
+        app.run_action(Action::new("terminal.scroll").with("to", "bottom"));
+        assert_eq!(app.views["t2"].offset, 0);
+        app.run_action(Action::new("terminal.scroll").with("pages", -0.5));
+        assert!(app.views["t2"].offset > 0);
+        app.run_action(Action::new("terminal.scroll").with("to", "middle"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("top or bottom")));
+        app.run_action(Action::new("terminal.select_all"));
+        assert!(app.selection.is_some());
+        app.run_action(Action::new("terminal.clear_selection"));
+        assert!(app.selection.is_none());
+        app.run_action(Action::new("terminal.select").with("at", json!({"row": 0, "col": 0})).with("mode", "cell"));
+        for dir in ["right", "down", "left", "up", "line_end", "line_start", "page_down", "page_up", "end", "home"] {
+            app.run_action(Action::new("terminal.adjust_selection").with("direction", dir));
+        }
+        assert!(app.selection_grid.is_some());
+        app.run_action(Action::new("terminal.send_key").with("keys", "ctrl-c"));
+        app.run_action(Action::new("terminal.send_key").with("keys", "not-a-key"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("no key named")));
+
+        // agent.next / prev / select / focus.
+        app.run_action(Action::new("agent.select").with("index", 1));
+        assert_eq!(app.focused_address().as_deref(), Some("t2"), "blocked agent is first");
+        app.run_action(Action::new("agent.next"));
+        assert_ne!(app.focused_address().as_deref(), Some("t2"));
+        app.run_action(Action::new("agent.prev"));
+        assert_eq!(app.focused_address().as_deref(), Some("t2"));
+        app.run_action(Action::new("agent.focus").with("terminal", "t4"));
+        assert_eq!(app.focused_address().as_deref(), Some("t4"));
+
+        // Window/app/layout/theme/reopen honest answers & toggles.
+        app.run_action(Action::new("space.reopen"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("no closed space")));
+        app.run_action(Action::new("app.theme").with("name", "nope"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("no theme nope")));
+        app.run_action(Action::new("app.zoom_in"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("terminal")));
+        app.run_action(Action::new("window.minimize"));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("terminal")));
+        app.run_action(Action::new("layout.toggle").with("id", "agents"));
+        assert!(!app.agents_open);
+        app.run_action(Action::new("layout.resize").with("id", "sidebar").with("px", 42));
+        assert_eq!(app.sidebar_width, 42);
+        app.run_action(Action::new("window.close"));
+        assert!(app.quitting());
+    }
+
+    #[test]
+    fn ssh_hosts_expands_glob_includes() {
+        let dir = std::env::temp_dir().join(format!("hctui-ssh-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ssh_dir = dir.join(".ssh");
+        let conf_d = ssh_dir.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        std::fs::write(ssh_dir.join("config"), "Include config.d/*.conf\nHost mainbox\n").unwrap();
+        std::fs::write(conf_d.join("a.conf"), "Host alpha\n").unwrap();
+        std::fs::write(conf_d.join("b.conf"), "Host beta\n").unwrap();
+        std::fs::write(conf_d.join("ignore.txt"), "Host ignored\n").unwrap();
+
+        let mut app = App::new();
+        app.ssh_config = Some(ssh_dir.join("config"));
+        assert_eq!(app.ssh_hosts(), ["mainbox", "alpha", "beta"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,7 +68,11 @@ pub const COMMANDS: &[Command] = &[
             ("focus", false, "false adds it last and keeps what is shown"),
         ],
     ),
-    cmd("tab.close", "Close a tab and end its terminals.", &[("id", false, "Default: the shown one")]),
+    cmd(
+        "tab.close",
+        "Close a tab and end its terminals.",
+        &[("id", false, "Default: the shown one"), ("confirmed", false, "true skips the question")],
+    ),
     cmd(
         "tab.rename",
         "Rename a tab; empty goes back to its number.",
@@ -223,8 +227,22 @@ pub const COMMANDS: &[Command] = &[
         ],
     ),
     cmd("machine.connect", "Dial a machine now and report its line.", &[("machine", true, "")]),
+    cmd(
+        "machine.mosh",
+        "Open a mosh terminal to a machine or ssh target.",
+        &[
+            ("target", false, "Machine name, user@host[:port], or a Host from ~/.ssh/config"),
+            ("place", false, "tab (default), right, or down"),
+            ("args", false, "Extra mosh options, as a JSON array or space-separated flags"),
+            ("argv", false, "Optional remote command to run under mosh"),
+        ],
+    ),
     cmd("machine.rename", "Give a machine a new name here.", &[("machine", true, ""), ("new_name", true, "")]),
-    cmd("machine.rm", "Forget a machine; its terminals keep running there.", &[("machine", true, "")]),
+    cmd(
+        "machine.rm",
+        "Forget a machine; its terminals keep running there.",
+        &[("machine", true, ""), ("confirmed", false, "true skips the question")],
+    ),
     cmd("app.help", "Show every key and mouse gesture.", &[]),
     cmd("app.palette", "Every command by name, with its key.", &[]),
     cmd("app.picker", "Go to a space, tab or agent by name.", &[]),
@@ -247,8 +265,6 @@ pub const COMMANDS: &[Command] = &[
         "Commit the Changes panel's folder: `git add -A` then a commit message.",
         &[("message", false, "The commit message; empty asks for one")],
     ),
-    cmd("terminal.side_terminal", "Show the pane as its live terminal.", &[]),
-    cmd("terminal.side_chat", "Show the pane as the agent's chat; again: its tool calls.", &[]),
     cmd("app.theme", "Use a theme by name.", &[("name", true, "graphite, ink, moss, paper, atom-one-dark")]),
     cmd("app.zoom_in", "Make everything bigger.", &[]),
     cmd("app.zoom_out", "Make everything smaller.", &[]),
@@ -338,7 +354,13 @@ impl Action {
 
     /// A program to start: a JSON array of strings, or a shell line's words.
     pub fn argv(&self) -> Vec<String> {
-        match self.args.get("argv") {
+        self.words("argv")
+    }
+
+    /// A list of words from `key`: either a JSON array of strings or a
+    /// whitespace-separated string.
+    pub fn words(&self, key: &str) -> Vec<String> {
+        match self.args.get(key) {
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             Some(Value::String(line)) => line.split_whitespace().map(str::to_owned).collect(),
             _ => Vec::new(),

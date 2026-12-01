@@ -8,9 +8,8 @@
 //! `raised`, `hover`, `selected`, `border`, `input`, `muted`, `dim`, `accent`
 //! and the status colors the same way. The app's `hover`/`selected`/`border`/
 //! `input` tokens carry an alpha channel, which a terminal cell cannot paint,
-//! so they are composited here over the theme's `background`. `bubble` (the
-//! chat bubble) and `pill` (a selected switch or tab) sit on the app's
-//! `raised` surface.
+//! so they are composited here over the theme's `background`. `pill` (a
+//! selected switch or tab) sits on the app's `raised` surface.
 
 use ratatui::style::Color;
 
@@ -19,7 +18,7 @@ use ratatui::style::Color;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub name: &'static str,
-    /// The window's own background: sidebar, chat, tab bar and all.
+    /// The window's own background: sidebar, panes, tab bar and all.
     pub background: Color,
     /// Behind cards and panes.
     pub canvas: Color,
@@ -54,11 +53,7 @@ pub struct Theme {
     pub blocked: Color,
     pub done: Color,
     pub idle: Color,
-    /// A prompt in a code block, and inline code.
-    pub code: Color,
-    /// The bubble behind what the person said.
-    pub bubble: Color,
-    /// A pill: the selected side of a switch.
+    /// A pill: a selected tab or row.
     pub pill: Color,
     /// The edge under a raised row, so it reads as sitting on top.
     pub shadow: Color,
@@ -87,8 +82,6 @@ pub const GRAPHITE: Theme = Theme {
     blocked: Color::Rgb(0xf0, 0x70, 0x5f),
     done: Color::Rgb(0x76, 0xa8, 0xff),
     idle: Color::Rgb(0x69, 0x6a, 0x6d),
-    code: Color::Rgb(0x8f, 0xd4, 0xc8),
-    bubble: Color::Rgb(0x2c, 0x2e, 0x31),
     pill: Color::Rgb(0x2c, 0x2e, 0x31),
     shadow: Color::Rgb(0x08, 0x09, 0x0a),
 };
@@ -116,8 +109,6 @@ pub const INK: Theme = Theme {
     blocked: Color::Rgb(0xf0, 0x70, 0x5f),
     done: Color::Rgb(0x76, 0xa8, 0xff),
     idle: Color::Rgb(0x65, 0x69, 0x6f),
-    code: Color::Rgb(0x84, 0xc9, 0xbe),
-    bubble: Color::Rgb(0x26, 0x2c, 0x34),
     pill: Color::Rgb(0x26, 0x2c, 0x34),
     shadow: Color::Rgb(0x03, 0x03, 0x04),
 };
@@ -145,8 +136,6 @@ pub const MOSS: Theme = Theme {
     blocked: Color::Rgb(0xf0, 0x70, 0x5f),
     done: Color::Rgb(0x76, 0xa8, 0xff),
     idle: Color::Rgb(0x67, 0x6c, 0x6a),
-    code: Color::Rgb(0x93, 0xd3, 0xb4),
-    bubble: Color::Rgb(0x2a, 0x30, 0x2e),
     pill: Color::Rgb(0x2a, 0x30, 0x2e),
     shadow: Color::Rgb(0x06, 0x08, 0x06),
 };
@@ -174,8 +163,6 @@ pub const PAPER: Theme = Theme {
     blocked: Color::Rgb(0xc9, 0x3c, 0x2c),
     done: Color::Rgb(0x2f, 0x6f, 0xe4),
     idle: Color::Rgb(0xa8, 0xa8, 0xaa),
-    code: Color::Rgb(0x1f, 0x7a, 0x6e),
-    bubble: Color::Rgb(0xf6, 0xf6, 0xf6),
     pill: Color::Rgb(0xf6, 0xf6, 0xf6),
     shadow: Color::Rgb(0xc9, 0xc5, 0xbc),
 };
@@ -203,8 +190,6 @@ pub const ATOM_ONE_DARK: Theme = Theme {
     blocked: Color::Rgb(0xe0, 0x6c, 0x75),
     done: Color::Rgb(0x61, 0xaf, 0xef),
     idle: Color::Rgb(0x6f, 0x71, 0x75),
-    code: Color::Rgb(0x56, 0xb6, 0xc2),
-    bubble: Color::Rgb(0x35, 0x39, 0x3e),
     pill: Color::Rgb(0x35, 0x39, 0x3e),
     shadow: Color::Rgb(0x14, 0x17, 0x1a),
 };

@@ -87,6 +87,32 @@ impl Node {
         out
     }
 
+    /// Whether any pane in this subtree shows `address`, without allocating.
+    pub fn has_terminal(&self, address: &str) -> bool {
+        match self {
+            Node::Pane(p) => p.terminal == address,
+            Node::Row { children, .. } | Node::Column { children, .. } => {
+                children.iter().any(|c| c.has_terminal(address))
+            }
+        }
+    }
+
+    /// Visits every non-empty terminal address in tree order, without allocating.
+    pub fn for_each_terminal<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        match self {
+            Node::Pane(p) => {
+                if !p.terminal.is_empty() {
+                    f(&p.terminal);
+                }
+            }
+            Node::Row { children, .. } | Node::Column { children, .. } => {
+                for child in children {
+                    child.for_each_terminal(f);
+                }
+            }
+        }
+    }
+
     fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Pane)) {
         match self {
             Node::Pane(p) => f(p),
@@ -246,11 +272,12 @@ impl Node {
         let b = sizes.get(other).copied().unwrap_or_default();
         let (Size::Weight(wa), Size::Weight(wb)) = (a, b) else { return false };
         let step = ((wa + wb) / 10.0).max(0.01);
-        if wa + step < 0.01 || wb - step < 0.01 {
+        let delta = sign * step;
+        if wa + delta < 0.01 || wb - delta < 0.01 {
             return false;
         }
-        sizes[i] = Size::Weight(wa + sign * step);
-        sizes[other] = Size::Weight(wb - sign * step);
+        sizes[i] = Size::Weight(wa + delta);
+        sizes[other] = Size::Weight(wb - delta);
         true
     }
 
@@ -461,6 +488,26 @@ mod tests {
         assert!((weight(sizes[0]) - 0.6).abs() < 1e-4, "{sizes:?}");
         assert!((weight(sizes[1]) - 0.4).abs() < 1e-4, "{sizes:?}");
         assert!(!root.resize("p1", Axis::Column, 1.0), "no column border above it");
+        // Resizing in the negative direction refuses to drive a weight below 0.01.
+        let Node::Row { sizes, .. } = &mut root else { panic!() };
+        sizes[0] = Size::Weight(0.95);
+        sizes[1] = Size::Weight(0.05);
+        assert!(!root.resize("p2", Axis::Row, -1.0), "would push p2 below 0.01");
+        let Node::Row { sizes, .. } = &root else { panic!() };
+        assert!((weight(sizes[1]) - 0.05).abs() < 1e-4, "weight stays positive: {sizes:?}");
+    }
+
+    #[test]
+    fn neighbor_navigates_across_nested_row_and_column_splits() {
+        let mut root = tab();
+        root.split("p1", Axis::Row, Node::pane("p2", "t2"), "s1");
+        root.split("p2", Axis::Column, Node::pane("p3", "t3"), "s2");
+        assert_eq!(root.neighbor("p3", "up").map(|p| p.id.as_str()), Some("p2"));
+        assert_eq!(root.neighbor("p2", "down").map(|p| p.id.as_str()), Some("p3"));
+        assert_eq!(root.neighbor("p3", "left").map(|p| p.id.as_str()), Some("p1"));
+        assert_eq!(root.neighbor("p1", "right").map(|p| p.id.as_str()), Some("p2"));
+        assert!(root.has_terminal("t3"));
+        assert!(!root.has_terminal("t99"));
     }
 
     #[test]

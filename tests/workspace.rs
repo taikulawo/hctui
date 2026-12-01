@@ -6,7 +6,7 @@ mod common;
 
 use common::{Session, Window, agent_line, marker};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use hctui::app::{Focus, RightSide};
+use hctui::app::Focus;
 use serde_json::json;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -360,9 +360,33 @@ fn a_right_click_on_a_machine_offers_its_own_actions() {
     let menu = window.app.menu.as_ref().expect("the machine's menu");
     assert_eq!(menu.title, "box");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
-    assert_eq!(names, ["machine.connect", "machine.rename", "machine.rm"]);
+    assert_eq!(names, ["machine.connect", "machine.mosh", "machine.rename", "machine.rm"]);
     window.press(KeyCode::Esc, NONE);
     assert!(window.app.menu.is_none(), "Esc closes it");
+
+    // A machine connected via a custom `--via` command omits `machine.mosh`.
+    window.app.model.machines.insert(
+        "tunnel".into(),
+        hctui::model::Machine {
+            name: "tunnel".into(),
+            target: "sh -c".into(),
+            via: true,
+            state: "connected".into(),
+            ..Default::default()
+        },
+    );
+    window.draw();
+    let header = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::MachineHeader(Some("tunnel".into())))
+        .map(|(_, r)| *r)
+        .expect("the via machine's header is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Right), header.x + 2, header.y);
+    let menu = window.app.menu.as_ref().expect("the via machine's menu");
+    let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+    assert_eq!(names, ["machine.connect", "machine.rename", "machine.rm"]);
 }
 
 #[test]
@@ -427,7 +451,6 @@ fn the_terminal_find_and_peek_do_not_reach_the_program() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     let text = session.text(&address);
     assert!(!text.contains("zzz"), "the query never reached the program: {text:?}");
-    assert_eq!(window.app.right_side(), RightSide::Terminal);
     assert_eq!(window.app.focus, Focus::Pane);
     let _ = json!(null);
 }
@@ -487,6 +510,7 @@ fn a_remote_agents_row_names_its_machine() {
             host: "vps.example".into(),
             version: String::new(),
             target: "vps".into(),
+            via: false,
             temporary: false,
             keeps_running_after_logout: None,
             why: None,
@@ -613,6 +637,7 @@ fn a_machine_that_is_down_offers_to_reconnect() {
             host: "vps.example".into(),
             version: String::new(),
             target: "vps".into(),
+            via: false,
             temporary: false,
             keeps_running_after_logout: None,
             why: Some("connection refused".into()),
@@ -936,4 +961,430 @@ fn peek_renders_bottom_rounded_card_with_clickable_buttons() {
     window.draw();
     assert!(window.screen().contains("Go to pane"), "peek card shows Go to pane when terminal already has a pane");
     assert!(window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::PeekGo));
+}
+
+#[test]
+fn opening_mosh_for_a_remote_machine_runs_mosh_locally_with_its_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("base")], "base");
+    let fake_mosh = session.root.join("fake-mosh");
+    std::fs::write(&fake_mosh, "#!/bin/sh\nprintf 'MOSH_OK:%s\\n' \"$*\"\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&fake_mosh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut window = Window::open(&session);
+    window.app.mosh_bin = Some(fake_mosh.to_str().unwrap().into());
+    window.until("the local space", |w| w.screen().contains("base"));
+
+    // Register a remote SSH machine with a custom port, plus a remote space
+    // focused in the workspace so we verify mosh still spawns locally.
+    window.app.model.machines.insert(
+        "box".into(),
+        hctui::model::Machine {
+            name: "box".into(),
+            target: "ssh://me@10.0.0.7:2222".into(),
+            state: "unreachable".into(),
+            ..Default::default()
+        },
+    );
+    let remote_pane = hctui::layout::Pane {
+        id: "p-rem".into(),
+        terminal: "box/t9".into(),
+        size: Default::default(),
+        name: String::new(),
+    };
+    let remote_tab = hctui::workspace::Tab::new("tb-rem", "remote", remote_pane);
+    let remote_space =
+        hctui::workspace::Space::new("box/sp-rem", "box-app", "/srv/app", Some("box".into()), remote_tab);
+    window.app.ws.add_space(remote_space);
+    window.app.ws.active = Some("box/sp-rem".into());
+
+    window.app.run_action(hctui::command::Action::new("machine.mosh").with("target", "box"));
+    window.until("the mosh terminal runs locally", |w| {
+        w.screen().contains("MOSH_OK:--ssh=ssh -p 2222 -- me@10.0.0.7")
+    });
+    let active_space = window.app.ws.space().expect("a focused space");
+    assert!(active_space.machine.is_none(), "mosh tab opens in a local space");
+    let active_tab = active_space.tab().expect("a focused tab");
+    assert_eq!(active_tab.name, "mosh box");
+}
+
+#[test]
+fn add_machine_menu_offers_mosh_submenu_with_machines_and_ssh_hosts() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    std::fs::create_dir_all(session.root.join("home/.ssh")).unwrap();
+    std::fs::write(session.root.join("home/.ssh/config"), "Host vps\nHost edge\n").unwrap();
+
+    let mut window = Window::open(&session);
+    window.app.ssh_config = Some(session.root.join("home/.ssh/config"));
+    window.app.model.machines.insert(
+        "vps".into(),
+        hctui::model::Machine { name: "vps".into(), target: "vps".into(), state: "connected".into(), ..Default::default() },
+    );
+    window.app.model.machines.insert(
+        "tunnel".into(),
+        hctui::model::Machine {
+            name: "tunnel".into(),
+            target: "sh -c".into(),
+            via: true,
+            state: "connected".into(),
+            ..Default::default()
+        },
+    );
+    window.until("the space", |w| w.screen().contains("x"));
+    window.draw();
+
+    let add = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::AddMachine)
+        .map(|(_, r)| *r)
+        .expect("the add-machine row");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
+    let menu = window.app.menu.as_ref().expect("the add-machine menu");
+    let mosh_idx = menu
+        .items
+        .iter()
+        .position(|(_, a)| a.name == "__machine.mosh_menu")
+        .expect("Connect via mosh row is offered");
+    window.draw();
+    let row = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::Menu(mosh_idx))
+        .map(|(_, r)| *r)
+        .expect("the mosh menu row is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), row.x + 1, row.y);
+
+    let mosh_menu = window.app.menu.as_ref().expect("the mosh submenu");
+    assert_eq!(mosh_menu.title, "Mosh to a machine");
+    let targets: Vec<&str> = mosh_menu.items.iter().filter_map(|(_, a)| a.str("target")).collect();
+    assert_eq!(targets, ["vps", "edge"], "deduplicated SSH machines + ssh config hosts, excluding --via");
+    assert!(mosh_menu.items.iter().any(|(_, a)| a.name == "__machine.mosh_ask"), "typed target option stays last");
+}
+
+#[test]
+fn settings_machines_sheet_offers_mosh_button() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let fake_mosh = session.root.join("fake-mosh");
+    std::fs::write(&fake_mosh, "#!/bin/sh\nprintf 'SETTINGS_MOSH:%s\\n' \"$*\"\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&fake_mosh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut window = Window::open(&session);
+    window.app.mosh_bin = Some(fake_mosh.to_str().unwrap().into());
+    window.until("the space", |w| w.screen().contains("x"));
+    window.app.model.machines.insert(
+        "box".into(),
+        hctui::model::Machine { name: "box".into(), target: "me@box.lan".into(), state: "connected".into(), ..Default::default() },
+    );
+    window.app.run_action(hctui::command::Action::new("app.settings").with("section", "machines"));
+    window.draw();
+
+    let pill = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::MachineMosh("box".into()))
+        .map(|(_, r)| *r)
+        .expect("the settings sheet draws a mosh pill for SSH machines");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), pill.x + 1, pill.y);
+    assert!(!window.app.settings_open, "clicking mosh closes settings");
+    window.until("mosh opens from settings", |w| w.screen().contains("SETTINGS_MOSH:-- me@box.lan"));
+}
+
+#[test]
+fn bloated_document_with_duplicates_and_dead_spaces_heals_without_1mib_error() {
+    let session = Session::new();
+    let live = session.run_showing(&["sh", "-c", &marker("live-one")], "live-one");
+    let folder = session.root.join("home").to_str().unwrap().to_string();
+
+    // Seed a ~200 KiB corrupted document with repeated duplicate spaces and
+    // dead spaces, mimicking what the old `save_document` bug produced before
+    // crossing herdr-core's 1 MiB JSON limit.
+    let mut spaces = Vec::new();
+    for i in 0..200 {
+        spaces.push(json!({
+            "id": "sp1",
+            "name": "dup",
+            "folder": folder,
+            "extra_pad": "x".repeat(400),
+            "tabs": [{"id": "tb1", "name": "live", "root": {"id": "p1", "type": "block", "content": {"terminal": live}}}]
+        }));
+        spaces.push(json!({
+            "id": format!("dead-{i}"),
+            "name": format!("dead-{i}"),
+            "folder": folder,
+            "extra_pad": "y".repeat(400),
+            "tabs": [{"id": format!("dtb-{i}"), "name": "", "root": {"id": format!("dp-{i}"), "type": "block", "content": {"terminal": format!("t9{i}")}}}]
+        }));
+    }
+    let seeded = json!({"spaces": spaces});
+    let seeded_size = serde_json::to_vec(&seeded).unwrap().len();
+    assert!(seeded_size > 150_000, "seeded document should be bloated: {seeded_size}");
+    session.rpc("doc.set", json!({"name": "herdr-app", "version": 0, "value": seeded}));
+
+    let mut window = Window::open(&session);
+    window.until("live pane shown", |w| w.screen().contains("live-one"));
+    // Wait for the healed document to land in herdr-core.
+    window.until("document heals to one clean space", |_| {
+        let doc = session.document()["value"].clone();
+        doc["spaces"].as_array().map(Vec::len) == Some(1)
+    });
+    let healed = session.document()["value"].clone();
+    let healed_size = serde_json::to_vec(&healed).unwrap().len();
+    assert!(healed_size < 2048, "healed document is compact: {healed_size} bytes");
+    assert!(
+        window.app.notice.as_deref().is_none_or(|n| !n.contains("did not save")),
+        "no save error notice: {:?}",
+        window.app.notice
+    );
+}
+
+#[test]
+fn closing_a_space_and_moving_spaces_updates_the_shared_document() {
+    let session = Session::new();
+    let one = session.root.join("home").join("one");
+    let two = session.root.join("home").join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    session.run_showing(&["--cwd", one.to_str().unwrap(), "sh", "-c", &marker("one-screen")], "one-screen");
+    session.run_showing(&["--cwd", two.to_str().unwrap(), "sh", "-c", &marker("two-screen")], "two-screen");
+
+    let mut window = Window::open(&session);
+    window.until("both spaces", |w| w.app.ws.spaces.len() == 2);
+    let sp0 = window.app.ws.spaces[0].id.clone();
+    let sp1 = window.app.ws.spaces[1].id.clone();
+
+    // Move second space to index 1 and confirm the shared document records the new order.
+    window.app.run_action(hctui::command::Action::new("space.move").with("id", sp1.clone()).with("index", 1));
+    window.until("reordered spaces saved", |_| {
+        let doc = session.document()["value"].clone();
+        doc["spaces"][0]["id"].as_str() == Some(sp1.as_str())
+    });
+
+    // Close the first space and confirm it is actually removed from the shared document.
+    window.app.run_action(hctui::command::Action::new("space.close").with("id", sp1.clone()).with("confirmed", true));
+    window.until("closed space removed from shared doc", |_| {
+        let doc = session.document()["value"].clone();
+        let spaces = doc["spaces"].as_array();
+        spaces.map(Vec::len) == Some(1) && spaces.unwrap()[0]["id"].as_str() == Some(sp0.as_str())
+    });
+}
+
+#[test]
+fn split_down_go_resize_swap_rename_and_new_space_tab_name_work_together() {
+    let session = Session::new();
+    let dir = session.root.join("home").join("combo");
+    std::fs::create_dir_all(&dir).unwrap();
+    session.run_showing(&["--cwd", dir.to_str().unwrap(), "sh", "-c", &marker("top-left")], "top-left");
+
+    let mut window = Window::open(&session);
+    window.until("initial pane", |w| w.screen().contains("top-left"));
+
+    // Split right, then split down on the right pane (2D grid).
+    window.app.run_action(
+        hctui::command::Action::new("pane.split")
+            .with("direction", "right")
+            .with("argv", json!(["sh", "-c", &marker("top-right")])),
+    );
+    window.until("top-right pane", |w| w.screen().contains("top-right"));
+    window.app.run_action(
+        hctui::command::Action::new("pane.split")
+            .with("direction", "down")
+            .with("argv", json!(["sh", "-c", &marker("bot-right")])),
+    );
+    window.until("bot-right pane", |w| w.screen().contains("bot-right"));
+    assert_eq!(window.app.tab().unwrap().root.panes().len(), 3);
+
+    // Navigate up -> top-right, left -> top-left, resize right, swap right.
+    let bot_right = window.app.ws.focused().unwrap().id.clone();
+    window.app.run_action(hctui::command::Action::new("pane.go").with("direction", "up"));
+    let top_right = window.app.ws.focused().unwrap().id.clone();
+    assert_ne!(top_right, bot_right);
+    window.app.run_action(hctui::command::Action::new("pane.go").with("direction", "left"));
+    let top_left = window.app.ws.focused().unwrap().id.clone();
+    assert_ne!(top_left, top_right);
+    window.app.run_action(hctui::command::Action::new("pane.rename").with("pane", top_left.clone()).with("name", "editor"));
+    window.draw();
+    assert!(window.screen().contains("editor"), "pane rename draws in header");
+
+    let before_term = window.app.ws.pane_of_id(&top_left).unwrap().terminal.clone();
+    window.app.run_action(hctui::command::Action::new("pane.swap").with("pane", top_left.clone()).with("direction", "right"));
+    assert_ne!(window.app.ws.pane_of_id(&top_left).unwrap().terminal, before_term, "swap traded terminals");
+
+    // space.new with explicit `tab` name names the first tab.
+    window.app.run_action(
+        hctui::command::Action::new("space.new")
+            .with("folder", dir.to_str().unwrap())
+            .with("name", "second-space")
+            .with("tab", "build-tab")
+            .with("argv", json!(["sh", "-c", &marker("in-second")])),
+    );
+    window.until("second space with named tab", |w| w.screen().contains("in-second"));
+    assert_eq!(window.app.tab().unwrap().name, "build-tab");
+}
+
+#[test]
+fn settled_tab_hides_from_tab_bar_and_blocked_agent_brings_it_back() {
+    let session = Session::new();
+    session.run_showing(&["--name", "stay", "sh", "-c", &marker("stay-here")], "stay-here");
+    let delayed_block = "printf '\\033]7501;state=working:app=claude\\033\\\\working\\n'; sleep 2; printf '\\033]7501;state=blocked:app=claude\\033\\\\'; cat";
+    let agent = session.run(&["--name", "watch-me", "sh", "-c", delayed_block]);
+    common::wait_until("agent working", || session.json(&["get", &agent])["status"]["state"] == "working");
+
+    let mut window = Window::open(&session);
+    window.until("two tabs", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+    let agent_tab = window
+        .app
+        .ws
+        .space()
+        .unwrap()
+        .tabs
+        .iter()
+        .find(|t| t.addresses().contains(&agent))
+        .unwrap()
+        .id
+        .clone();
+    window.app.run_action(hctui::command::Action::new("tab.settle").with("id", agent_tab.clone()));
+    window.draw();
+    assert!(window.app.ws.tab(&agent_tab).unwrap().settled.is_some());
+    assert!(
+        !window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::Tab(agent_tab.clone())),
+        "settled non-active tab is hidden from tab bar"
+    );
+
+    // When the agent transitions to blocked, the tab automatically unsettles and raises a toast.
+    window.until("blocked agent unsettles tab", |w| w.app.ws.tab(&agent_tab).unwrap().settled.is_none());
+    assert!(window.app.toast.as_ref().is_some_and(|t| t.blocked && t.address == agent));
+}
+
+#[test]
+fn park_keep_right_and_peek_scroll_work_end_to_end() {
+    let session = Session::new();
+    let one = session.run_showing(&["--name", "one", "sh", "-c", &marker("base-one")], "base-one");
+    let two = session.run_showing(&["--name", "two", "sh", "-c", "seq 1 120; cat"], "120");
+
+    let mut window = Window::open(&session);
+    window.until("two tabs", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+
+    // Park `two`: pane goes away, terminal stays live in the core.
+    window.app.run_action(hctui::command::Action::new("terminal.park").with("terminal", two.clone()));
+    window.until("parked pane gone", |w| w.app.ws.pane_of(&two).is_none());
+    session.wait_live(&two);
+
+    // Peek `two` and scroll up with the mouse wheel inside the peek overlay.
+    window.app.run_action(hctui::command::Action::new("terminal.peek").with("terminal", two.clone()));
+    window.until("peek stream loaded", |w| w.app.views.get(&two).is_some_and(|v| v.screen.scroll_metrics().0 > 10));
+    window.draw();
+    let peek_area = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::Pane(String::new()))
+        .map(|(_, r)| *r)
+        .expect("peek pane hit area");
+    window.mouse(MouseEventKind::ScrollUp, peek_area.x + 2, peek_area.y + 2);
+    assert!(window.app.views[&two].offset > 0, "mouse wheel scrolls history inside peek overlay");
+
+    // Keep `two` beside `one` (`place: right`) -> 2 panes in one tab.
+    window.app.run_action(hctui::command::Action::new("terminal.keep").with("terminal", two.clone()).with("place", "right"));
+    window.draw();
+    assert!(window.app.peek.is_none());
+    let tab = window.app.tab().expect("active tab");
+    assert_eq!(tab.root.panes().len(), 2, "kept terminal split right beside focused pane");
+    assert!(tab.addresses().contains(&one) && tab.addresses().contains(&two));
+}
+
+#[test]
+fn ctrl_e_ctrl_t_and_shift_tab_pass_through_to_terminal_program() {
+    let session = Session::new();
+    // Echo received bytes in hex so we can verify exact byte sequences arrived.
+    let addr = session.run(&["sh", "-c", "stty raw -echo; printf 'READY\\n'; od -An -tx1 -N5; sleep 60"]);
+    session.wait_text(&addr, "READY");
+
+    let mut window = Window::open(&session);
+    window.until("pane ready", |w| w.app.views.get(&addr).is_some_and(|v| v.channel.is_some()));
+
+    // ctrl+e (0x05), ctrl+t (0x14), Shift+Tab (ESC [ Z = 1b 5b 5a) -> 5 bytes total.
+    window.press(KeyCode::Char('e'), CTRL);
+    window.press(KeyCode::Char('t'), CTRL);
+    window.press(KeyCode::BackTab, KeyModifiers::SHIFT);
+
+    common::wait_until("all 5 bytes received", || {
+        let txt = session.text(&addr);
+        txt.contains("05") && txt.contains("14") && txt.contains("1b") && txt.contains("5b") && txt.contains("5a")
+    });
+}
+
+#[test]
+fn scrollback_search_and_saved_view_state_persist_across_reopen() {
+    let session = Session::new();
+    let addr = session.run_showing(
+        &["sh", "-c", "printf 'ancient_needle\\n'; seq 1 80; printf 'recent_needle\\n'; cat"],
+        "recent_needle",
+    );
+
+    let mut window = Window::open(&session);
+    window.until("output rendered", |w| w.screen().contains("recent_needle"));
+
+    // Search while viewport is at bottom: finds BOTH scrollback and live screen matches.
+    chord(&mut window, 'f', SHIFT_CTRL);
+    window.type_text("needle");
+    let (_, find) = window.app.find.as_ref().expect("find bar open");
+    assert_eq!(find.matches.len(), 2, "found scrollback + live match: {:?}", find.matches);
+    assert!(find.matches[0].line < 0, "first match is in scrollback");
+    // Enter advances to match #2, Shift+Enter returns to match #1.
+    window.press(KeyCode::Enter, NONE);
+    assert_eq!(window.app.find.as_ref().unwrap().1.at, 1);
+    window.press(KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(window.app.find.as_ref().unwrap().1.at, 0);
+    window.press(KeyCode::Esc, NONE);
+
+    // Customize view state and save, then reopen a fresh Window on the same session.
+    window.app.theme = "moss".into();
+    window.app.sidebar_width = 44;
+    window.app.agents_sort = hctui::agents::Sort::Grouped;
+    window.app.save();
+    drop(window);
+
+    let reopened = Window::open(&session);
+    assert_eq!(reopened.app.theme, "moss");
+    assert_eq!(reopened.app.sidebar_width, 44);
+    assert_eq!(reopened.app.agents_sort, hctui::agents::Sort::Grouped);
+    assert_eq!(reopened.app.focused_address().as_deref(), Some(addr.as_str()));
+}
+
+#[test]
+fn mosh_supports_split_right_extra_args_and_remote_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("left-pane")], "left-pane");
+    let fake_mosh = session.root.join("fake-mosh-split");
+    std::fs::write(&fake_mosh, "#!/bin/sh\nprintf 'MOSH_SPLIT:%s\\n' \"$*\"\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&fake_mosh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut window = Window::open(&session);
+    window.resize(200, 34);
+    window.app.mosh_bin = Some(fake_mosh.to_str().unwrap().into());
+    window.until("left pane", |w| w.screen().contains("left-pane"));
+
+    window.app.run_action(
+        hctui::command::Action::new("machine.mosh")
+            .with("target", "me@10.0.0.9:2222")
+            .with("place", "right")
+            .with("args", "--predict=never")
+            .with("argv", json!(["tmux", "attach"])),
+    );
+    window.until("mosh split rendered", |w| {
+        w.screen().contains("MOSH_SPLIT:--ssh=ssh -p 2222 --predict=never -- me@10.0.0.9 tmux attach")
+    });
+    assert_eq!(window.app.tab().unwrap().root.panes().len(), 2, "mosh split beside focused local pane");
 }

@@ -106,9 +106,11 @@ that needs the core to know something new is a core change, not one here.
 
 Commands this window adds because a terminal needs them (not in the app):
 `app.picker` (^K), `layout.focus_sidebar` (^B), `machine.add`/`connect`/
-`rename`/`rm` (the app's sidebar and machine dialog call `hc` directly),
-`panel.files`/`changes`/`refresh`/`close`, `terminal.side_terminal`/
-`side_chat`, and the dialog commands `__tab.new`, `__side.*`, `__sidebar`.
+`mosh`/`rename`/`rm` (the app's sidebar and machine dialog call `hc` directly;
+`machine.mosh` opens a local `mosh` terminal to a machine or SSH target, and
+`hctui --mosh <target>` attaches over mosh to `hctui` on a remote host),
+`panel.files`/`changes`/`refresh`/`close`, and the dialog commands
+`__tab.new`, `__sidebar`.
 
 ---
 
@@ -268,11 +270,7 @@ live agent the core reports, whether or not a space holds its pane.
   shortened), status spinner / "Needs you" / done dot, and the four buttons
   (split right, split down, zoom/unzoom, close) — **done** (the buttons are
   always shown; the folder is `~`-shortened).
-- The body is the live terminal or the agent's chat, with ` Chat ` / ` Term `
-  in the header to switch (`^E` / `^T` too). A coding agent opens on its
-  chat, since that is what people watch; a shell opens on its terminal. On
-  the chat side the message box takes the keys and shows the caret; a click
-  anywhere in the box takes the keys back from the pane.
+- The body is always the live terminal.
 
 ### 4.7 Picker (`picker` mod, go to)
 - A search field; spaces with something that needs you first (blocked

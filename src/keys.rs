@@ -1,16 +1,15 @@
-//! Keys: the app's own chords, the composer's text, and everything else to the
-//! program, encoded for the modes it set. Every chord that isn't the program's
-//! names a [`crate::command::Action`] and goes through `run_action`, so the
-//! app's keys and the app's commands can never disagree.
+//! Keys: the app's own chords, and everything else to the program, encoded for
+//! the modes it set. Every chord that isn't the program's names a
+//! [`crate::command::Action`] and goes through `run_action`, so the app's keys
+//! and the app's commands can never disagree.
 //!
 //! Plain ctrl+letters and ctrl+[ stay with the program: shells and editors
 //! need them. The app takes ctrl+shift+letter, ctrl+alt, alt+arrows, and the
 //! few unmodified keys it documents.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use serde_json::json;
 
-use crate::app::{App, Ask, Focus, Hit, RightSide};
+use crate::app::{App, Ask, Focus, Hit};
 use crate::command::Action;
 use crate::layout::Axis;
 use crate::term::View;
@@ -143,7 +142,6 @@ impl App {
         // A few unmodified keys the window keeps while it, not the program,
         // has the keys: the peek closes, the palette opens.
         match self.focus {
-            Focus::Composer => self.composer_key(key, ctrl, alt),
             Focus::Agents => self.agents_key(key),
             Focus::Tabs => self.tabs_key(key),
             Focus::Sidebar => self.sidebar_key(key),
@@ -170,7 +168,7 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::BackTab;
         let name = key_name(key.code, shift)?;
         // Plain ctrl+letters stay with the program unless bound to something
         // that is not a plain letter (ctrl+shift+...).
@@ -190,6 +188,10 @@ impl App {
                 "e" => Some("pane.split:down"),
                 "b" => Some("layout.toggle:sidebar"),
                 "f" => Some("terminal.search"),
+                "r" => Some("app.reload_config"),
+                "pageup" => Some("space.prev"),
+                "pagedown" => Some("space.next"),
+                "tab" => Some("tab.prev"),
                 _ => None,
             }
         } else if ctrl && alt && !shift {
@@ -200,17 +202,34 @@ impl App {
         } else if ctrl && !alt && !shift {
             // The window's own chords, the ones its help sheet documents.
             // ctrl+letters a program relies on are left to it: only the ones
-            // this window has always taken are here.
+            // this window takes are here.
             match name.as_str() {
-                "t" => Some("terminal.side_terminal"),
-                "e" => Some("terminal.side_chat"),
                 "b" => Some("layout.focus_sidebar"),
                 "k" => Some("app.picker"),
                 // ^N splits the pane right, as the help sheet says; the app's
                 // own new tab is ctrl+shift+t, which some terminals cannot send.
                 "n" => Some("pane.split:right"),
+                "," => Some("app.settings"),
                 "pageup" => Some("tab.prev"),
                 "pagedown" => Some("tab.next"),
+                "tab" => Some("tab.next"),
+                "1" => Some("tab.select:1"),
+                "2" => Some("tab.select:2"),
+                "3" => Some("tab.select:3"),
+                "4" => Some("tab.select:4"),
+                "5" => Some("tab.select:5"),
+                "6" => Some("tab.select:6"),
+                "7" => Some("tab.select:7"),
+                "8" => Some("tab.select:8"),
+                "9" => Some("tab.select:9"),
+                _ => None,
+            }
+        } else if alt && shift && !ctrl {
+            match name.as_str() {
+                "h" => Some("pane.swap:left"),
+                "l" => Some("pane.swap:right"),
+                "k" => Some("pane.swap:up"),
+                "j" => Some("pane.swap:down"),
                 _ => None,
             }
         } else if alt && !ctrl {
@@ -221,6 +240,8 @@ impl App {
                 "l" | "right" => Some("pane.go:right"),
                 "k" => Some("pane.go:up"),
                 "j" => Some("pane.go:down"),
+                "[" => Some("tab.prev"),
+                "]" => Some("tab.next"),
                 "1" => Some("space.select:1"),
                 "2" => Some("space.select:2"),
                 "3" => Some("space.select:3"),
@@ -232,8 +253,10 @@ impl App {
                 "9" => Some("space.select:9"),
                 _ => None,
             }
-        } else if ctrl && shift && !alt && matches!(name.as_str(), "pageup" | "pagedown") {
-            if name == "pageup" { Some("space.prev") } else { Some("space.next") }
+        } else if !ctrl && !alt && shift && name == "f2" {
+            Some("space.rename")
+        } else if !ctrl && !alt && !shift && name == "f2" {
+            Some("tab.rename")
         } else {
             None
         };
@@ -605,85 +628,9 @@ impl App {
         view.select(Some(((x, y), (x + m.len.saturating_sub(1), y))));
     }
 
-    fn composer_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
-        match key.code {
-            KeyCode::Enter if alt => self.composer_insert('\n'),
-            KeyCode::Enter => self.send(),
-            KeyCode::Tab => self.focus = Focus::Pane,
-            KeyCode::Esc => self.focus = Focus::Pane,
-            KeyCode::Backspace => self.composer_backspace(),
-            KeyCode::Delete => {
-                if self.composer_at < self.composer.len() {
-                    self.composer.remove(self.composer_at);
-                }
-            }
-            KeyCode::Left => {
-                if let Some(prev) = self.composer[..self.composer_at].chars().next_back() {
-                    self.composer_at -= prev.len_utf8();
-                }
-            }
-            KeyCode::Right => {
-                if let Some(next) = self.composer[self.composer_at..].chars().next() {
-                    self.composer_at += next.len_utf8();
-                }
-            }
-            KeyCode::Home => self.composer_at = 0,
-            KeyCode::End => self.composer_at = self.composer.len(),
-            // Page keys walk the chat transcript when the box is empty or the
-            // caret sits at the top/bottom edge; otherwise they move the caret,
-            // as the message is the thing being edited.
-            KeyCode::PageUp if self.composer.is_empty() || self.composer_at == 0 => {
-                if let Some(address) = self.focused_address() {
-                    self.scroll_chat_page(&address, true);
-                }
-            }
-            KeyCode::PageDown if self.composer.is_empty() || self.composer_at == self.composer.len() => {
-                if let Some(address) = self.focused_address() {
-                    self.scroll_chat_page(&address, false);
-                }
-            }
-            KeyCode::Char('a') if ctrl => self.composer_at = 0,
-            KeyCode::Char('e') if ctrl => self.composer_at = self.composer.len(),
-            KeyCode::Char('u') if ctrl => {
-                self.composer.clear();
-                self.composer_at = 0;
-            }
-            KeyCode::Char(c) if !ctrl => self.composer_insert(c),
-            _ => {}
-        }
-        true
-    }
-
-    fn composer_insert(&mut self, c: char) {
-        self.composer.insert(self.composer_at, c);
-        self.composer_at += c.len_utf8();
-    }
-
-    fn composer_backspace(&mut self) {
-        if let Some(prev) = self.composer[..self.composer_at].chars().next_back() {
-            self.composer_at -= prev.len_utf8();
-            self.composer.remove(self.composer_at);
-        }
-    }
-
-    /// Types the composer's text into the agent, then clears it. The text is
-    /// held by `Pending::Send` so a refused send puts it back, never drops it.
-    fn send(&mut self) {
-        let text = std::mem::take(&mut self.composer);
-        self.composer_at = 0;
-        let Some(address) = self.focused_address() else {
-            return;
-        };
-        let tag = self.core().new_tag();
-        self.pending.insert(tag, crate::app::Pending::Send { address: address.clone(), text: text.clone() });
-        // The core pastes, then submits, waiting out an unfinished draft.
-        self.core().call(tag, "terminal.send", json!({"terminal": address, "text": text}));
-    }
-
-    /// The sidebar's rows: ↑↓ walk them as drawn, Enter opens the one under
-    /// the keyboard, →/← go on to the tabs or back to the pane.
+    /// The agents panel's rows: ↑↓ walk them as drawn, Enter opens the one under
+    /// the keyboard, ← goes back to spaces, → goes on to tabs, Esc back to the pane.
     fn agents_key(&mut self, key: KeyEvent) -> bool {
-        // ↑↓ walk the agents panel; ←/→ go back to the pane or on to the tabs.
         let rows = self.agents_rows.clone();
         match key.code {
             KeyCode::Esc => {
@@ -691,7 +638,13 @@ impl App {
                 return true;
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = Focus::Pane;
+                self.focus = Focus::Sidebar;
+                self.sidebar_cursor = self
+                    .ws
+                    .active
+                    .clone()
+                    .map(Hit::Space)
+                    .or_else(|| self.sidebar_rows.first().cloned());
                 return true;
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
@@ -753,12 +706,12 @@ impl App {
     fn spaces_key(&mut self, key: KeyEvent) -> bool {
         let rows = self.sidebar_rows.clone();
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
                 self.focus = Focus::Pane;
                 return true;
             }
-            KeyCode::Right | KeyCode::Char('l') => {
-                if !self.agents_rows.is_empty() {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
                     self.sidebar_cursor =
                         self.focused_address().map(Hit::AgentRow).or_else(|| self.agents_rows.first().cloned());
@@ -787,6 +740,14 @@ impl App {
                 Hit::MachineHeader(machine) => {
                     self.toggle_machine(machine);
                 }
+                Hit::NewSpace => {
+                    self.focus = Focus::Pane;
+                    self.run_action(Action::new("space.new"));
+                }
+                Hit::NewSpaceOn(machine) => {
+                    self.focus = Focus::Pane;
+                    self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
+                }
                 _ => {}
             },
             _ => {}
@@ -805,8 +766,19 @@ impl App {
             KeyCode::Left
                 if self.tab_cursor.as_deref() == self.space().and_then(|s| s.tabs.first()).map(|t| t.id.as_str()) =>
             {
-                self.focus = Focus::Agents;
-                self.sidebar_cursor = self.focused_address().map(Hit::AgentRow);
+                if self.agents_open && !self.agents_rows.is_empty() {
+                    self.focus = Focus::Agents;
+                    self.sidebar_cursor =
+                        self.focused_address().map(Hit::AgentRow).or_else(|| self.agents_rows.first().cloned());
+                } else {
+                    self.focus = Focus::Sidebar;
+                    self.sidebar_cursor = self
+                        .ws
+                        .active
+                        .clone()
+                        .map(Hit::Space)
+                        .or_else(|| self.sidebar_rows.first().cloned());
+                }
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 let at = self.tab_cursor.as_ref().and_then(|id| self.space()?.tabs.iter().position(|t| t.id == *id));
@@ -832,30 +804,6 @@ impl App {
     /// Keys to the program, encoded for its modes. The app's own chords first.
     fn pane_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> bool {
         let Some(address) = self.focused_address() else { return false };
-        // Unmodified PageUp/PageDown walk the chat when the pane shows it; the
-        // composer is not in front then, so this is the person reading, not
-        // typing into the program.
-        if self.focus == Focus::Pane && self.side_of(&address) == Some(RightSide::Chat) && !ctrl && !alt && !shift {
-            match key.code {
-                KeyCode::PageUp => {
-                    self.scroll_chat_page(&address, true);
-                    return true;
-                }
-                KeyCode::PageDown => {
-                    self.scroll_chat_page(&address, false);
-                    return true;
-                }
-                KeyCode::Home => {
-                    self.scroll_chat(&address, i64::MAX, 1);
-                    return true;
-                }
-                KeyCode::End => {
-                    self.scroll_chat(&address, -i64::MAX, 1);
-                    return true;
-                }
-                _ => {}
-            }
-        }
         // Page keys on the live screen scroll its history; on a full-screen
         // program they go to it, as in any terminal.
         if shift {
@@ -869,7 +817,7 @@ impl App {
                 KeyCode::Home | KeyCode::End => {
                     let Some(view) = self.views.get_mut(&address) else { return false };
                     if key.code == KeyCode::Home {
-                        view.scroll(-(i64::MAX / 2));
+                        view.scroll_to_top();
                     } else {
                         view.scroll_to_bottom();
                     }
@@ -883,18 +831,14 @@ impl App {
         };
         let Some(view) = self.views.get(&address) else { return false };
         let bytes = view.key(&pressed, mods, &text);
-        view.input(self.core(), &bytes);
+        if let Some(core) = self.core.as_ref() {
+            view.input(core, &bytes);
+        }
         true
     }
 
     fn paste(&mut self, text: String) -> bool {
         match self.focus {
-            Focus::Composer => {
-                for c in text.chars() {
-                    self.composer_insert(c);
-                }
-                true
-            }
             Focus::Pane => self.paste_text(text),
             _ => false,
         }
@@ -914,11 +858,12 @@ impl App {
             MouseEventKind::Moved => {
                 let prev = self.hover;
                 self.hover = Some((ev.column, ev.row));
-                let hit = self.at(ev.column, ev.row);
-                // Hovering a context menu, new-tab menu, or palette moves the
-                // selection highlight smoothly with the pointer.
-                if let Some(menu) = self.menu.as_mut() {
-                    if let Some(Hit::Menu(i)) = hit
+                if self.menu.is_some() {
+                    let next = match self.at_ref(ev.column, ev.row) {
+                        Some(Hit::Menu(i)) => Some(*i),
+                        _ => None,
+                    };
+                    if let (Some(i), Some(menu)) = (next, self.menu.as_mut())
                         && i < menu.items.len()
                         && menu.pick != i
                     {
@@ -927,19 +872,26 @@ impl App {
                     }
                     return false;
                 }
-                if let Some(menu) = self.new_menu.as_mut() {
-                    let len = menu.rows().len();
-                    if let Some(Hit::NewMenuRow(i)) = hit
-                        && i < len
-                        && menu.pick != i
-                    {
-                        menu.pick = i;
-                        return true;
+                if self.new_menu.is_some() {
+                    let next = match self.at_ref(ev.column, ev.row) {
+                        Some(Hit::NewMenuRow(i)) => Some(*i),
+                        _ => None,
+                    };
+                    if let (Some(i), Some(menu)) = (next, self.new_menu.as_mut()) {
+                        let len = menu.rows().len();
+                        if i < len && menu.pick != i {
+                            menu.pick = i;
+                            return true;
+                        }
                     }
                     return false;
                 }
-                if let Some(palette) = self.palette.as_mut() {
-                    if let Some(Hit::Menu(i)) = hit
+                if self.palette.is_some() {
+                    let next = match self.at_ref(ev.column, ev.row) {
+                        Some(Hit::Menu(i)) => Some(*i),
+                        _ => None,
+                    };
+                    if let (Some(i), Some(palette)) = (next, self.palette.as_mut())
                         && palette.pick != i
                     {
                         palette.pick = i;
@@ -947,26 +899,33 @@ impl App {
                     }
                     return false;
                 }
+                let hit = self.at_ref(ev.column, ev.row);
+                let prev_hit = prev.and_then(|(x, y)| self.at_ref(x, y));
                 if self.settings_open {
-                    let prev_hit = prev.and_then(|(x, y)| self.at(x, y));
                     return hit != prev_hit;
                 }
                 // A pin button and hover highlight show on the agents row under
                 // the pointer, including when hovering its pin/fold buttons.
-                let over = match &hit {
-                    Some(Hit::AgentRow(address) | Hit::SubRow(address) | Hit::PinAgent(address) | Hit::FoldAgent(address)) => {
-                        Some(address.clone())
-                    }
+                let over = match hit {
+                    Some(
+                        Hit::AgentRow(address)
+                        | Hit::SubRow(address)
+                        | Hit::PinAgent(address)
+                        | Hit::FoldAgent(address),
+                    ) => Some(address.as_str()),
                     _ => None,
                 };
-                let changed = self.agents_hover != over;
-                self.agents_hover = over;
-                let prev_hit = prev.and_then(|(x, y)| self.at(x, y));
+                let changed = self.agents_hover.as_deref() != over;
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
                 let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
-                let is_peek_btn = |h: &Option<Hit>| matches!(h, Some(Hit::PeekKeep | Hit::PeekGo | Hit::PeekClose));
-                let peek_hover = (is_peek_btn(&hit) || is_peek_btn(&prev_hit)) && hit != prev_hit;
-                changed || header_hover || plus_hover || peek_hover
+                let is_peek_btn = |h: Option<&Hit>| matches!(h, Some(Hit::PeekKeep | Hit::PeekGo | Hit::PeekClose));
+                let peek_hover = (is_peek_btn(hit) || is_peek_btn(prev_hit)) && hit != prev_hit;
+                let divider_hover =
+                    matches!(hit, Some(Hit::SidebarDivider)) != matches!(prev_hit, Some(Hit::SidebarDivider));
+                if changed {
+                    self.agents_hover = over.map(str::to_owned);
+                }
+                changed || header_hover || plus_hover || peek_hover || divider_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
@@ -982,9 +941,14 @@ impl App {
         self.hits.iter().find(|(h, r)| h == &hit && r.contains((x, y).into())).map(|(_, r)| *r)
     }
 
+    /// What was clicked at a screen point, borrowed without cloning.
+    fn at_ref(&self, x: u16, y: u16) -> Option<&Hit> {
+        self.hits.iter().rev().find(|(_, r)| r.contains((x, y).into())).map(|(h, _)| h)
+    }
+
     /// What was clicked at a screen point, if anything.
     fn at(&self, x: u16, y: u16) -> Option<Hit> {
-        self.hits.iter().rev().find(|(_, r)| r.contains((x, y).into())).map(|(h, _)| h.clone())
+        self.at_ref(x, y).cloned()
     }
 
     /// The program's mouse first when it asked for it and shift doesn't take
@@ -1029,22 +993,9 @@ impl App {
         }
         let pane = self.pane_at(ev.column, ev.row);
         let Some(pane) = pane else { return false };
-        let address = self
-            .ws
-            .spaces
-            .iter()
-            .flat_map(|s| s.tabs.iter())
-            .find_map(|t| t.root.get_pane(&pane))
-            .map(|p| p.terminal.clone());
+        let address = self.address_of_pane(&pane);
         let Some(address) = address else { return false };
         let plain = mods == vt::Mods::default();
-        // Over the chat, the wheel walks the transcript, not the terminal's
-        // history: the chat is what the person is reading there.
-        if self.side_of(&address) == Some(RightSide::Chat) {
-            let viewport = self.chat_viewport_rows(&address) as usize;
-            self.scroll_chat(&address, if up { 3 } else { -3 }, viewport);
-            return true;
-        }
         let to_program = plain && self.focus == Focus::Pane && self.views.get(&address).is_some_and(View::takes_mouse);
         let core = self.core.as_ref();
         let Some(view) = self.views.get_mut(&address) else { return false };
@@ -1106,9 +1057,17 @@ impl App {
                 Some(Hit::MachineConnect(name)) => {
                     self.run_action(Action::new("machine.connect").with("machine", name));
                 }
+                Some(Hit::MachineMosh(name)) => {
+                    self.settings_open = false;
+                    self.run_action(Action::new("machine.mosh").with("target", name));
+                }
+                Some(Hit::MoshMachine) => {
+                    self.settings_open = false;
+                    self.open_mosh_menu();
+                }
                 Some(Hit::AddMachine) => {
                     self.settings_open = false;
-                    self.ask(Ask::Machine, Action::new("machine.add"));
+                    self.open_add_machine_menu();
                 }
                 _ if !inside_overlay => {
                     self.settings_open = false;
@@ -1195,8 +1154,22 @@ impl App {
             return self.run_action(Action::new("tab.rename").with("id", id));
         }
         // A click on a divider starts dragging it.
-        if let Some(Hit::Divider(tab, index)) = self.at(x, y) {
-            self.divider_drag = Some((tab, index, x));
+        if let Some(Hit::Divider(tab, pane, axis)) = self.at(x, y) {
+            let start = match axis {
+                Axis::Row => x,
+                Axis::Column => y,
+            };
+            self.divider_drag = Some((tab, pane, axis, start));
+            return true;
+        }
+        // The sidebar's right edge drags left/right to resize; double-click
+        // snaps it back to the default width.
+        if matches!(self.at(x, y), Some(Hit::SidebarDivider)) {
+            if double {
+                self.sidebar_width = crate::app::SIDEBAR_DEFAULT_WIDTH;
+                return true;
+            }
+            self.sidebar_drag = true;
             return true;
         }
         match self.at(x, y) {
@@ -1209,15 +1182,11 @@ impl App {
                     .map(|(_, r)| *r);
                 let Some(area) = area else { return false };
                 let cell = (x - area.x, y - area.y);
-                let _ = self.focus_pane(&pane);
+                if !pane.is_empty() {
+                    let _ = self.focus_pane(&pane);
+                }
                 self.focus = Focus::Pane;
-                let address = self
-                    .ws
-                    .spaces
-                    .iter()
-                    .flat_map(|s| s.tabs.iter())
-                    .find_map(|t| t.root.get_pane(&pane))
-                    .map(|p| p.terminal.clone());
+                let address = self.address_of_pane(&pane);
                 // Ctrl+click: an address under the pointer peeks that terminal,
                 // a URL opens with the system, as the app's links do.
                 if mods.ctrl
@@ -1234,7 +1203,9 @@ impl App {
                     let event =
                         vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
                     let bytes = view.mouse(event);
-                    view.input(self.core(), &bytes);
+                    if let Some(core) = self.core.as_ref() {
+                        view.input(core, &bytes);
+                    }
                     return true;
                 }
                 // Ours: the body starts a text selection.
@@ -1245,10 +1216,6 @@ impl App {
                 {
                     view.select(None);
                 }
-                true
-            }
-            Some(Hit::Composer) => {
-                self.focus = Focus::Composer;
                 true
             }
             Some(Hit::Tab(id)) => {
@@ -1266,37 +1233,12 @@ impl App {
                 self.switch_space(id);
                 true
             }
-            Some(Hit::Chat) => {
-                self.set_side(RightSide::Chat);
-                self.focus = Focus::Composer;
-                true
-            }
-            Some(Hit::Terminal) => {
-                self.set_side(RightSide::Terminal);
-                self.focus = Focus::Pane;
-                true
-            }
             Some(Hit::NewSpace) => {
                 self.run_action(Action::new("space.new"));
                 true
             }
             Some(Hit::AddMachine) => {
-                // The ssh config's hosts are offered first, then a typed one.
-                let hosts = self.ssh_hosts();
-                if hosts.is_empty() {
-                    self.ask(Ask::Machine, Action::new("machine.add"));
-                    return true;
-                }
-                let mut items: Vec<(String, Action)> = hosts
-                    .into_iter()
-                    .map(|host| {
-                        let action = Action::new("machine.add").with("target", host.clone()).with("name", host.clone());
-                        (format!("Add {host}"), action)
-                    })
-                    .collect();
-                items.push(("Type a target…".into(), Action::new("__machine.ask")));
-                let at = ratatui::layout::Rect { x: 1, y: 1, width: 30, height: items.len() as u16 + 2 };
-                self.menu = Some(crate::app::Menu { title: "Add a machine".into(), items, pick: 0, at });
+                self.open_add_machine_menu();
                 true
             }
             Some(Hit::NewSpaceOn(machine)) => {
@@ -1371,6 +1313,13 @@ impl App {
             Some(Hit::MachineConnect(machine)) => {
                 self.run_action(Action::new("machine.connect").with("machine", machine))
             }
+            Some(Hit::MachineMosh(machine)) => {
+                self.run_action(Action::new("machine.mosh").with("target", machine))
+            }
+            Some(Hit::MoshMachine) => {
+                self.open_mosh_menu();
+                true
+            }
             Some(Hit::PanelFiles) => self.run_action(Action::new("panel.files")),
             Some(Hit::PanelChanges) => self.run_action(Action::new("panel.changes")),
             Some(Hit::PanelClose) => {
@@ -1436,7 +1385,7 @@ impl App {
                 true
             }
             Some(Hit::SettingsTab(_) | Hit::SettingsTheme(_) | Hit::SettingsSounds | Hit::SettingsReload) => true,
-            Some(Hit::Divider(..)) => true,
+            Some(Hit::Divider(..) | Hit::SidebarDivider) => true,
             None => false,
         }
     }
@@ -1546,27 +1495,25 @@ impl App {
             self.open_agent_menu(&address, x, y);
             return true;
         }
-        // A machine's header: reconnect, rename or forget it.
+        // A machine's header: reconnect, open mosh (for ssh machines), rename or forget it.
         if let Some(Hit::MachineHeader(machine)) = self.at(x, y)
             && let Some(name) = machine
         {
-            let items = vec![
+            let is_via = self.model.machines.get(&name).is_some_and(|m| m.via);
+            let mut items = vec![
                 ("Connect now".to_string(), Action::new("machine.connect").with("machine", name.clone())),
-                ("Rename".to_string(), Action::new("machine.rename").with("machine", name.clone())),
-                ("Forget".to_string(), Action::new("machine.rm").with("machine", name.clone())),
             ];
+            if !is_via {
+                items.push(("Open mosh".to_string(), Action::new("machine.mosh").with("target", name.clone())));
+            }
+            items.push(("Rename".to_string(), Action::new("machine.rename").with("machine", name.clone())));
+            items.push(("Forget".to_string(), Action::new("machine.rm").with("machine", name.clone())));
             let at = ratatui::layout::Rect { x, y, width: 22, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: name, items, pick: 0, at });
             return true;
         }
         if let Some(pane) = self.pane_at(x, y) {
-            let address = self
-                .ws
-                .spaces
-                .iter()
-                .flat_map(|s| s.tabs.iter())
-                .find_map(|t| t.root.get_pane(&pane))
-                .map(|p| p.terminal.clone());
+            let address = self.address_of_pane(&pane);
             // Right-click opens Herdr's menu by default (as herdr-app does);
             // only terminals opted in with `herdr.right-click=program` forward
             // plain right-clicks to a mouse-tracking program. Shift+right-click
@@ -1591,9 +1538,17 @@ impl App {
                     y: y.saturating_sub(area.y),
                     mods: vt::Mods::default(),
                 };
-                if let Some(view) = self.views.get(&address) {
+                if let Some(view) = self.views.get(&address)
+                    && let Some(core) = self.core.as_ref()
+                {
                     let bytes = view.mouse(event);
-                    view.input(self.core(), &bytes);
+                    view.input(core, &bytes);
+                }
+                return true;
+            }
+            if pane.is_empty() {
+                if let Some(address) = address {
+                    self.open_agent_menu(&address, x, y);
                 }
                 return true;
             }
@@ -1614,18 +1569,18 @@ impl App {
         }
         // A space: rename, worktrees, or close.
         if let Some(Hit::Space(id)) = self.at(x, y) {
+            let space_folder = self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default();
+            let space_machine = self.ws.space_by_id(&id).and_then(|s| s.machine.clone());
+            let mut wt_new = Action::new("worktree.new").with("folder", space_folder.clone());
+            let mut wt_open = Action::new("worktree.open").with("folder", space_folder);
+            if let Some(m) = space_machine {
+                wt_new = wt_new.with("machine", m.clone());
+                wt_open = wt_open.with("machine", m);
+            }
             let mut items = vec![
                 ("Rename".to_string(), Action::new("space.rename").with("id", id.clone())),
-                (
-                    "New worktree".to_string(),
-                    Action::new("worktree.new")
-                        .with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default()),
-                ),
-                (
-                    "Open worktree".to_string(),
-                    Action::new("worktree.open")
-                        .with("folder", self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default()),
-                ),
+                ("New worktree".to_string(), wt_new),
+                ("Open worktree".to_string(), wt_open),
             ];
             // A linked worktree can be removed; the main checkout cannot.
             if self.is_worktree_space(&id) {
@@ -1734,6 +1689,19 @@ impl App {
     /// Extends the pane selection under the pointer, or drags a divider or a
     /// pane by its header.
     fn drag_to(&mut self, x: u16, y: u16) -> bool {
+        if self.sidebar_drag {
+            if !self.sidebar_open {
+                self.sidebar_drag = false;
+                return false;
+            }
+            self.hover = Some((x, y));
+            let next = x.clamp(crate::app::SIDEBAR_MIN_WIDTH, self.sidebar_max_width());
+            if next != self.sidebar_width {
+                self.sidebar_width = next;
+                return true;
+            }
+            return false;
+        }
         if self.tab_drag.is_some() || self.space_drag.is_some() {
             // The drop point is read on release.
             self.hover = Some((x, y));
@@ -1744,19 +1712,21 @@ impl App {
             self.hover = Some((x, y));
             return true;
         }
-        if let Some((tab, index, from)) = self.divider_drag.clone() {
-            let delta = x as i32 - from as i32;
+        if let Some((tab, pane, axis, from)) = self.divider_drag.clone() {
+            let now = match axis {
+                Axis::Row => x,
+                Axis::Column => y,
+            };
+            let delta = now as i32 - from as i32;
             if delta != 0
                 && let Some(t) = self.ws.tab_mut(&tab)
             {
-                let sign = if delta > 0 { 1.0 } else { -1.0 };
-                // The pane left of the divider grows toward the right.
-                let left = t.root.panes().get(index).map(|p| p.id.clone());
-                if let Some(left) = left {
-                    t.root.resize(&left, Axis::Row, sign * 0.02);
-                }
+                let sign = (delta as f32 * 0.25).clamp(-2.0, 2.0);
+                t.root.resize(&pane, axis, sign);
+                self.divider_drag = Some((tab, pane, axis, now));
+                return true;
             }
-            return true;
+            return false;
         }
         let Some((pane, start)) = self.drag.clone() else { return false };
         let Some(area) = self
@@ -1770,13 +1740,7 @@ impl App {
         };
         let end = (x.saturating_sub(area.x), y.saturating_sub(area.y));
         self.selection = Some((start, end));
-        let address = self
-            .ws
-            .spaces
-            .iter()
-            .flat_map(|s| s.tabs.iter())
-            .find_map(|t| t.root.get_pane(&pane))
-            .map(|p| p.terminal.clone());
+        let address = self.address_of_pane(&pane);
         if let Some(address) = address
             && let Some(view) = self.views.get_mut(&address)
         {
@@ -1788,6 +1752,10 @@ impl App {
     /// Ends a drag: a pane dropped on another swaps them, a selection goes to
     /// the clipboard.
     fn drag_end(&mut self) -> bool {
+        if self.sidebar_drag {
+            self.sidebar_drag = false;
+            return true;
+        }
         // A tab or space dropped over another reorders it; released on itself
         // (or nothing) it was a click.
         if let Some(from) = self.tab_drag.take() {
@@ -1806,13 +1774,22 @@ impl App {
             if let Some(Hit::Space(to)) = over
                 && to != from
             {
-                let index = self.ws.spaces.iter().position(|s| s.id == to).map(|i| i + 1);
+                let machine = self.ws.space_by_id(&from).and_then(|s| s.machine.clone());
+                let index = self
+                    .ws
+                    .spaces
+                    .iter()
+                    .filter(|s| s.machine == machine)
+                    .position(|s| s.id == to)
+                    .map(|i| i + 1);
                 if let Some(index) = index {
                     return self.run_action(Action::new("space.move").with("id", from).with("index", index as i64));
                 }
             }
         }
-        if self.divider_drag.take().is_some() {
+        if let Some((tab, _, _, _)) = self.divider_drag.take() {
+            let machine = self.ws.space_of_tab(&tab).and_then(|s| s.machine.clone());
+            self.save_document(machine);
             return true;
         }
         if let Some((from, _)) = self.pane_drag.take() {
@@ -1827,7 +1804,7 @@ impl App {
                 return false;
             };
             let Hit::Pane(target) = target.0.clone() else { return false };
-            if target != from {
+            if !target.is_empty() && target != from {
                 return self.run_action(Action::new("pane.swap").with("pane", from).with("target", target));
             }
             return false;
@@ -1835,13 +1812,7 @@ impl App {
         let drag = self.drag.take();
         let Some(range) = self.selection.take() else { return false };
         let Some((pane, _)) = drag else { return false };
-        let address = self
-            .ws
-            .spaces
-            .iter()
-            .flat_map(|s| s.tabs.iter())
-            .find_map(|t| t.root.get_pane(&pane))
-            .map(|p| p.terminal.clone());
+        let address = self.address_of_pane(&pane);
         let Some(address) = address else { return false };
         let Some(view) = self.views.get(&address) else { return false };
         let text = view.selection_text(range);
@@ -1875,17 +1846,29 @@ impl App {
     pub(crate) fn open_focused(&mut self) {
         if let Some(address) = self.focused_address() {
             self.attach(&address);
-            // A chat has its message box in front: the keys belong there, not
-            // to the terminal hidden behind it.
-            self.focus_on_shown();
         }
+    }
+
+    /// Resolves a pane id (or `""` for the active peek overlay) to its terminal
+    /// address.
+    pub(crate) fn address_of_pane(&self, pane: &str) -> Option<String> {
+        if pane.is_empty() {
+            return self.peek.as_ref().map(|p| p.address.clone());
+        }
+        self.ws
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find_map(|t| t.root.get_pane(pane))
+            .map(|p| p.terminal.clone())
     }
 }
 
 /// A key as `keys.json` names it: `ctrl-shift-p`, `alt-left`, `f2`,
 /// `pagedown`. None for a key with no name there.
 pub fn chord_name(key: KeyEvent) -> Option<String> {
-    let base = key_name(key.code, key.modifiers.contains(KeyModifiers::SHIFT))?;
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::BackTab;
+    let base = key_name(key.code, shift)?;
     let mut parts = Vec::new();
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         parts.push("ctrl");
@@ -1895,7 +1878,7 @@ pub fn chord_name(key: KeyEvent) -> Option<String> {
     }
     // Shift is its own part unless the key is a letter that already says it
     // (the app's files write `ctrl-shift-p`).
-    if key.modifiers.contains(KeyModifiers::SHIFT) {
+    if shift {
         parts.push("shift");
     }
     parts.push(&base);
@@ -1916,7 +1899,7 @@ fn key_name(code: KeyCode, _shift: bool) -> Option<String> {
         KeyCode::Home => "home".into(),
         KeyCode::End => "end".into(),
         KeyCode::Enter => "enter".into(),
-        KeyCode::Tab => "tab".into(),
+        KeyCode::Tab | KeyCode::BackTab => "tab".into(),
         KeyCode::Backspace => "backspace".into(),
         KeyCode::Esc => "esc".into(),
         KeyCode::Delete => "delete".into(),
@@ -2101,12 +2084,12 @@ fn alacritty_mode_default() -> alacritty_terminal::term::TermMode {
 /// text it types.
 fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(vt::Key, vt::Mods, String)> {
     use vt::{Key, NamedKey};
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::BackTab;
     let mods = vt::Mods { shift, ctrl, alt };
     let (pressed, ch) = match key.code {
         KeyCode::Char(c) => (Key::Char(c), Some(c)),
         KeyCode::Enter => (Key::Named(NamedKey::Enter), None),
-        KeyCode::Tab => (Key::Named(NamedKey::Tab), None),
+        KeyCode::Tab | KeyCode::BackTab => (Key::Named(NamedKey::Tab), None),
         KeyCode::Backspace => (Key::Named(NamedKey::Backspace), None),
         KeyCode::Esc => (Key::Named(NamedKey::Escape), None),
         KeyCode::Delete => (Key::Named(NamedKey::Delete), None),
@@ -2144,6 +2127,134 @@ mod tests {
         assert_eq!(encode(press('x'), false, true), Some(alt_x));
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(encode(up, false, false), Some((Key::Named(NamedKey::Up), vt::Mods::default(), String::new())));
+        // BackTab encodes as Shift+Tab so programs like Claude Code / fzf / vim receive it.
+        let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(
+            encode(backtab, false, false),
+            Some((Key::Named(NamedKey::Tab), vt::Mods { shift: true, ..vt::Mods::default() }, String::new()))
+        );
+        assert_eq!(chord_name(KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL)), Some("ctrl-shift-tab".into()));
+    }
+
+    #[test]
+    fn fallback_chords_cover_space_paging_tab_switching_and_leave_ctrl_e_t_to_program() {
+        let app = App::new();
+        assert_eq!(
+            app.chord(KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT)).map(|a| a.name),
+            Some("space.prev".into())
+        );
+        assert_eq!(
+            app.chord(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL | KeyModifiers::SHIFT)).map(|a| a.name),
+            Some("space.next".into())
+        );
+        assert_eq!(
+            app.chord(KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL)).map(|a| a.name),
+            Some("tab.prev".into())
+        );
+        assert_eq!(
+            app.chord(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT | KeyModifiers::SHIFT)).map(|a| a.name),
+            Some("pane.swap".into())
+        );
+        assert_eq!(app.chord(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).map(|a| a.name), Some("tab.rename".into()));
+        assert_eq!(app.chord(KeyEvent::new(KeyCode::F(2), KeyModifiers::SHIFT)).map(|a| a.name), Some("space.rename".into()));
+        // Plain ctrl+e and ctrl+t are no longer stolen (chat removed).
+        assert!(app.chord(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)).is_none());
+        assert!(app.chord(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)).is_none());
+    }
+
+    #[test]
+    fn sidebar_agents_and_tabs_keyboard_focus_navigation_works() {
+        let mut app = App::new();
+        let pane1 = crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() };
+        let pane2 = crate::layout::Pane { id: "p2".into(), terminal: "t2".into(), size: Default::default(), name: String::new() };
+        let mut sp1 = crate::workspace::Space::new("sp1", "one", "/one", None, crate::workspace::Tab::new("tb1", "first", pane1));
+        sp1.tabs.push(crate::workspace::Tab::new("tb2", "second", pane2));
+        let sp2 = crate::workspace::Space::new(
+            "sp2",
+            "two",
+            "/two",
+            None,
+            crate::workspace::Tab::new(
+                "tb3",
+                "third",
+                crate::layout::Pane { id: "p3".into(), terminal: "t3".into(), size: Default::default(), name: String::new() },
+            ),
+        );
+        app.ws.add_space(sp1);
+        app.ws.add_space(sp2);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t1".into(),
+            crate::model::Terminal { address: "t1".into(), agent: "claude".into(), state: "working".into(), live: true, ..Default::default() },
+        );
+        app.model.terminals.insert(
+            "t2".into(),
+            crate::model::Terminal { address: "t2".into(), agent: "codex".into(), state: "idle".into(), live: true, ..Default::default() },
+        );
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        // ^B opens sidebar focus on spaces.
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.sidebar_cursor, Some(Hit::Space("sp1".into())));
+
+        // Down picks sp2, Enter switches to sp2 and returns to Pane.
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(app.sidebar_cursor, Some(Hit::Space("sp2".into())));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.ws.active.as_deref(), Some("sp2"));
+        assert_eq!(app.focus, Focus::Pane);
+
+        // ^B -> Right enters Agents (since live agents exist), 's' cycles sort, Right enters Tabs, Left back to Agents -> Sidebar -> Pane.
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), None);
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(app.focus, Focus::Agents);
+        assert_eq!(app.agents_sort, crate::agents::Sort::Priority);
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), None);
+        assert_eq!(app.agents_sort, crate::agents::Sort::Grouped);
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(app.focus, Focus::Tabs);
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(app.focus, Focus::Agents);
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(app.focus, Focus::Pane);
+    }
+
+    #[test]
+    fn dragging_horizontal_and_vertical_pane_dividers_resizes_panes() {
+        let mut app = App::new();
+        let mut root = crate::layout::Node::pane("p1", "t1");
+        root.split("p1", Axis::Row, crate::layout::Node::pane("p2", "t2"), "s1");
+        root.split("p2", Axis::Column, crate::layout::Node::pane("p3", "t3"), "s2");
+        let mut tab = crate::workspace::Tab::new("tb1", "grid", crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() });
+        tab.root = root;
+        app.ws.add_space(crate::workspace::Space::new("sp1", "repo", "/repo", None, tab));
+        app.ws.active = Some("sp1".into());
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        let h_div = app.hits.iter().find(|(h, _)| matches!(h, Hit::Divider(_, _, Axis::Row))).map(|(_, r)| *r).expect("row divider");
+        let v_div = app.hits.iter().find(|(h, _)| matches!(h, Hit::Divider(_, _, Axis::Column))).map(|(_, r)| *r).expect("column divider");
+
+        // Drag row divider right -> p1 grows.
+        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: h_div.x, row: h_div.y + 1, modifiers: KeyModifiers::NONE });
+        app.mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: h_div.x + 4, row: h_div.y + 1, modifiers: KeyModifiers::NONE });
+        app.mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: h_div.x + 4, row: h_div.y + 1, modifiers: KeyModifiers::NONE });
+        let crate::layout::Node::Row { sizes, .. } = &app.ws.spaces[0].tabs[0].root else { panic!() };
+        let w = |s: crate::layout::Size| match s { crate::layout::Size::Weight(v) => v, _ => 0.0 };
+        assert!(w(sizes[0]) > w(sizes[1]), "dragging row divider right widens left child: {sizes:?}");
+
+        // Drag column divider down -> p2 grows.
+        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: v_div.x + 1, row: v_div.y, modifiers: KeyModifiers::NONE });
+        app.mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: v_div.x + 1, row: v_div.y + 2, modifiers: KeyModifiers::NONE });
+        app.mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: v_div.x + 1, row: v_div.y + 2, modifiers: KeyModifiers::NONE });
+        let crate::layout::Node::Column { sizes, .. } = app.ws.spaces[0].tabs[0].root.find("s2").unwrap() else { panic!() };
+        assert!(w(sizes[0]) > w(sizes[1]), "dragging column divider down grows top child: {sizes:?}");
     }
 
     #[test]
@@ -2286,5 +2397,163 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.settings_open, "clicking outside closes settings");
+    }
+
+    #[test]
+    fn dragging_the_sidebar_divider_resizes_clamps_and_double_click_resets() {
+        let mut app = App::new();
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        let divider = app
+            .hits
+            .iter()
+            .find(|(h, _)| *h == Hit::SidebarDivider)
+            .map(|(_, r)| *r)
+            .expect("the sidebar divider hit area");
+        assert_eq!(divider.x, crate::app::SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(divider.width, 1);
+
+        // Hovering onto and off the divider triggers a redraw for the highlight.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: divider.x,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: divider.x - 1,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+
+        // Press on the divider and drag right -> widens the sidebar.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider.x,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.sidebar_drag);
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 46,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.sidebar_width, 46);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws");
+        let moved_divider = app
+            .hits
+            .iter()
+            .find(|(h, _)| *h == Hit::SidebarDivider)
+            .map(|(_, r)| *r)
+            .expect("the moved divider");
+        assert_eq!(moved_divider.x, 46, "divider follows the resized sidebar");
+
+        // Drag left -> narrows, clamped at SIDEBAR_MIN_WIDTH.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 20,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.sidebar_width, 20);
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 4,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.sidebar_width, crate::app::SIDEBAR_MIN_WIDTH);
+
+        // Drag past the right edge -> clamped so divider + main(20) still fit.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 115,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.sidebar_width, 99);
+
+        // Release ends the drag; subsequent drags do not resize.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 115,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.sidebar_drag);
+        assert!(!app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 50,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.sidebar_width, 99);
+
+        // Double-clicking the divider snaps back to the default width.
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws");
+        app.last_press = None;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 99,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 99,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 99,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.sidebar_width, crate::app::SIDEBAR_DEFAULT_WIDTH);
+        assert!(!app.sidebar_drag);
+    }
+
+    #[test]
+    fn sidebar_drag_respects_open_right_panel_width() {
+        let mut app = App::new();
+        app.panel = crate::app::Panel::Files(crate::app::FilesPanel {
+            folder: "/repo".into(),
+            machine: None,
+            root: Vec::new(),
+            open: std::collections::BTreeMap::new(),
+            preview: None,
+            marks: std::collections::BTreeMap::new(),
+            error: None,
+        });
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        let divider_x = app
+            .hits
+            .iter()
+            .find(|(h, _)| *h == Hit::SidebarDivider)
+            .map(|(_, r)| r.x)
+            .expect("divider");
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider_x,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 80,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        // 100 total - 40 panel - 20 main - 1 divider = 39 max sidebar width.
+        assert_eq!(app.sidebar_width, 39);
     }
 }

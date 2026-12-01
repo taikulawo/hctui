@@ -334,6 +334,42 @@ fn a_query_finds_every_occurrence_on_screen_and_in_history() {
     assert!(found.iter().all(|m| m.len == 6));
     assert_eq!(t.find("NEEDLE").len(), 3, "case does not matter");
     assert!(t.find("").is_empty());
+
+    // Scrollback history is searched even while the viewport is at the bottom (offset 0).
+    let mut hist = screen(20, 3);
+    plain(&mut hist, "old needle zero\r\n");
+    for i in 1..15 {
+        plain(&mut hist, &format!("filler line {i}\r\n"));
+    }
+    plain(&mut hist, "live needle now");
+    assert_eq!(hist.viewport_offset(), 0);
+    let matches = hist.find("needle");
+    assert_eq!(matches.len(), 2, "finds both scrollback and live screen matches: {matches:?}");
+    assert!(matches[0].line < 0, "first match is in scrollback history: {:?}", matches[0]);
+    assert!(matches[1].line >= 0, "second match is on the live screen: {:?}", matches[1]);
+}
+
+#[test]
+fn visit_frame_matches_frame_for_styles_wide_chars_selection_and_cursor() {
+    let mut t = screen(8, 2);
+    plain(&mut t, "\x1b[1;31m中\x1b[0ma\r\n\x1b[7mB\x1b[0m");
+    t.set_selection(Some(((2, 0), (2, 0))));
+    let frame = t.frame();
+    let mut visited = vec![(String::new(), [0u8; 3], [0u8; 3], CellAttrs::default()); 16];
+    let meta = t.visit_frame(|x, y, ch, extra, fg, bg, attrs| {
+        let text = extra.map(str::to_owned).unwrap_or_else(|| ch.to_string());
+        visited[y as usize * 8 + x as usize] = (text, fg, bg, attrs);
+    });
+    assert_eq!((meta.cols, meta.rows), (frame.cols, frame.rows));
+    assert_eq!(meta.cursor, frame.cursor);
+    assert_eq!(visited[0].0, "中");
+    assert!(visited[0].3.bold);
+    assert_eq!(visited[0].1, [0xcc, 0x66, 0x66]);
+    assert_eq!(visited[1].0, " ");
+    assert_eq!(visited[2].0, "a");
+    assert!(visited[2].3.inverse, "selected cell is inverted");
+    assert_eq!(visited[8].0, "B");
+    assert!(visited[8].3.inverse, "SGR inverse cell is inverted");
 }
 
 #[test]

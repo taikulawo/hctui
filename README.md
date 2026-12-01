@@ -2,20 +2,20 @@
 
 A terminal window on [herdr-core](../herdr-core), the same window the desktop
 app is, in a terminal. The core runs the programs; this draws them: spaces and
-their tabs and splits on the left, the agents it can see, the focused pane as
-a live terminal or as the agent's chat, and a composer that types into it.
+their tabs and splits on the left, the agents it can see, and each pane as a
+live terminal.
 
 ```
- ▤ Herdr        ^P ^B │ ▸ 1 × ✦ 2 ●                    Files Diff + ^T
+ ▤ Herdr        ^P ^B │ ▸ 1 × ✦ 2 ●                    Files Diff +
  Spaces Agents 2     │ ▸ build  /repo      ⊟ ⊞ ⤢ ×  ▸ sh  /repo   ⊟ ⊞ ⤢ ×
  ─────────────────────┼────────────────────────────────────────────────────
  ▤ This computer ● +  │  right pane           │ the program, as it drew it
  H repo /data00/co…   │                       │
  ✦ 1 agent      ◐ now │                       │
  ▸ 2 build      ○ now │                       │
- + New space          │  ┌ Message claude ─────────────────────────────┐
- + Add machine        │  │ + Enter send · Alt+Enter newline           │
-                      │  └────────────────────────────────────────────┘
+ + New space          │                       │
+ + Add machine        │                       │
+                      │                       │
  ◦ hctui ? help …     │                                       quit ^Q
 ```
 
@@ -31,16 +31,24 @@ cargo run --release
 ```
 
 It talks to the core through `hc connect`, so it reaches the same core `hc`
-does (`HC_SESSION` picks one) and `hc` starts it when none is running. The only
-requirement is `hc` on `PATH`. On first run it writes `~/.config/hctui/`
-with a default `keys.json` and `settings.json`, both editable.
+does (`HC_SESSION` or `--session <name>` picks one) and `hc` starts it when
+none is running. The only requirement is `hc` on `PATH`. On first run it writes
+`~/.config/hctui/` with a default `keys.json` and `settings.json`, both
+editable.
+
+To attach over [Mosh](https://mosh.org) to `hctui` running on a remote machine
+(UDP roaming and disconnect resilience for the whole TUI):
+
+```sh
+hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
+```
 
 ## What it does, as the desktop app does
 
 - **Spaces** are folders, grouped under the computer they live on. Each holds
   tabs; each tab holds panes split right or down. The structure is the core's:
   it is read from and written to the shared document, so every client agrees.
-- **Panes** are the app's panes: a terminal or a chat, split right (^N,
+- **Panes** are the app's panes: live terminals, split right (^N,
   ⇧^O) or down (⇧^E), zoomed (⇧^Z), resized by dragging the divider,
   swapped by dragging a pane's header, renamed from its menu.
 - **Tabs** are work in a space: new (⇧^T), closed (⇧^W), renamed (F2),
@@ -49,7 +57,10 @@ with a default `keys.json` and `settings.json`, both editable.
   machine's `+`; closed, renamed, or moved from the command palette.
 - **Machines** are the computers the core reaches (`hc machine add`); spaces
   are grouped under each, and a terminal there is `vps/t7`. A machine's header
-  right-clicks to connect now, rename or forget it (forgetting asks first).
+  right-clicks to connect now, open a local `mosh` terminal (`machine.mosh`),
+  rename or forget it (forgetting asks first). `+ Add machine`, the Settings →
+  Machines sheet, and the command palette also offer `mosh` connections to
+  known SSH machines or `~/.ssh/config` hosts.
 - **Agents** lists every program that reports a status (OSC 7501), pinned
   first, then blocked > done > working > idle. "Done" and "idle" come from the
   shared `herdr.seen` label every client writes, so an agent you have looked at
@@ -57,9 +68,6 @@ with a default `keys.json` and `settings.json`, both editable.
   Sub-agents show under their parent as a tree (Space folds it; a kept
   sub-agent shows once, in the tree, unless pinned); a parent takes its most
   urgent sub-agent's place in the order, and a sub-agent is never "done".
-- **Chat** reads the agent's own transcript (Claude Code's or Codex's) and
-  folds its tool calls; ^E again opens them. The composer sends through the
-  core.
 - **Peek** shows a terminal with no pane of its own (a sub-agent, or one
   started elsewhere) over the tab; Enter keeps it as a tab.
 - **Files** and **Changes** panels read the focused pane's folder through the
@@ -83,7 +91,6 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 | key | what |
 | --- | --- |
 | ^P | every command by name; ^K goes to a space, tab or agent |
-| ^T | the pane as its live terminal; ^E the agent's chat (again: its tools) |
 | ^B | the sidebar: ↑↓ pick, Enter open |
 | ^N | split the pane right; ⇧^E down, ⇧^O right |
 | ⇧^T | a new tab; ⇧^W close it |
@@ -139,12 +146,12 @@ window, as `^Q` does.
 | `src/layout.rs` | a tab's pane tree: split, close, zoom, neighbor, rects |
 | `src/workspace.rs` | spaces, tabs and panes, and the shared document |
 | `src/model.rs` | terminals, machines, the agent list and its attention rules |
+| `src/mosh.rs` | mosh target parsing, command building, and CLI `--mosh` mode |
 | `src/command.rs` | every command and its arguments |
 | `src/actions.rs` | what each command does |
 | `src/config.rs` | `keys.json` and `settings.json` |
 | `src/files.rs` | the Files and Changes panels' calls and parsing |
 | `src/term.rs` | one terminal: attach, feed, encode keys, snapshot |
-| `src/chat.rs` | transcripts: find, read, parse, fold tool calls |
 | `src/app.rs` | the state and the loop |
 | `src/keys.rs` | keys and the mouse, as commands |
 | `src/ui.rs` | drawing only |

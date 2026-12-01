@@ -146,6 +146,12 @@ impl View {
         self.dirty = true;
     }
 
+    pub fn scroll_to_top(&mut self) {
+        self.screen.scroll_to_top();
+        self.offset = self.screen.viewport_offset();
+        self.dirty = true;
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.screen.scroll_to_bottom();
         self.offset = self.screen.viewport_offset();
@@ -181,8 +187,23 @@ impl View {
 
     /// The screen as it should look right now.
     pub fn frame(&mut self) -> Frame {
-        self.dirty = false;
-        self.title = self.screen.title();
+        if self.dirty {
+            self.dirty = false;
+            self.title = self.screen.title();
+        }
         self.screen.frame()
+    }
+
+    /// Visits every visible cell of the screen directly without allocating a
+    /// `Frame` or per-cell `String`s.
+    pub fn visit_frame(
+        &mut self,
+        draw_cell: impl FnMut(u16, u16, char, Option<&str>, crate::vt::Rgb, crate::vt::Rgb, crate::vt::CellAttrs),
+    ) -> crate::vt::FrameMeta {
+        if self.dirty {
+            self.dirty = false;
+            self.title = self.screen.title();
+        }
+        self.screen.visit_frame(draw_cell)
     }
 }

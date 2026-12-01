@@ -78,7 +78,6 @@ fn the_cursor_follows_what_the_program_wrote() {
     let mut window = Window::open(&session);
     window.until("the cursor", |w| w.app.views.get_mut(&address).is_some_and(|v| v.frame().cursor == Some((4, 2))));
     // The pane has keys, so the window draws the cursor cell inverted.
-    window.chord(crossterm::event::KeyCode::Char('t'), crossterm::event::KeyModifiers::CONTROL);
     assert_eq!(window.focus(), Focus::Pane);
 }
 
