@@ -181,6 +181,25 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("terminal.copy", "Copy the focused terminal's selection.", &[]),
     cmd("terminal.paste", "Paste into the focused terminal.", &[]),
+    cmd(
+        "terminal.paste_image",
+        "Paste a clipboard image to a remote terminal (else send Ctrl+V).",
+        &[],
+    ),
+    cmd(
+        "terminal.put",
+        "Send a local file to a terminal's machine and paste its path.",
+        &[("path", false, "Local file path; empty asks for one"), ("terminal", false, "")],
+    ),
+    cmd(
+        "terminal.upload",
+        "Open a browser upload page to paste screenshots or drop files into the focused terminal.",
+        &[
+            ("stop", false, "true stops the upload server"),
+            ("port", false, "Port to listen on (0 = any free port)"),
+            ("bind", false, "Address to bind (default 0.0.0.0)"),
+        ],
+    ),
     cmd("terminal.search", "Search the focused terminal's screen and scrollback.", &[]),
     cmd(
         "terminal.send_key",

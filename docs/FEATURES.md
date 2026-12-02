@@ -61,8 +61,10 @@ that needs the core to know something new is a core change, not one here.
 | 37 | `terminal.copy` | — | **done** |
 | 38 | `terminal.scroll` | lines, pages, to, terminal | **done** |
 | 39 | `terminal.send_key` | keys, terminal | **done** |
-| 40 | `terminal.paste` | — | **done** |
-| 41 | `terminal.paste_image` | — | **desktop** (clipboard image; this window pastes text and says so) |
+| 40 | `terminal.paste` | — | **done** (pastes text; auto-uploads local file paths to remote terminals; uploads clipboard image when no text) |
+| 41 | `terminal.paste_image` | — | **done** (uploads clipboard image via `terminal.put` on remote terminals, else forwards `Ctrl+V`; Alacritty `Cmd+V` empty paste also uploads clipboard images) |
+| — | `terminal.put` | path, terminal | **done** (uploads a local file through the core's `terminal.put` and pastes its landed path) |
+| — | `terminal.upload` | stop, port, bind | **done** (built-in token-protected HTTP upload page for pasting screenshots / dropping files over SSH) |
 | 42 | `terminal.search` | — | **done** |
 | 43 | `agent.focus` | terminal | **done** |
 | 44 | `agent.next` | — | **done** |
@@ -147,7 +149,7 @@ Commands this window adds because a terminal needs them (not in the app):
 | ctrl-left / ctrl-right | `send:ESC b` / `send:ESC f` | **done** |
 | ctrl-shift-c / ctrl-shift-v | `terminal.copy` / `terminal.paste` | **done** |
 | ctrl-shift-f | `terminal.search` | **done** |
-| ctrl-v | `terminal.paste_image` | **desktop** |
+| ctrl-v | `terminal.paste_image` | **done** (remote image upload; local / no-image forwards `Ctrl+V`) |
 | ctrl-insert / shift-insert | copy / paste | **done** |
 | ctrl-alt-shift-escape | reserved `app.reset` | **done** |
 

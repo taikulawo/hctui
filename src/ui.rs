@@ -53,6 +53,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.help {
         hits.clear();
         app.overlay_rect = Some(draw_keys(f, app, &t, area));
+    } else if app.upload_open {
+        hits.clear();
+        app.overlay_rect = Some(draw_upload(f, app, &t, area, &mut hits));
     } else if app.settings_open {
         hits.clear();
         app.overlay_rect = Some(draw_settings(f, app, &t, area, &mut hits));
@@ -178,6 +181,7 @@ fn draw_sidebar_divider(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &
     }
     let overlay = app.help
         || app.settings_open
+        || app.upload_open
         || app.prompt.is_some()
         || app.confirm.is_some()
         || app.palette.is_some()
@@ -1286,6 +1290,16 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     if help_x + 6 <= area.right() {
         hits.push((Hit::Help, Rect { x: help_x, y: area.y, width: 6, height: 1 }));
     }
+    if let Some(server) = &app.upload {
+        let badge = format!(" ↑ :{} ", server.port);
+        let bw = badge.width() as u16;
+        let bx = x + 2;
+        if bx + bw < area.right() {
+            f.buffer_mut().set_string(bx, area.y, &badge, Style::default().fg(t.accent).bg(t.hover));
+            hits.push((Hit::UploadBadge, Rect { x: bx, y: area.y, width: bw, height: 1 }));
+            x = bx + bw;
+        }
+    }
     let hint = if let Some(peek) = &app.peek {
         if app.ws.pane_of(&peek.address).is_some() {
             "Enter go to pane · Esc close peek · ^Q quit"
@@ -2375,6 +2389,135 @@ fn draw_settings(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec
     pop
 }
 
+/// The browser upload overlay: shows the clickable token URL, quick actions and
+/// recent uploads while the HTTP server stays running in the background.
+fn draw_upload(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) -> Rect {
+    let url_width = app.upload.as_ref().map(|s| s.url.width() as u16 + 6).unwrap_or(66);
+    let width = url_width.max(66).min(area.width.saturating_sub(4)).max(30).min(area.width);
+    let recent_rows = app.upload.as_ref().map(|s| s.recent.len().min(5) as u16).unwrap_or(0);
+    let height = (11 + recent_rows).min(area.height);
+    let pop = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, pop);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.surface))
+        .title(Span::styled(" Upload ", Style::default().fg(t.dim)));
+    let inner = block.inner(pop);
+    f.render_widget(block, pop);
+    if inner.width < 2 || inner.height < 2 {
+        return pop;
+    }
+    f.buffer_mut().set_style(inner, Style::default().bg(t.surface));
+
+    let mut y = inner.y + 1;
+    let body_bottom = inner.bottom().saturating_sub(1);
+    let Some(server) = &app.upload else {
+        f.buffer_mut().set_string(
+            inner.x + 1,
+            y,
+            truncate("Upload server is not running.", inner.width.saturating_sub(2) as usize),
+            Style::default().fg(t.dim).bg(t.surface),
+        );
+        return pop;
+    };
+
+    let target = app.focused_address().unwrap_or_else(|| "none".into());
+    if y < body_bottom {
+        let line = format!("Target: focused pane ({target}) · listening on {}", server.bind);
+        f.buffer_mut().set_string(
+            inner.x + 1,
+            y,
+            truncate(&line, inner.width.saturating_sub(2) as usize),
+            Style::default().fg(t.muted).bg(t.surface),
+        );
+        y += 2;
+    }
+    if y < body_bottom {
+        f.buffer_mut().set_string(
+            inner.x + 1,
+            y,
+            truncate(&server.url, inner.width.saturating_sub(2) as usize),
+            Style::default().fg(t.accent).bg(t.surface).add_modifier(Modifier::BOLD),
+        );
+        y += 2;
+    }
+    if y < body_bottom {
+        f.buffer_mut().set_string(
+            inner.x + 1,
+            y,
+            truncate(
+                "URL copied to clipboard · open in browser to Cmd+V screenshots or drop files (max 8 MB).",
+                inner.width.saturating_sub(2) as usize,
+            ),
+            Style::default().fg(t.foreground).bg(t.surface),
+        );
+        y += 2;
+    }
+    if y < body_bottom {
+        let copy_label = " Copy URL (c) ";
+        let stop_label = " Stop server (x) ";
+        let mut bx = inner.x + 1;
+        let cw = copy_label.width() as u16;
+        if bx + cw <= inner.right() {
+            let rect = Rect { x: bx, y, width: cw, height: 1 };
+            let hovered = app.hover.is_some_and(|(hx, hy)| rect.contains((hx, hy).into()));
+            let style = if hovered {
+                Style::default().fg(t.foreground).bg(t.selected)
+            } else {
+                Style::default().fg(t.foreground).bg(t.hover)
+            };
+            f.buffer_mut().set_string(bx, y, copy_label, style);
+            hits.push((Hit::UploadCopy, rect));
+            bx += cw + 2;
+        }
+        let sw = stop_label.width() as u16;
+        if bx + sw <= inner.right() {
+            let rect = Rect { x: bx, y, width: sw, height: 1 };
+            let hovered = app.hover.is_some_and(|(hx, hy)| rect.contains((hx, hy).into()));
+            let style = if hovered {
+                Style::default().fg(t.blocked).bg(t.selected)
+            } else {
+                Style::default().fg(t.blocked).bg(t.hover)
+            };
+            f.buffer_mut().set_string(bx, y, stop_label, style);
+            hits.push((Hit::UploadStop, rect));
+        }
+        y += 2;
+    }
+    for rec in server.recent.iter().take(5) {
+        if y >= body_bottom {
+            break;
+        }
+        let (line, fg) = match &rec.error {
+            Some(err) => (format!("✗ {}: {err}", rec.name), t.blocked),
+            None => (format!("✓ {} -> {}", rec.name, rec.path), t.done),
+        };
+        f.buffer_mut().set_string(
+            inner.x + 1,
+            y,
+            truncate(&line, inner.width.saturating_sub(2) as usize),
+            Style::default().fg(fg).bg(t.surface),
+        );
+        y += 1;
+    }
+    if inner.bottom() > inner.y + 1 {
+        let hint = " Esc hide (keeps running) · c copy URL · x stop server ";
+        f.buffer_mut().set_string(
+            inner.x,
+            inner.bottom() - 1,
+            truncate(hint, inner.width as usize),
+            Style::default().fg(t.dim).bg(t.surface),
+        );
+    }
+    pop
+}
+
 /// The axis a split goes along, for the header's label.
 #[allow(dead_code)]
 fn axis_label(axis: Axis) -> &'static str {
@@ -2396,6 +2539,7 @@ fn ask_label(ask: &Ask) -> &'static str {
         Ask::Rename(_) => "rename",
         Ask::WorktreeNew { .. } => "worktree",
         Ask::Commit { .. } => "commit",
+        Ask::PutFile { .. } => "file",
         Ask::TerminalOpen => "terminal",
         Ask::Command(_) => "command",
     }
@@ -2529,7 +2673,7 @@ mod tests {
             Terminal { address: "t1".into(), agent: "claude".into(), state: "working".into(), live: true, ..Default::default() },
         );
         for (w, h) in [(120, 36), (32, 12), (12, 6), (4, 3)] {
-            for mode in 0..9 {
+            for mode in 0..10 {
                 let mut app = App::new();
                 app.ws = base.ws.clone();
                 app.model = base.model.clone();
@@ -2550,6 +2694,9 @@ mod tests {
                             error: None,
                         });
                         app.find = Some(("t1".into(), crate::app::Find { query: "abc".into(), matches: vec![], at: 0 }));
+                    }
+                    8 => {
+                        app.upload_open = true;
                     }
                     _ => {
                         app.peek = Some(crate::app::Peek { address: "t1".into() });

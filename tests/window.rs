@@ -1344,3 +1344,121 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
     let claude_line = screen.lines().find(|l| l.contains("Claude Code")).expect("Claude Code row drawn");
     assert!(!claude_line.contains("not installed"), "Claude Code must not show 'not installed':\n{claude_line}");
 }
+
+#[test]
+fn terminal_put_and_empty_paste_stage_files_and_paste_paths() {
+    let session = Session::new();
+    let line = "while IFS= read -r p; do printf 'PUT:%s\\n' \"$p\"; done";
+    let address = session.run(&["sh", "-c", line]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.get(&address).and_then(|v| v.channel).is_some());
+
+    // 1. `terminal.put` sends a local file through herdr-core and pastes its staged path.
+    let src = session.root.join("shot.png");
+    std::fs::write(&src, b"\x89PNG-local-put").unwrap();
+    assert!(window.app.run_action(
+        hctui::command::Action::new("terminal.put").with("path", src.display().to_string()),
+    ));
+    window.until("put reply", |w| w.app.notice.as_deref().is_some_and(|n| n.starts_with("sent shot.png -> ")));
+    let notice = window.app.notice.clone().unwrap();
+    let staged = notice.strip_prefix("sent shot.png -> ").unwrap().to_string();
+    assert_eq!(std::fs::read(&staged).unwrap(), b"\x89PNG-local-put");
+    window.press(KeyCode::Enter, NONE);
+    session.wait_text(&address, &format!("PUT:{staged}"));
+
+    // 2. Empty bracketed paste (`Event::Paste("")`, as Alacritty sends on Cmd+V with a screenshot)
+    // reads the clipboard image, uploads via `terminal.put`, and pastes the landed path.
+    window.app.clipboard_image = Some(|| Some(("clipboard.png".into(), b"\x89PNG-clip".to_vec())));
+    window.app.notice = None;
+    window.app.message(hctui::core::Msg::Input(crossterm::event::Event::Paste(String::new())));
+    window.until("clipboard put reply", |w| {
+        w.app.notice.as_deref().is_some_and(|n| n.starts_with("sent clipboard.png -> "))
+    });
+    let clip_notice = window.app.notice.clone().unwrap();
+    let clip_staged = clip_notice.strip_prefix("sent clipboard.png -> ").unwrap().to_string();
+    assert_eq!(std::fs::read(&clip_staged).unwrap(), b"\x89PNG-clip");
+    window.press(KeyCode::Enter, NONE);
+    session.wait_text(&address, &format!("PUT:{clip_staged}"));
+}
+
+#[test]
+fn ctrl_v_reaches_local_program_untouched() {
+    let session = Session::new();
+    // Raw read of one byte printed in hex so we confirm literal 0x16 arrives even with a clipboard image.
+    let line = "stty raw -echo; od -An -tx1 -N1; cat";
+    let address = session.run(&["sh", "-c", line]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.get(&address).and_then(|v| v.channel).is_some());
+
+    window.app.clipboard_image = Some(|| Some(("clipboard.png".into(), b"\x89PNG".to_vec())));
+    window.press(KeyCode::Char('v'), CTRL);
+    session.wait_text(&address, "16");
+}
+
+#[test]
+fn http_upload_server_stages_file_and_pastes_path() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let session = Session::new();
+    let line = "while IFS= read -r p; do printf 'HTTP:%s\\n' \"$p\"; done";
+    let address = session.run(&["sh", "-c", line]);
+    session.wait_live(&address);
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.get(&address).and_then(|v| v.channel).is_some());
+
+    assert!(window.app.run_action(
+        hctui::command::Action::new("terminal.upload").with("bind", "127.0.0.1").with("port", 0),
+    ));
+    window.draw();
+    let (port, token) = {
+        let server = window.app.upload.as_ref().expect("upload server running");
+        (server.port, server.token.clone())
+    };
+    assert!(window.app.upload_open);
+    assert!(window.screen().contains(&format!("/{token}")), "overlay shows upload URL");
+
+    // Esc hides the overlay while keeping the upload server running (with status badge).
+    window.press(KeyCode::Esc, NONE);
+    assert!(!window.app.upload_open);
+    assert!(window.app.upload.is_some());
+    assert!(window.screen().contains(&format!(":{port}")), "status line shows upload badge");
+
+    // Upload a file via HTTP POST while the main loop pumps core & upload messages.
+    let token_for_post = token.clone();
+    let poster = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = b"\x89PNG-from-browser";
+        write!(
+            s,
+            "POST /{token_for_post}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Filename: browser%20shot.png\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    });
+
+    window.until("browser upload staged", |w| {
+        w.app.notice.as_deref().is_some_and(|n| n.starts_with("sent browser shot.png -> "))
+    });
+    let resp = poster.join().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let json_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+    let landed = parsed["path"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read(&landed).unwrap(), b"\x89PNG-from-browser");
+    assert_eq!(parsed["terminal"].as_str(), Some(address.as_str()));
+
+    window.press(KeyCode::Enter, NONE);
+    session.wait_text(&address, &format!("HTTP:{landed}"));
+
+    // Stopping shuts the server down cleanly.
+    assert!(window.app.run_action(hctui::command::Action::new("terminal.upload").with("stop", true)));
+    assert!(window.app.upload.is_none());
+}

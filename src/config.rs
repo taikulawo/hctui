@@ -119,6 +119,8 @@ pub struct Settings {
     pub sounds: Option<bool>,
     /// Worktrees, as the app's `worktrees` object: where new ones go.
     pub worktrees: Option<Worktrees>,
+    /// Built-in HTTP upload page settings (optional; used by `terminal.upload`).
+    pub upload: Option<UploadConfig>,
 }
 
 /// The `worktrees` object in `settings.json`: where new worktrees go.
@@ -127,6 +129,21 @@ pub struct Settings {
 pub struct Worktrees {
     /// The directory; `~/.herdr/worktrees` when absent.
     pub directory: Option<String>,
+}
+
+/// The `upload` object in `settings.json`: options for the built-in HTTP
+/// upload page (`terminal.upload`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct UploadConfig {
+    /// Address the upload server binds to (default `0.0.0.0`).
+    pub bind: Option<String>,
+    /// Port to listen on (default `0`, any free port).
+    pub port: Option<u16>,
+    /// Hostname or IP printed in the upload URL (auto-detected when absent).
+    pub host: Option<String>,
+    /// Fixed URL token (a random 128-bit hex token is generated when absent).
+    pub token: Option<String>,
 }
 
 /// What the window read, and why a file didn't load.
@@ -242,6 +259,8 @@ pub const DEFAULT_KEYS: &str = r#"{
   "terminal": {
     "ctrl-shift-c": "terminal.copy",
     "ctrl-shift-v": "terminal.paste",
+    "ctrl-v": "terminal.paste_image",
+    "super-v": "terminal.paste",
     "shift-insert": "terminal.paste",
     "ctrl-insert": "terminal.copy",
     "ctrl-backspace": "send:ctrl-w",

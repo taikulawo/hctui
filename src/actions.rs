@@ -292,6 +292,7 @@ impl App {
                 self.menu = None;
                 self.palette = None;
                 self.confirm = None;
+                self.upload_open = false;
                 Ok(true)
             }
             "app.reset" => {
@@ -307,6 +308,8 @@ impl App {
                 self.palette = None;
                 self.menu = None;
                 self.confirm = None;
+                self.upload_open = false;
+                self.upload = None;
                 Ok(true)
             }
             "pane.focus" => {
@@ -675,6 +678,64 @@ impl App {
             "terminal.copy" => self.copy_selection(),
             "terminal.paste" => {
                 self.paste_clipboard();
+                Ok(true)
+            }
+            "terminal.paste_image" => {
+                self.paste_clipboard_image();
+                Ok(true)
+            }
+            "terminal.put" => {
+                let address = action
+                    .str("terminal")
+                    .map(str::to_owned)
+                    .or_else(|| self.focused_address())
+                    .ok_or("no terminal")?;
+                match action.str("path").map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(path) => {
+                        self.put_local_file(&address, path)?;
+                        Ok(true)
+                    }
+                    None => {
+                        let hint = format!("Local file path to send to {address} (max 8 MB)");
+                        self.open_prompt("Send file", "", &hint, Ask::PutFile { address });
+                        Ok(true)
+                    }
+                }
+            }
+            "terminal.upload" => {
+                if action.bool("stop") == Some(true) {
+                    self.upload = None;
+                    self.upload_open = false;
+                    self.set_notice("upload server stopped");
+                    return Ok(true);
+                }
+                if let Some(server) = &self.upload {
+                    crate::keys::copy(&server.url);
+                    self.upload_open = true;
+                    self.set_notice("upload URL copied");
+                    return Ok(true);
+                }
+                let tx = self.tx.clone().ok_or("not connected to core")?;
+                let bind = action
+                    .str("bind")
+                    .map(str::to_owned)
+                    .or_else(|| self.upload_config.bind.clone())
+                    .unwrap_or_else(|| "0.0.0.0".into());
+                let port = action
+                    .num("port")
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or(self.upload_config.port)
+                    .unwrap_or(0);
+                let server = crate::put::UploadServer::start(
+                    tx,
+                    &bind,
+                    port,
+                    self.upload_config.host.as_deref(),
+                    self.upload_config.token.as_deref(),
+                )?;
+                crate::keys::copy(&server.url);
+                self.upload = Some(server);
+                self.upload_open = true;
                 Ok(true)
             }
             "terminal.search" => {
@@ -1821,6 +1882,11 @@ impl App {
                 "A branch: a new one starts from HEAD, an existing one is checked out".into(),
             ),
             Ask::Commit { .. } => ("Commit".into(), String::new(), "A message for the commit".into()),
+            Ask::PutFile { address } => (
+                "Send file".into(),
+                String::new(),
+                format!("Local file path to send to {address} (max 8 MB)"),
+            ),
             Ask::TerminalOpen => ("New terminal".into(), String::new(), "A command, or empty for a shell".into()),
             Ask::Command(name) => (name.to_string(), String::new(), "Arguments".into()),
         };
@@ -1933,6 +1999,13 @@ impl App {
                 }
                 self.commit(folder, machine.clone(), &line).map(|_| ())
             }
+            Ask::PutFile { address } => {
+                if line.is_empty() {
+                    self.prompt = Some(Prompt { error: Some("enter a local file path".into()), ..prompt });
+                    return true;
+                }
+                self.put_local_file(address, &line)
+            }
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());
                 let space = self.ws.active.clone().unwrap_or_default();
@@ -1980,25 +2053,197 @@ impl App {
         Ok(true)
     }
 
-    /// Pastes the clipboard into the shown terminal.
+    /// Reads an image from the local clipboard (or test override).
+    pub(crate) fn read_clipboard_image(&self) -> Option<(String, Vec<u8>)> {
+        let reader = self.clipboard_image.unwrap_or(crate::put::read_clipboard_image);
+        reader()
+    }
+
+    /// Pastes the clipboard into the shown terminal: text (uploading dropped
+    /// local paths when targeting a remote terminal), or a clipboard image via
+    /// `terminal.put` when no text is present.
     pub(crate) fn paste_clipboard(&mut self) {
-        let Some(text) = read_clipboard() else {
-            self.notice = Some("the clipboard is empty".into());
+        if let Some(text) = read_clipboard() {
+            self.paste_into_pane(text);
             return;
+        }
+        if let Some((name, bytes)) = self.read_clipboard_image() {
+            let Some(address) = self.focused_address() else { return };
+            if let Err(why) = self.put_bytes(&address, &name, bytes, None) {
+                self.set_notice(why);
+            }
+            return;
+        }
+        self.set_notice("the clipboard is empty");
+    }
+
+    /// `Ctrl+V` (`terminal.paste_image`): when the focused terminal is on
+    /// another machine and the local clipboard holds an image, uploads it via
+    /// `terminal.put` and pastes the remote path; otherwise forwards literal
+    /// `Ctrl+V` to the program (matching `herdr-app`).
+    pub(crate) fn paste_clipboard_image(&mut self) {
+        let Some(address) = self.focused_address() else { return };
+        if address.contains('/')
+            && let Some((name, bytes)) = self.read_clipboard_image()
+        {
+            if let Err(why) = self.put_bytes(&address, &name, bytes, None) {
+                self.set_notice(why);
+            }
+            return;
+        }
+        let Some(view) = self.views.get(&address) else { return };
+        let bytes = view.key(&crate::vt::Key::Char('v'), crate::vt::Mods { ctrl: true, alt: false, shift: false }, "");
+        if let Some(core) = self.core.as_ref() {
+            view.input(core, &bytes);
+        }
+    }
+
+    /// Handles a paste event into the focused pane:
+    /// - Empty bracketed paste (`Event::Paste("")`, sent by Alacritty on
+    ///   `Cmd+V` when the clipboard holds only an image): reads the local
+    ///   clipboard image and uploads via `terminal.put`.
+    /// - Local file path(s) dropped/pasted onto a remote terminal (`machine/t7`):
+    ///   uploads each file via `terminal.put` and pastes the remote path(s).
+    /// - Everything else: pastes text verbatim.
+    pub(crate) fn paste_into_pane(&mut self, text: String) -> bool {
+        let Some(address) = self.focused_address() else { return false };
+        if text.is_empty() {
+            let Some((name, bytes)) = self.read_clipboard_image() else { return false };
+            if let Err(why) = self.put_bytes(&address, &name, bytes, None) {
+                self.set_notice(why);
+            }
+            return true;
+        }
+        if address.contains('/')
+            && let Some(paths) = crate::put::parse_local_paths(&text)
+        {
+            let mut errors = Vec::new();
+            let mut started = 0usize;
+            for path in paths {
+                match crate::put::read_local_file(&path) {
+                    Ok((name, bytes)) => match self.put_bytes(&address, &name, bytes, None) {
+                        Ok(()) => started += 1,
+                        Err(why) => errors.push(why),
+                    },
+                    Err(why) => errors.push(why),
+                }
+            }
+            if !errors.is_empty() {
+                self.set_notice(errors.join("; "));
+            } else if started > 1 {
+                self.set_notice(format!("uploading {started} files…"));
+            }
+            return true;
+        }
+        self.paste_raw_into(&address, &text)
+    }
+
+    /// Reads one local file path and sends it to `address` via `terminal.put`.
+    pub(crate) fn put_local_file(&mut self, address: &str, raw: &str) -> Result<(), String> {
+        let path = if let Some(paths) = crate::put::parse_local_paths(raw)
+            && paths.len() == 1
+        {
+            paths.into_iter().next().unwrap()
+        } else {
+            let trimmed = raw.trim();
+            let unquoted = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(trimmed);
+            crate::put::expand_local_path(unquoted)
         };
-        self.paste_text(text);
+        let (name, bytes) = crate::put::read_local_file(&path)?;
+        self.put_bytes(address, &name, bytes, None)
+    }
+
+    /// Sends raw file bytes to `address` through the core's `terminal.put` RPC.
+    pub(crate) fn put_bytes(
+        &mut self,
+        address: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        reply: Option<std::sync::mpsc::Sender<Result<crate::put::UploadReceipt, String>>>,
+    ) -> Result<(), String> {
+        if bytes.len() > crate::put::MAX_BYTES {
+            return Err(format!("{name} is larger than {} MB", crate::put::MAX_BYTES >> 20));
+        }
+        let Some(core) = self.core.as_ref() else {
+            return Err("not connected to core".into());
+        };
+        let tag = core.new_tag();
+        let data = crate::keys::base64(&bytes);
+        let notify = reply.is_none();
+        self.pending.insert(tag, Pending::Put { address: address.to_string(), name: name.to_string(), reply });
+        core.call(tag, "terminal.put", json!({"terminal": address, "name": name, "data": data}));
+        if notify {
+            self.set_notice(format!("uploading {name}…"));
+        }
+        Ok(())
+    }
+
+    /// Handles a file uploaded through the built-in HTTP upload page.
+    pub(crate) fn handle_http_upload(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        reply: std::sync::mpsc::Sender<Result<crate::put::UploadReceipt, String>>,
+    ) -> bool {
+        let Some(address) = self.focused_address() else {
+            let msg = "no focused terminal".to_string();
+            if let Some(server) = self.upload.as_mut() {
+                server.record(crate::put::UploadRecord {
+                    name,
+                    terminal: String::new(),
+                    path: String::new(),
+                    bytes: 0,
+                    error: Some(msg.clone()),
+                });
+            }
+            let _ = reply.send(Err(msg));
+            return true;
+        };
+        if bytes.len() > crate::put::MAX_BYTES {
+            let msg = format!("{name} is larger than {} MB", crate::put::MAX_BYTES >> 20);
+            if let Some(server) = self.upload.as_mut() {
+                server.record(crate::put::UploadRecord {
+                    name,
+                    terminal: address,
+                    path: String::new(),
+                    bytes: 0,
+                    error: Some(msg.clone()),
+                });
+            }
+            let _ = reply.send(Err(msg));
+            return true;
+        }
+        if self.core.is_none() {
+            let msg = "not connected to core".to_string();
+            let _ = reply.send(Err(msg));
+            return true;
+        }
+        let _ = self.put_bytes(&address, &name, bytes, Some(reply));
+        true
     }
 
     /// Types text into the shown terminal, bracketed when it asked.
     pub(crate) fn paste_text(&mut self, text: String) -> bool {
         let Some(address) = self.focused_address() else { return false };
-        let Some(view) = self.views.get(&address) else { return false };
+        self.paste_raw_into(&address, &text)
+    }
+
+    /// Types text into `address`, bracketed when it asked.
+    pub(crate) fn paste_raw_into(&mut self, address: &str, text: &str) -> bool {
+        let Some(view) = self.views.get(address) else { return false };
         let bytes = if view.screen.dec_mode(2004) {
             format!("\x1b[200~{text}\x1b[201~").into_bytes()
         } else {
-            text.into_bytes()
+            text.as_bytes().to_vec()
         };
         if let Some(core) = self.core.as_ref() {
+            if view.channel.is_none() {
+                return false;
+            }
             view.input(core, &bytes);
         }
         true
