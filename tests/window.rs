@@ -288,9 +288,8 @@ fn shift_wheel_walks_history_and_the_plain_wheel_goes_to_the_program() {
 #[test]
 fn a_program_that_takes_the_mouse_gets_the_click() {
     let session = Session::new();
-    // Ask for the mouse (SGR), then print what a click decodes to.
-    // A SGR press is nine bytes: ESC [ < b ; x ; y M. `cat` echoes them.
-    let line = "printf '\\033[?1000h\\033[?1006h'; cat";
+    // Ask for click + drag mouse reporting (SGR), then echo every sequence.
+    let line = "printf '\\033[?1000h\\033[?1002h\\033[?1006h'; cat";
     let address = session.run(&["sh", "-c", line]);
     session.wait_live(&address);
     let mut window = Window::open(&session);
@@ -300,8 +299,19 @@ fn a_program_that_takes_the_mouse_gets_the_click() {
     let pane =
         window.app.hits.iter().find(|(h, _)| matches!(h, hctui::app::Hit::Pane(_))).map(|(_, r)| *r).unwrap();
     window.mouse(MouseEventKind::Down(MouseButton::Left), pane.x + 1, pane.y);
-    // The press at cell (1,0) is `ESC [ < 0 ; 2 ; 1 M`, echoed back.
+    window.mouse(MouseEventKind::Drag(MouseButton::Left), pane.x + 4, pane.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), pane.x + 4, pane.y);
+    // Press (1,0) -> <0;2;1M, drag (4,0) -> <32;5;1M, release (4,0) -> <0;5;1m.
     session.wait_text(&address, "<0;2;1M");
+    session.wait_text(&address, "<32;5;1M");
+    session.wait_text(&address, "<0;5;1m");
+
+    // Shift+drag bypasses the program's mouse tracking and uses hctui's local selection.
+    window.mouse_with(MouseEventKind::Down(MouseButton::Left), pane.x, pane.y, KeyModifiers::SHIFT);
+    window.mouse_with(MouseEventKind::Drag(MouseButton::Left), pane.x + 5, pane.y, KeyModifiers::SHIFT);
+    assert!(window.app.selection.is_some(), "shift+drag selects locally even when program takes mouse");
+    window.mouse_with(MouseEventKind::Up(MouseButton::Left), pane.x + 5, pane.y, KeyModifiers::SHIFT);
+    assert!(window.app.selection.is_none());
 }
 
 #[test]
