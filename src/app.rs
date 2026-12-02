@@ -43,6 +43,10 @@ pub enum Hit {
     AgentRow(String),
     /// A sub-agent's row under its parent.
     SubRow(String),
+    /// A duplicate agent row shown under `Recently`.
+    RecentAgentRow(String),
+    /// A duplicate sub-agent row shown under `Recently`.
+    RecentSubRow(String),
     /// An agent's fold chevron: folds its sub-agents away or back.
     FoldAgent(String),
     Tab(String),
@@ -562,10 +566,15 @@ pub struct App {
     pub agents_sort: crate::agents::Sort,
     /// The groups and agents folded in the agents panel, by `agents::Line` key.
     pub folded_agents_list: std::collections::BTreeSet<String>,
-    /// The row with the pointer, for the pin button that shows on hover.
-    pub agents_hover: Option<String>,
+    /// The row with the pointer `(is_recent_section, address)`, for the pin button that shows on hover.
+    pub agents_hover: Option<(bool, String)>,
     /// The agents panel's rows as last drawn, top to bottom: what ↑↓ walk.
     pub agents_rows: Vec<Hit>,
+    /// When each agent was last actively viewed in this window (ms since epoch),
+    /// so recently inspected idle agents stay surfaced under `Recently`.
+    pub viewed_ms: HashMap<String, u64>,
+    /// Last focused live agent observed by `tick`, to detect focus switches.
+    last_viewed_focus: Option<String>,
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
@@ -663,6 +672,8 @@ impl App {
             folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
             agents_rows: Vec::new(),
+            viewed_ms: HashMap::new(),
+            last_viewed_focus: None,
             sidebar_scroll: 0,
             ssh_config: None,
             mosh_bin: None,
@@ -1024,7 +1035,49 @@ impl App {
 
     /// The agents panel as it is drawn: the sort, the folded groups, the trees.
     pub fn agents_list(&self) -> crate::agents::List {
-        crate::agents::build(&self.model, &self.ws, self.agents_sort, &self.folded_agents_list, &self.folded_agents)
+        crate::agents::build(
+            &self.model,
+            &self.ws,
+            self.agents_sort,
+            &self.folded_agents_list,
+            &self.folded_agents,
+            now_ms(),
+            &self.viewed_ms,
+        )
+    }
+
+    /// Records that the user explicitly viewed `address`, keeping it under
+    /// `Recently` for the 2-hour window even if its last status change was older.
+    pub(crate) fn note_agent_viewed(&mut self, address: &str) {
+        if self.model.terminals.get(address).is_some_and(|t| t.is_agent() && t.live) {
+            self.viewed_ms.insert(address.to_string(), now_ms());
+        }
+    }
+
+    /// Tracks focus transitions between live agents so leaving an inspected
+    /// agent refreshes its recency timestamp for `Recently`. Returns true when
+    /// `viewed_ms` was updated.
+    fn track_viewed_focus(&mut self) -> bool {
+        let current = self
+            .focused_address()
+            .filter(|a| self.model.terminals.get(a).is_some_and(|t| t.is_agent() && t.live));
+        if self.last_viewed_focus != current {
+            let mut updated = false;
+            if let Some(prev) = self.last_viewed_focus.take() {
+                let now = now_ms();
+                if self.model.terminals.get(&prev).is_some_and(|t| t.is_agent() && t.live) {
+                    self.viewed_ms.insert(prev, now);
+                    updated = true;
+                }
+                if let Some(cur) = current.as_ref() {
+                    self.viewed_ms.insert(cur.clone(), now);
+                    updated = true;
+                }
+            }
+            self.last_viewed_focus = current;
+            return updated;
+        }
+        false
     }
 
     // ---- core messages ---------------------------------------------------
@@ -2021,6 +2074,7 @@ impl App {
             return;
         }
         self.seen_owed.insert(address.clone(), turn);
+        self.viewed_ms.insert(address.clone(), now_ms());
         let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Label { address: address.clone() });
         self.core().call(
@@ -2083,6 +2137,7 @@ impl App {
             self.toast = None;
             changed = true;
         }
+        changed |= self.track_viewed_focus();
         if self.core.is_none() {
             return changed;
         }
@@ -2090,6 +2145,7 @@ impl App {
             self.reconcile_dirty = false;
             self.adopt_new_terminals();
             self.prune_dead_panes();
+            self.viewed_ms.retain(|addr, _| self.model.terminals.get(addr).is_some_and(|t| t.live));
             self.write_where();
         }
         self.mark_seen();

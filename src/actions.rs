@@ -1115,6 +1115,7 @@ impl App {
 
     /// Shows an agent: its pane if it has one, else a peek over the tab.
     pub(crate) fn show_agent(&mut self, address: &str) {
+        self.note_agent_viewed(address);
         self.attach(address);
         if self.ws.focus_address(address) {
             self.peek = None;
@@ -1140,6 +1141,9 @@ impl App {
         space.active = Some(tab_id);
         self.ws.active = Some(space_id);
         self.peek = None;
+        if let Some(addr) = self.focused_address() {
+            self.note_agent_viewed(&addr);
+        }
         Ok(())
     }
 

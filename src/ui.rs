@@ -378,6 +378,7 @@ fn draw_agents_panel(
                     Some("blocked") => t.blocked,
                     Some("done") => t.done,
                     Some("working") => t.working,
+                    Some("recent") => t.muted,
                     _ => t.dim,
                 };
                 let chevron = if *folded { "▸" } else { "▾" };
@@ -397,14 +398,28 @@ fn draw_agents_panel(
                 rows.push(Hit::FoldGroup(key.clone()));
                 y += 1;
             }
-            crate::agents::Line::Agent { address, depth, last, descendants, descendant_priority, space_label, .. } => {
+            crate::agents::Line::Agent {
+                address,
+                depth,
+                last,
+                recent,
+                descendants,
+                descendant_priority,
+                space_label,
+                ..
+            } => {
                 let Some(agent) = app.model.terminals.get(address) else { continue };
                 let row = Rect { x: area.x, y, width: area.width, height: 1 };
                 let shown = focused_addr.as_deref() == Some(address.as_str());
-                let hit = if *depth > 0 { Hit::SubRow(address.clone()) } else { Hit::AgentRow(address.clone()) };
+                let hit = match (*recent, *depth > 0) {
+                    (true, true) => Hit::RecentSubRow(address.clone()),
+                    (true, false) => Hit::RecentAgentRow(address.clone()),
+                    (false, true) => Hit::SubRow(address.clone()),
+                    (false, false) => Hit::AgentRow(address.clone()),
+                };
                 let picked = app.focus == Focus::Agents && app.sidebar_cursor.as_ref() == Some(&hit);
-                let hovered = app.agents_hover.as_deref() == Some(address.as_str())
-                    || app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
+                let row_hover = app.agents_hover.as_ref().is_some_and(|(r, a)| *r == *recent && a == address);
+                let hovered = row_hover || app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
                 let bg = if shown || picked {
                     t.selected
                 } else if hovered {
@@ -466,7 +481,7 @@ fn draw_agents_panel(
                 hits.push((hit.clone(), row));
                 rows.push(hit);
                 // The pin button, drawn while the pointer is over this row.
-                let show_pin = app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12;
+                let show_pin = row_hover && area.width > 12;
                 // A fold chevron when it has sub-agents: ▾ open, ▸ folded with
                 // the count, colored by the most urgent one so a folded tree
                 // still says what is in it.

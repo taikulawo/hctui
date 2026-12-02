@@ -664,7 +664,10 @@ impl App {
                 self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                Hit::AgentRow(address) | Hit::SubRow(address) => {
+                Hit::AgentRow(address)
+                | Hit::SubRow(address)
+                | Hit::RecentAgentRow(address)
+                | Hit::RecentSubRow(address) => {
                     self.show_agent(&address);
                     self.focus = Focus::Pane;
                 }
@@ -676,7 +679,7 @@ impl App {
             KeyCode::Char(' ') => {
                 // Space folds a group header or an agent's sub-agents.
                 match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                    Hit::AgentRow(address) => {
+                    Hit::AgentRow(address) | Hit::RecentAgentRow(address) => {
                         self.toggle_folded_agent(&address);
                     }
                     Hit::FoldGroup(key) => {
@@ -686,8 +689,10 @@ impl App {
                 }
             }
             KeyCode::Char('p') => {
-                if let Hit::AgentRow(address) | Hit::SubRow(address) =
-                    self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                if let Hit::AgentRow(address)
+                | Hit::SubRow(address)
+                | Hit::RecentAgentRow(address)
+                | Hit::RecentSubRow(address) = self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
                 {
                     let pinned = self.model.terminals.get(&address).is_some_and(crate::model::Terminal::pinned);
                     self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", !pinned));
@@ -699,6 +704,19 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Initial keyboard cursor when entering the Agents section: the row of the
+    /// currently focused agent if visible (including under `Recently`), else the first row.
+    fn agents_entry_cursor(&self) -> Option<Hit> {
+        self.focused_address()
+            .and_then(|addr| {
+                self.agents_rows
+                    .iter()
+                    .find(|h| matches!(h, Hit::AgentRow(a) | Hit::RecentAgentRow(a) if a == &addr))
+                    .cloned()
+            })
+            .or_else(|| self.agents_rows.first().cloned())
     }
 
     /// The spaces section: ↑↓ walk its rows, Enter opens the space, →/← move
@@ -713,8 +731,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
-                    self.sidebar_cursor =
-                        self.focused_address().map(Hit::AgentRow).or_else(|| self.agents_rows.first().cloned());
+                    self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Tabs;
                     self.tab_cursor = self.tab().map(|t| t.id.clone());
@@ -768,8 +785,7 @@ impl App {
             {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
-                    self.sidebar_cursor =
-                        self.focused_address().map(Hit::AgentRow).or_else(|| self.agents_rows.first().cloned());
+                    self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Sidebar;
                     self.sidebar_cursor = self
@@ -907,15 +923,18 @@ impl App {
                 // A pin button and hover highlight show on the agents row under
                 // the pointer, including when hovering its pin/fold buttons.
                 let over = match hit {
-                    Some(
-                        Hit::AgentRow(address)
-                        | Hit::SubRow(address)
-                        | Hit::PinAgent(address)
-                        | Hit::FoldAgent(address),
-                    ) => Some(address.as_str()),
+                    Some(Hit::AgentRow(address) | Hit::SubRow(address)) => Some((false, address.clone())),
+                    Some(Hit::RecentAgentRow(address) | Hit::RecentSubRow(address)) => Some((true, address.clone())),
+                    Some(Hit::PinAgent(address) | Hit::FoldAgent(address)) => {
+                        let is_recent = self.hits.iter().any(|(h, r)| {
+                            r.contains((ev.column, ev.row).into())
+                                && matches!(h, Hit::RecentAgentRow(a) | Hit::RecentSubRow(a) if a == address)
+                        });
+                        Some((is_recent, address.clone()))
+                    }
                     _ => None,
                 };
-                let changed = self.agents_hover.as_deref() != over;
+                let changed = self.agents_hover != over;
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
                 let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
                 let is_peek_btn = |h: Option<&Hit>| matches!(h, Some(Hit::PeekKeep | Hit::PeekGo | Hit::PeekClose));
@@ -923,7 +942,7 @@ impl App {
                 let divider_hover =
                     matches!(hit, Some(Hit::SidebarDivider)) != matches!(prev_hit, Some(Hit::SidebarDivider));
                 if changed {
-                    self.agents_hover = over.map(str::to_owned);
+                    self.agents_hover = over;
                 }
                 changed || header_hover || plus_hover || peek_hover || divider_hover
             }
@@ -1289,7 +1308,12 @@ impl App {
             Some(Hit::SplitDown) => self.run_action(Action::new("pane.split").with("direction", "down")),
             Some(Hit::Zoom) => self.run_action(Action::new("pane.zoom")),
             Some(Hit::ClosePane) => self.run_action(Action::new("pane.close")),
-            Some(Hit::AgentRow(address)) | Some(Hit::SubRow(address)) => {
+            Some(
+                Hit::AgentRow(address)
+                | Hit::SubRow(address)
+                | Hit::RecentAgentRow(address)
+                | Hit::RecentSubRow(address),
+            ) => {
                 self.show_agent(&address);
                 self.focus = Focus::Pane;
                 true
@@ -1491,7 +1515,13 @@ impl App {
             }
         }
         // An agent row in the agents panel: open/peek, pin/unpin, keep/park, kill.
-        if let Some(Hit::AgentRow(address) | Hit::SubRow(address)) = self.at(x, y) {
+        if let Some(
+            Hit::AgentRow(address)
+            | Hit::SubRow(address)
+            | Hit::RecentAgentRow(address)
+            | Hit::RecentSubRow(address),
+        ) = self.at(x, y)
+        {
             self.open_agent_menu(&address, x, y);
             return true;
         }
@@ -2555,5 +2585,133 @@ mod tests {
         });
         // 100 total - 40 panel - 20 main - 1 divider = 39 max sidebar width.
         assert_eq!(app.sidebar_width, 39);
+    }
+
+    #[test]
+    fn recently_section_supports_keyboard_navigation_click_hover_and_view_tracking() {
+        let mut app = App::new();
+        let now = crate::app::now_ms();
+        let tab1 = crate::workspace::Tab::new(
+            "tb1",
+            "recent",
+            crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() },
+        );
+        let tab2 = crate::workspace::Tab::new(
+            "tb2",
+            "old",
+            crate::layout::Pane { id: "p2".into(), terminal: "t2".into(), size: Default::default(), name: String::new() },
+        );
+        let mut sp = crate::workspace::Space::new("sp1", "repo", "/repo", None, tab1);
+        sp.tabs.push(tab2);
+        app.ws.add_space(sp);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t1".into(),
+            crate::model::Terminal {
+                address: "t1".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(15 * 60 * 1000), // 15m ago -> in Recently + Idle
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t2".into(),
+            crate::model::Terminal {
+                address: "t2".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(5 * 60 * 60 * 1000), // 5h ago -> only in Idle
+                ..Default::default()
+            },
+        );
+
+        let backend = ratatui::backend::TestBackend::new(110, 36);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        assert_eq!(
+            app.agents_rows,
+            vec![
+                Hit::FoldGroup("sec-recent".into()),
+                Hit::RecentAgentRow("t1".into()),
+                Hit::FoldGroup("sec-1".into()),
+                Hit::AgentRow("t1".into()),
+                Hit::AgentRow("t2".into()),
+            ]
+        );
+
+        // Walking ↓ through Recently and Idle reaches every row without looping back.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = Some(app.agents_rows[0].clone());
+        let mut visited = vec![app.sidebar_cursor.clone().unwrap()];
+        for _ in 0..4 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
+            visited.push(app.sidebar_cursor.clone().unwrap());
+        }
+        assert_eq!(visited, app.agents_rows);
+
+        // Hovering Recently's t1 highlights only the Recently row (not Idle's t1).
+        let recent_rect = app.hits.iter().find(|(h, _)| *h == Hit::RecentAgentRow("t1".into())).unwrap().1;
+        let idle_t1_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t1".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: recent_rect.x + 4,
+            row: recent_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.agents_hover, Some((true, "t1".into())));
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws hover");
+        let pin_hits: Vec<u16> = app
+            .hits
+            .iter()
+            .filter(|(h, _)| *h == Hit::PinAgent("t1".into()))
+            .map(|(_, r)| r.y)
+            .collect();
+        assert_eq!(pin_hits, vec![recent_rect.y], "pin button renders only on the hovered row");
+        assert_ne!(recent_rect.y, idle_t1_rect.y);
+
+        // Right-clicking a Recently row opens the agent context menu.
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: recent_rect.x + 4,
+            row: recent_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.menu.is_some(), "right-clicking Recently row opens agent menu");
+        app.menu = None;
+
+        // Clicking old idle agent t2 opens it and records viewed_ms so it joins Recently too.
+        let idle_t2_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t2".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: idle_t2_rect.x + 4,
+            row: idle_t2_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focused_address().as_deref(), Some("t2"));
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws after viewing t2");
+        assert!(
+            app.agents_rows.contains(&Hit::RecentAgentRow("t2".into())),
+            "viewed old idle agent now appears in Recently: {:?}",
+            app.agents_rows
+        );
+        assert!(
+            app.agents_rows.contains(&Hit::AgentRow("t2".into())),
+            "and remains in Idle: {:?}",
+            app.agents_rows
+        );
+
+        // Clicking t1's Recently row switches focus back to t1.
+        let recent_t1_rect = app.hits.iter().find(|(h, _)| *h == Hit::RecentAgentRow("t1".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: recent_t1_rect.x + 4,
+            row: recent_t1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focused_address().as_deref(), Some("t1"));
     }
 }
