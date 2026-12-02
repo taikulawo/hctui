@@ -60,6 +60,9 @@ Usage: hctui [--session <name>]
   -- <mosh-args>    extra options forwarded to mosh (e.g. -p 60010 --predict=never)
   --commands        every command the window runs, with its arguments and key
 
+hctui is a full-screen window and does not nest: started inside a herdr
+terminal (its own panes included), it refuses and names that terminal.
+
 The window arranges nothing; the core runs everything. Spaces, tabs and
 splits are shared with every Herdr client through the core's document.
 
@@ -100,6 +103,7 @@ Mouse
 ";
 
 fn run_mosh(target: &mosh::MoshTarget, session: Option<&str>, extra_args: &[String]) -> Result<i32, String> {
+    ensure_not_nested()?;
     let bin = mosh::program();
     let remote = mosh::remote_hctui_argv(session)?;
     let argv = mosh::build_argv(&bin, target, extra_args, &remote);
@@ -111,6 +115,7 @@ fn run_mosh(target: &mosh::MoshTarget, session: Option<&str>, extra_args: &[Stri
 }
 
 fn run(session: Option<&str>) -> Result<(), String> {
+    ensure_not_nested()?;
     let (tx, rx) = core::channel();
     // Terminal input and core messages share one channel: the input thread
     // forwards keys/mouse/paste as `Msg::Input`, so the main loop blocks on
@@ -127,4 +132,17 @@ fn run(session: Option<&str>) -> Result<(), String> {
         None => app.connect(tx)?,
     }
     app::run(app, rx).map_err(|e| e.to_string())
+}
+
+/// hctui is a full-screen window; starting it inside a terminal that
+/// herdr-core runs (a pane here or in the desktop app) would nest it in
+/// itself. The core marks every program it starts with `HC_TERMINAL_ID`.
+fn ensure_not_nested() -> Result<(), String> {
+    match std::env::var_os("HC_TERMINAL_ID").filter(|term| !term.is_empty()) {
+        Some(term) => Err(format!(
+            "cannot start inside a herdr terminal (this is {}): hctui does not nest; run it from a normal terminal",
+            term.to_string_lossy()
+        )),
+        None => Ok(()),
+    }
 }

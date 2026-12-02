@@ -30,6 +30,39 @@ fn version_names_the_crate() {
 }
 
 #[test]
+fn window_modes_refuse_to_nest_inside_a_herdr_terminal() {
+    for args in [&["--session", "work"][..], &["--mosh", "host"][..]] {
+        let out = Command::new(BIN)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HC_TERMINAL_ID", "t7")
+            .args(args)
+            .output()
+            .expect("the binary runs");
+        assert!(!out.status.success(), "{args:?} must not start nested");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("does not nest"), "{args:?}: stderr: {err}");
+        assert!(err.contains("t7"), "{args:?} names the terminal it is in: {err}");
+        assert!(out.stdout.is_empty(), "{args:?} draws nothing");
+    }
+}
+
+#[test]
+fn informational_modes_still_run_inside_a_herdr_terminal() {
+    for args in [&["--help"][..], &["--version"][..], &["--commands"][..]] {
+        let out = Command::new(BIN)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HC_TERMINAL_ID", "t7")
+            .args(args)
+            .output()
+            .expect("the binary runs");
+        assert!(out.status.success(), "{args:?} still answers: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.stdout.is_empty(), "{args:?} prints its answer");
+    }
+}
+
+#[test]
 fn commands_lists_every_command_with_its_arguments() {
     let out = Command::new(BIN).arg("--commands").output().expect("the binary runs");
     assert!(out.status.success());
@@ -56,6 +89,7 @@ fn cli_mosh_invokes_mosh_with_port_session_and_extra_args() {
     // script's write fd was momentarily open).
     let out = loop {
         let out = Command::new(BIN)
+            .env_remove("HC_TERMINAL_ID")
             .env("HCTUI_MOSH", &fake_mosh)
             .args(["--mosh", "ssh://me@10.0.0.7:2222", "--session", "work", "--", "-p", "60010", "--predict=never"])
             .output()

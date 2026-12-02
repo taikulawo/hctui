@@ -77,6 +77,10 @@ none is running. The only requirement is `hc` on `PATH`. On first run it writes
 `~/.config/hctui/` with a default `keys.json` and `settings.json`, both
 editable.
 
+hctui is a full-screen window and does not nest: started inside a herdr
+terminal (its own panes included), it refuses and says which terminal it found.
+Run it from a normal terminal instead.
+
 To attach over [Mosh](https://mosh.org) to `hctui` running on a remote machine
 (UDP roaming and disconnect resilience for the whole TUI):
 
