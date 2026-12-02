@@ -144,17 +144,12 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     if visible == 0 {
         return;
     }
-    // The sidebar is two stacked sections, as the app draws it: the spaces on
-    // top and the agents panel under them. A short window gives each half and
-    // no more.
-    let (spaces_h, agents_h) = if visible < 6 {
-        let spaces = visible.div_ceil(2);
-        (spaces, visible.saturating_sub(spaces))
-    } else {
-        let spaces = ((visible as f32) * 0.5).round() as u16;
-        let spaces = spaces.clamp(3, visible.saturating_sub(3));
-        (spaces, visible.saturating_sub(spaces))
-    };
+    // The sidebar is two stacked sections: the machines/spaces on top and the
+    // agents panel under them. Spaces take only the rows they need (up to half
+    // the sidebar so agents always keep at least half), letting the agents
+    // panel sit right beneath the last machine/space row and shift down as new
+    // machines or spaces are added.
+    let (spaces_h, agents_h) = sidebar_split(visible, spaces_rows(app), app.agents_open);
     let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
     let divider_y = y + spaces_h;
     let agents_area = Rect {
@@ -170,6 +165,26 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     if app.agents_open && agents_area.height > 0 {
         draw_agents_panel(f, app, &agents_list, t, agents_area, hits);
     }
+}
+
+/// Splits the sidebar body between the machines/spaces section and the agents
+/// section (including its top hairline divider). Spaces grow with their content
+/// up to half the sidebar height; when the agents panel is hidden, spaces use
+/// the whole height.
+fn sidebar_split(visible: u16, spaces_needed: u16, agents_open: bool) -> (u16, u16) {
+    if visible == 0 {
+        return (0, 0);
+    }
+    if !agents_open {
+        return (visible, 0);
+    }
+    let max_spaces = if visible < 6 {
+        visible.div_ceil(2)
+    } else {
+        (((visible as f32) * 0.5).round() as u16).clamp(3, visible.saturating_sub(3))
+    };
+    let spaces = spaces_needed.clamp(1, max_spaces);
+    (spaces, visible.saturating_sub(spaces))
 }
 
 /// The draggable vertical hairline between the sidebar and the main area.
@@ -511,6 +526,31 @@ fn y_row(area: Rect, visible: u16, dy: u16) -> u16 {
 /// as the app draws them, not under the row.
 fn space_lines(_app: &App, _space: &crate::workspace::Space) -> u16 {
     1
+}
+
+/// How many rows the machines/spaces section takes when every row fits without
+/// scrolling (machine headers, login hints, spaces, empty notice, and `+ New space`).
+fn spaces_rows(app: &App) -> u16 {
+    let mut rows = 0u16;
+    for machine in machine_order(app) {
+        let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
+        rows = rows.saturating_add(1);
+        if folded {
+            continue;
+        }
+        if let Some(name) = machine.as_deref()
+            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
+        {
+            rows = rows.saturating_add(1);
+        }
+        for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
+            rows = rows.saturating_add(space_lines(app, space));
+        }
+    }
+    if app.ws.spaces.is_empty() {
+        rows = rows.saturating_add(1);
+    }
+    rows.saturating_add(1)
 }
 
 /// The scroll (in rows) that keeps the open space's row inside a list of
@@ -2802,5 +2842,133 @@ mod tests {
             }))
             .count();
         assert_eq!(section_rules, 1, "sidebar spaces/agents divider should draw a thin `─` rule");
+    }
+
+    #[test]
+    fn agents_panel_sits_directly_below_machines_and_shifts_down_as_they_grow() {
+        let mut app = App::new();
+        let make_space = |id: &str, name: &str, machine: Option<&str>| {
+            let tab = crate::workspace::Tab::new(
+                &format!("tb-{id}"),
+                "",
+                crate::layout::Pane {
+                    id: format!("p-{id}"),
+                    terminal: String::new(),
+                    size: Default::default(),
+                    name: String::new(),
+                },
+            );
+            crate::workspace::Space::new(id, name, "/repo", machine.map(str::to_owned), tab)
+        };
+        app.ws.add_space(make_space("s1", "one", None));
+        // Add 18 working agents so we can confirm the reclaimed space actually
+        // renders more agent rows than a fixed 50/50 split would allow.
+        for i in 0..18 {
+            let addr = format!("t{i}");
+            app.model.terminals.insert(
+                addr.clone(),
+                Terminal {
+                    address: addr,
+                    agent: "claude".into(),
+                    state: "working".into(),
+                    live: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        let render_positions = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+            terminal.draw(|f| draw(f, app)).unwrap();
+            let new_space_y = app.hits.iter().find(|(h, _)| *h == Hit::NewSpace).map(|(_, r)| r.y);
+            let agents_y = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).map(|(_, r)| r.y);
+            let drawn_agents = app.hits.iter().filter(|(h, _)| matches!(h, Hit::AgentRow(_))).count();
+            (new_space_y, agents_y, drawn_agents)
+        };
+
+        // 1 machine ("This computer") + 1 space + "+ New space" = rows 2, 3, 4;
+        // divider at row 5, Agents header at row 6, all 18 agents fit.
+        let (ns1, ag1, count1) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ns1, Some(4));
+        assert_eq!(ag1, Some(6), "agents panel should start right under the divider below `+ New space`");
+        assert_eq!(count1, 18, "all 18 agents should fit with reclaimed space");
+
+        // Adding a machine shifts Agents down by 1 row.
+        app.model.machines.insert(
+            "vps".into(),
+            crate::model::Machine {
+                name: "vps".into(),
+                state: "connected".into(),
+                host: "vps.example".into(),
+                version: String::new(),
+                target: "vps".into(),
+                via: false,
+                temporary: false,
+                keeps_running_after_logout: None,
+                why: None,
+            },
+        );
+        let (ns2, ag2, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ns2, Some(5));
+        assert_eq!(ag2, Some(7), "adding a machine should move Agents down by 1 row");
+
+        // Adding a space on that machine and a machine needing login shifts Agents down by 3 more rows
+        // (1 space + 1 machine header + 1 login hint).
+        app.ws.add_space(make_space("s2", "remote", Some("vps")));
+        app.model.machines.insert(
+            "box".into(),
+            crate::model::Machine {
+                name: "box".into(),
+                state: "needs_login".into(),
+                host: "box.example".into(),
+                version: String::new(),
+                target: "box".into(),
+                via: false,
+                temporary: false,
+                keeps_running_after_logout: None,
+                why: None,
+            },
+        );
+        let (ns3, ag3, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ns3, Some(8));
+        assert_eq!(ag3, Some(10), "adding a space and a needs_login machine shifts Agents down by 3 rows");
+
+        // Folding "box" hides its login hint and moves Agents back up by 1 row.
+        app.folded.insert("box".into());
+        let (ns4, ag4, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ns4, Some(7));
+        assert_eq!(ag4, Some(9), "folding a machine reclaims its rows for Agents");
+
+        // Many spaces cap the top section at half the sidebar height so Agents
+        // keeps at least half the sidebar.
+        app.folded.clear();
+        for i in 0..20 {
+            app.ws.add_space(make_space(&format!("extra{i}"), &format!("extra{i}"), None));
+        }
+        let (_, ag5, count5) = render_positions(&mut terminal, &mut app);
+        // Window height 34 -> 33 above status -> 31 visible rows -> max spaces = 16 -> divider at 18 -> Agents at 19.
+        assert_eq!(ag5, Some(19), "spaces section caps at half the sidebar when overflowing");
+        assert!(count5 >= 10, "agents panel retains half the sidebar when spaces overflow: {count5}");
+
+        // Hiding the agents panel lets spaces use the full sidebar with no section divider.
+        app.agents_open = false;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let t = app.theme_obj();
+        let buf = terminal.backend().buffer();
+        let section_rules = (2..33u16)
+            .filter(|&y| {
+                (0..app.sidebar_width).all(|x| {
+                    let c = &buf[(x, y)];
+                    c.symbol() == "─" && c.fg == t.border && c.bg == t.chrome
+                })
+            })
+            .count();
+        assert_eq!(section_rules, 0, "no stray section divider when agents panel is hidden");
+        assert!(
+            app.hits.iter().filter(|(h, _)| matches!(h, Hit::Space(_))).count() > 16,
+            "spaces can use the full sidebar height when agents panel is hidden"
+        );
     }
 }
