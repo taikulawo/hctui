@@ -24,9 +24,51 @@ quitting leaves every terminal running in the core. Spaces, tabs and splits
 live in the core's shared `herdr-app` document, so a screen here and the
 desktop app (or another `hctui`) on the same core see the same structure.
 
+## Installing
+
+Requires Rust 1.85+ (Rust 2024 edition) to build, and `hc` (from `herdr-core`)
+on `PATH` to run.
+
+Install the `hctui` binary directly from GitHub into `~/.cargo/bin`:
+
+```sh
+cargo install --git https://github.com/taikulawo/hctui --locked
+```
+
+Or from a local checkout:
+
+```sh
+git clone https://github.com/taikulawo/hctui.git
+cd hctui
+cargo install --path . --locked
+```
+
+If you prefer installing the release binary into `~/.local/bin` (for example,
+without adding `~/.cargo/bin` to `PATH`):
+
+```sh
+cargo build --release
+mkdir -p ~/.local/bin
+install -m 755 target/release/hctui ~/.local/bin/hctui
+```
+
+Make sure `~/.cargo/bin` (or `~/.local/bin`) is on `PATH`, then verify:
+
+```sh
+hctui --version
+```
+
+`hctui --mosh` also searches `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
+and `/usr/local/bin` on remote machines automatically.
+
+To upgrade an existing install, re-run `cargo install` with `--force`; to
+remove it, run `cargo uninstall hctui` (or delete `~/.local/bin/hctui`).
+
 ## Running
 
 ```sh
+hctui
+# or directly from a checkout:
 cargo run --release
 ```
 
