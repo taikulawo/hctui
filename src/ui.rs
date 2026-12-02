@@ -1285,7 +1285,6 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         put(&format!(" · {needs} needs you"), Style::default().fg(t.blocked));
     }
     put("   ? help", Style::default().fg(t.dim));
-    drop(put);
     let help_x = x.saturating_sub(6);
     if help_x + 6 <= area.right() {
         hits.push((Hit::Help, Rect { x: help_x, y: area.y, width: 6, height: 1 }));
