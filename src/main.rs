@@ -90,7 +90,7 @@ program.
 
 Mouse
   click a space or agent to open it; click a tab to switch
-  click + New space, a machine's +, or + Add machine
+  click + New space or a machine's +; right-click for Settings or Add machine
   click a pane to focus it; drag to select text (copied on release)
   drag the sidebar edge or a divider to resize; click a header's buttons to split,
   zoom or close

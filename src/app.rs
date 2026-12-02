@@ -59,7 +59,7 @@ pub enum Hit {
     NewSpace,
     /// A machine's `+`: a new space there.
     NewSpaceOn(Option<String>),
-    /// `+ Add machine` under the spaces.
+    /// `+ Add machine` in the settings sheet's machines section.
     AddMachine,
     /// The tab bar's `+`: the new-tab menu.
     NewTab,
@@ -99,8 +99,6 @@ pub enum Hit {
     DialogOk,
     /// A dialog's cancel button.
     DialogCancel,
-    /// The sidebar's footer: open the settings sheet.
-    Settings,
     /// A machine's "reconnect" on its header: dial it again.
     MachineConnect(String),
     /// Open a mosh terminal to a machine.
@@ -137,6 +135,12 @@ pub enum Hit {
     SettingsSounds,
     /// The reload-config button in the settings sheet.
     SettingsReload,
+    /// The active upload server badge on the status line.
+    UploadBadge,
+    /// The copy-URL button in the upload overlay.
+    UploadCopy,
+    /// The stop-server button in the upload overlay.
+    UploadStop,
 }
 
 /// A request whose answer the UI waits for.
@@ -217,6 +221,13 @@ pub(crate) enum Pending {
         branch: String,
         exists: bool,
     },
+    /// A `terminal.put` upload in flight; on success its landed path is pasted
+    /// into `address` and (for HTTP uploads) sent back to the client.
+    Put {
+        address: String,
+        name: String,
+        reply: Option<std::sync::mpsc::Sender<Result<crate::put::UploadReceipt, String>>>,
+    },
     Other,
 }
 
@@ -254,6 +265,8 @@ pub enum Ask {
     TerminalOpen,
     /// A commit message for the Changes panel's folder.
     Commit { folder: String, machine: Option<String> },
+    /// A local file path to send to a terminal via `terminal.put`.
+    PutFile { address: String },
     /// Run a command by name, with its arguments.
     Command(String),
 }
@@ -479,6 +492,17 @@ pub struct App {
     pub settings_open: bool,
     /// The settings sheet's section: look, alerts, machines.
     pub settings_section: String,
+    /// Whether the built-in browser upload overlay is shown.
+    pub upload_open: bool,
+    /// Active built-in HTTP upload server (started by `terminal.upload`).
+    pub upload: Option<crate::put::UploadServer>,
+    /// Options for `terminal.upload` from `settings.json`.
+    pub upload_config: crate::config::UploadConfig,
+    /// Sender to the main event loop, cloned into background helpers like the
+    /// HTTP upload server.
+    pub(crate) tx: Option<std::sync::mpsc::Sender<Msg>>,
+    /// Test override for reading a clipboard image; None reads the real OS clipboard.
+    pub clipboard_image: Option<crate::put::ClipboardImageReader>,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
     /// When the current notice appeared, so transient notices clear cleanly.
@@ -633,6 +657,11 @@ impl App {
             help_filter: String::new(),
             settings_open: false,
             settings_section: "look".into(),
+            upload_open: false,
+            upload: None,
+            upload_config: crate::config::UploadConfig::default(),
+            tx: None,
+            clipboard_image: None,
             notice: None,
             notice_at: None,
             overlay_rect: None,
@@ -704,6 +733,7 @@ impl App {
         let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = env.into_iter().collect();
         self.config_home = crate::config::home_in(&env);
         self.state_path = Self::saved_path_in(&env);
+        self.tx = Some(tx.clone());
         self.core = Some(Core::connect_with(tx, env)?);
         Ok(())
     }
@@ -728,6 +758,7 @@ impl App {
                 config.settings.sidebar_width.unwrap_or(SIDEBAR_DEFAULT_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             self.sounds = config.settings.sounds.unwrap_or(true);
             self.worktree_dir = config.settings.worktrees.as_ref().and_then(|w| w.directory.clone());
+            self.upload_config = config.settings.upload.clone().unwrap_or_default();
         }
         config
     }
@@ -1085,6 +1116,7 @@ impl App {
             Msg::Input(Event::Mouse(m)) => self.mouse(m),
             Msg::Input(Event::Resize(_, _)) => true,
             Msg::Input(_) => false,
+            Msg::Upload { name, bytes, reply } => self.handle_http_upload(name, bytes, reply),
             Msg::Lost => {
                 self.notice = Some("lost the core; its programs keep running. Retrying…".into());
                 true
@@ -1589,6 +1621,98 @@ impl App {
                     }
                 }
                 let _ = folder;
+                true
+            }
+            Some(Pending::Put { address, name, reply }) => {
+                match result {
+                    Ok(v) => {
+                        let path = v["path"].as_str().unwrap_or_default().to_string();
+                        let bytes = v["bytes"].as_u64().unwrap_or(0) as usize;
+                        if path.is_empty() {
+                            let msg = format!("cannot send {name}: core returned no path");
+                            if reply.is_some()
+                                && let Some(server) = self.upload.as_mut()
+                            {
+                                server.record(crate::put::UploadRecord {
+                                    name,
+                                    terminal: address,
+                                    path: String::new(),
+                                    bytes: 0,
+                                    error: Some(msg.clone()),
+                                });
+                            }
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Err(msg.clone()));
+                            }
+                            self.set_notice(msg);
+                        } else {
+                            match crate::put::quote_paths([path.clone()], &address, cfg!(windows)) {
+                                Ok(quoted) => {
+                                    let pasted = self.paste_raw_into(&address, &quoted);
+                                    if pasted {
+                                        self.set_notice(format!("sent {name} -> {path}"));
+                                    } else {
+                                        self.set_notice(format!("uploaded {name} -> {path} (pane not attached)"));
+                                    }
+                                    if reply.is_some()
+                                        && let Some(server) = self.upload.as_mut()
+                                    {
+                                        server.record(crate::put::UploadRecord {
+                                            name,
+                                            terminal: address.clone(),
+                                            path: path.clone(),
+                                            bytes,
+                                            error: None,
+                                        });
+                                    }
+                                    if let Some(tx) = reply {
+                                        let _ = tx.send(Ok(crate::put::UploadReceipt {
+                                            terminal: address,
+                                            path,
+                                            bytes,
+                                        }));
+                                    }
+                                }
+                                Err(why) => {
+                                    let msg = format!("cannot paste path for {name}: {why}");
+                                    if reply.is_some()
+                                        && let Some(server) = self.upload.as_mut()
+                                    {
+                                        server.record(crate::put::UploadRecord {
+                                            name,
+                                            terminal: address,
+                                            path,
+                                            bytes,
+                                            error: Some(msg.clone()),
+                                        });
+                                    }
+                                    if let Some(tx) = reply {
+                                        let _ = tx.send(Err(msg.clone()));
+                                    }
+                                    self.set_notice(msg);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("cannot send {name}: {}", e.message);
+                        if reply.is_some()
+                            && let Some(server) = self.upload.as_mut()
+                        {
+                            server.record(crate::put::UploadRecord {
+                                name,
+                                terminal: address,
+                                path: String::new(),
+                                bytes: 0,
+                                error: Some(e.message.clone()),
+                            });
+                        }
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(e.message));
+                        }
+                        self.set_notice(msg);
+                    }
+                }
                 true
             }
             Some(Pending::Events) => {

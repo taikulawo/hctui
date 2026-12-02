@@ -61,6 +61,24 @@ impl App {
             }
             return true;
         }
+        if self.upload_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.upload_open = false,
+                KeyCode::Char('c') if !ctrl => {
+                    if let Some(server) = &self.upload {
+                        copy(&server.url);
+                        self.set_notice("upload URL copied");
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Char('s') if !ctrl => {
+                    self.upload = None;
+                    self.upload_open = false;
+                    self.set_notice("upload server stopped");
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.settings_open {
             // The settings sheet: ←/→ switch sections, ↑/↓ pick a theme in Look,
             // Space toggles sounds in Alerts, `r` rereads the files, Esc closes.
@@ -169,10 +187,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::BackTab;
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
         let name = key_name(key.code, shift)?;
         // Plain ctrl+letters stay with the program unless bound to something
         // that is not a plain letter (ctrl+shift+...).
-        let action = if ctrl && !alt && !shift && key.code == KeyCode::Char('p') {
+        let action = if super_key && !ctrl && !alt && !shift && in_terminal && name == "v" {
+            Some("terminal.paste")
+        } else if ctrl && !alt && !shift && in_terminal && name == "v" {
+            Some("terminal.paste_image")
+        } else if ctrl && !alt && !shift && key.code == KeyCode::Char('p') {
             // ctrl+p is the palette here (the app uses ctrl+shift+p, which
             // some terminals cannot send); ctrl+p is not a shell key.
             Some("app.palette")
@@ -913,11 +936,11 @@ impl App {
             self.help_filter.push_str(&clean);
             return true;
         }
-        if self.settings_open {
+        if self.settings_open || self.upload_open {
             return false;
         }
         match self.focus {
-            Focus::Pane => self.paste_text(text),
+            Focus::Pane => self.paste_into_pane(text),
             _ => false,
         }
     }
@@ -979,7 +1002,7 @@ impl App {
                 }
                 let hit = self.at_ref(ev.column, ev.row);
                 let prev_hit = prev.and_then(|(x, y)| self.at_ref(x, y));
-                if self.settings_open {
+                if self.settings_open || self.upload_open {
                     return hit != prev_hit;
                 }
                 // A pin button and hover highlight show on the agents row under
@@ -1014,6 +1037,7 @@ impl App {
                 // hover moves when no overlay or drag owns the pointer.
                 let overlay = self.help
                     || self.settings_open
+                    || self.upload_open
                     || self.prompt.is_some()
                     || self.confirm.is_some()
                     || self.palette.is_some()
@@ -1085,7 +1109,7 @@ impl App {
             let key = KeyEvent::new(if up { KeyCode::Up } else { KeyCode::Down }, KeyModifiers::NONE);
             return self.palette_key(key);
         }
-        if self.help || self.settings_open || self.prompt.is_some() || self.confirm.is_some() {
+        if self.help || self.settings_open || self.upload_open || self.prompt.is_some() || self.confirm.is_some() {
             return true;
         }
         // Over the tab bar, the wheel switches tabs, as the app's tab bar does.
@@ -1143,6 +1167,26 @@ impl App {
         if self.help {
             self.help = false;
             self.help_filter.clear();
+            return true;
+        }
+        if self.upload_open {
+            match self.at(x, y) {
+                Some(Hit::UploadCopy) => {
+                    if let Some(server) = &self.upload {
+                        copy(&server.url);
+                        self.set_notice("upload URL copied");
+                    }
+                }
+                Some(Hit::UploadStop) => {
+                    self.upload = None;
+                    self.upload_open = false;
+                    self.set_notice("upload server stopped");
+                }
+                _ if !inside_overlay => {
+                    self.upload_open = false;
+                }
+                _ => {}
+            }
             return true;
         }
         if self.settings_open {
@@ -1410,7 +1454,6 @@ impl App {
                 self.quit = true;
                 true
             }
-            Some(Hit::Settings) => self.run_action(Action::new("app.settings")),
             Some(Hit::MachineConnect(machine)) => {
                 self.run_action(Action::new("machine.connect").with("machine", machine))
             }
@@ -1485,7 +1528,21 @@ impl App {
                 self.help = !self.help;
                 true
             }
-            Some(Hit::SettingsTab(_) | Hit::SettingsTheme(_) | Hit::SettingsSounds | Hit::SettingsReload) => true,
+            Some(Hit::UploadBadge) => {
+                if self.upload.is_some() {
+                    self.upload_open = true;
+                    return true;
+                }
+                false
+            }
+            Some(
+                Hit::SettingsTab(_)
+                | Hit::SettingsTheme(_)
+                | Hit::SettingsSounds
+                | Hit::SettingsReload
+                | Hit::UploadCopy
+                | Hit::UploadStop,
+            ) => true,
             Some(Hit::Divider(..) | Hit::SidebarDivider) => true,
             None => false,
         }
@@ -1571,12 +1628,18 @@ impl App {
     fn right_click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
         self.program_mouse = None;
         // Right-clicking while a non-menu overlay is open closes it.
-        if self.help || self.settings_open || self.prompt.is_some() || self.confirm.is_some() || self.palette.is_some()
+        if self.help
+            || self.settings_open
+            || self.upload_open
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.palette.is_some()
             || self.new_menu.is_some()
         {
             self.help = false;
             self.help_filter.clear();
             self.settings_open = false;
+            self.upload_open = false;
             self.prompt = None;
             self.confirm = None;
             self.palette = None;
@@ -1690,23 +1753,16 @@ impl App {
             return true;
         }
         // The window itself: the app's global menu first (settings, keybinds,
-        // reload config, detach), then what makes a space and picks a theme.
+        // reload config, detach), then creating a space or adding a machine.
         if self.at(x, y).is_none() {
-            let mut items = vec![
+            let items = vec![
                 ("Settings".to_string(), Action::new("app.settings")),
                 ("Keybinds".to_string(), Action::new("app.help")),
                 ("Reload config".to_string(), Action::new("app.reload_config")),
                 ("Detach".to_string(), Action::new("app.detach")),
                 ("New space".to_string(), Action::new("space.new")),
+                ("Add machine".to_string(), Action::new("__machine.add_menu")),
             ];
-            for (name, label) in [
-                ("graphite", "Theme: graphite"),
-                ("ink", "Theme: ink"),
-                ("moss", "Theme: moss"),
-                ("atom-one-dark", "Theme: atom one dark"),
-            ] {
-                items.push((label.to_string(), Action::new("app.theme").with("name", name)));
-            }
             let at = ratatui::layout::Rect { x, y, width: 24, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Herdr".into(), items, pick: 0, at });
             return true;
@@ -1773,7 +1829,9 @@ impl App {
                     Action::new("terminal.park").with("terminal", term.address.clone()),
                 ));
             }
+            items.push(("Send file…".to_string(), Action::new("terminal.put").with("terminal", term.address.clone())));
         }
+        items.push(("Upload from browser".to_string(), Action::new("terminal.upload")));
         items.push(("Close pane".to_string(), Action::new("pane.close").with("pane", pane)));
         let at = ratatui::layout::Rect { x, y, width: 30, height: items.len() as u16 + 2 };
         self.menu = Some(crate::app::Menu { title: "Pane".into(), items, pick: 0, at });
@@ -2037,6 +2095,9 @@ pub fn chord_name(key: KeyEvent) -> Option<String> {
     }
     if key.modifiers.contains(KeyModifiers::ALT) {
         parts.push("alt");
+    }
+    if key.modifiers.contains(KeyModifiers::SUPER) {
+        parts.push("super");
     }
     // Shift is its own part unless the key is a letter that already says it
     // (the app's files write `ctrl-shift-p`).
@@ -3057,5 +3118,129 @@ mod tests {
         // Non-text modal (confirm) swallows paste instead of leaking to the pane.
         app.confirm("Close?", "Sure?", Action::new("app.quit"));
         assert!(!app.key(KeyEvent::from(KeyCode::Null), Some("should-not-leak".into())));
+    }
+
+    #[test]
+    fn window_context_menu_offers_add_machine_without_theme_items() {
+        let mut app = App::new();
+        app.ssh_config = Some(std::path::PathBuf::from("/nonexistent/hctui-ssh-config"));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        assert!(!app.hits.iter().any(|(h, _)| *h == Hit::AddMachine), "sidebar footer no longer draws Add machine");
+
+        // Right-clicking empty sidebar space opens the global Herdr menu.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 2,
+            row: 28,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let menu = app.menu.as_ref().expect("window context menu");
+        let labels: Vec<&str> = menu.items.iter().map(|(l, _)| l.as_str()).collect();
+        let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+        assert_eq!(labels, ["Settings", "Keybinds", "Reload config", "Detach", "New space", "Add machine"]);
+        assert!(!names.contains(&"app.theme"), "Theme rows are omitted: {names:?}");
+
+        // Clicking "Add machine" opens the Add a machine submenu.
+        let add_idx = names.iter().position(|n| *n == "__machine.add_menu").expect("Add machine item");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws menu");
+        let row = app.hits.iter().find(|(h, _)| *h == Hit::Menu(add_idx)).map(|(_, r)| *r).expect("Add machine row");
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 1,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let submenu = app.menu.as_ref().expect("Add a machine submenu");
+        assert_eq!(submenu.title, "Add a machine");
+    }
+
+    #[test]
+    fn empty_paste_ctrl_v_and_remote_file_drop_route_puts_without_stealing_local_ctrl_v() {
+        let dir = std::env::temp_dir().join(format!("hctui-keys-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shot.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        let make_app = |address: &str, machine: Option<String>| {
+            let mut app = App::new();
+            let tab = crate::workspace::Tab::new(
+                "tb1",
+                "main",
+                crate::layout::Pane {
+                    id: "p1".into(),
+                    terminal: address.into(),
+                    size: Default::default(),
+                    name: String::new(),
+                },
+            );
+            app.ws.add_space(crate::workspace::Space::new("sp1", "repo", "/repo", machine, tab));
+            app.ws.active = Some("sp1".into());
+            app.focus = Focus::Pane;
+            app
+        };
+
+        // 1. Empty bracketed paste (Alacritty Cmd+V with screenshot) reads clipboard image and attempts put.
+        let mut local = make_app("t1", None);
+        local.clipboard_image = Some(|| Some(("clipboard.png".into(), b"\x89PNG".to_vec())));
+        assert!(local.key(KeyEvent::from(KeyCode::Null), Some(String::new())));
+        assert_eq!(local.notice.as_deref(), Some("not connected to core"), "attempted terminal.put");
+
+        // Empty paste with no clipboard image is a quiet no-op.
+        local.notice = None;
+        local.clipboard_image = Some(|| None);
+        assert!(!local.key(KeyEvent::from(KeyCode::Null), Some(String::new())));
+        assert!(local.notice.is_none());
+
+        // 2. Ctrl+V on a local pane never steals Ctrl+V even when clipboard has an image.
+        local.clipboard_image = Some(|| Some(("clipboard.png".into(), b"\x89PNG".to_vec())));
+        local.notice = None;
+        assert!(local.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), None));
+        assert!(local.notice.is_none(), "local Ctrl+V did not intercept for put: {:?}", local.notice);
+
+        // 3. Ctrl+V on a remote pane with an image attempts terminal.put; without an image it falls back cleanly.
+        let mut remote = make_app("vps/t1", Some("vps".into()));
+        remote.clipboard_image = Some(|| Some(("clipboard.png".into(), b"\x89PNG".to_vec())));
+        assert!(remote.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), None));
+        assert_eq!(remote.notice.as_deref(), Some("not connected to core"), "remote Ctrl+V attempted put");
+
+        remote.notice = None;
+        remote.clipboard_image = Some(|| None);
+        assert!(remote.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), None));
+        assert!(remote.notice.is_none(), "remote Ctrl+V without image stays silent");
+
+        // 4. Dropping a local file path onto a remote pane routes through put; folders are refused; plain text pastes verbatim.
+        remote.notice = None;
+        assert!(remote.key(KeyEvent::from(KeyCode::Null), Some(format!("{} ", file.display()))));
+        assert_eq!(remote.notice.as_deref(), Some("not connected to core"), "remote file drop attempted put");
+
+        remote.notice = None;
+        assert!(remote.key(KeyEvent::from(KeyCode::Null), Some(format!("{} ", dir.display()))));
+        assert!(
+            remote.notice.as_deref().is_some_and(|n| n.contains("cannot upload folder")),
+            "folder drop refused: {:?}",
+            remote.notice
+        );
+
+        remote.notice = None;
+        assert!(!remote.key(KeyEvent::from(KeyCode::Null), Some("echo hello".into())));
+        assert!(remote.notice.is_none(), "plain text on remote pane is not treated as a file drop");
+
+        // 5. Upload overlay hides on Esc while keeping the server running, and stops on `x`.
+        let (tx, _rx) = crate::core::channel();
+        local.tx = Some(tx);
+        assert!(local.run_action(Action::new("terminal.upload").with("bind", "127.0.0.1")));
+        assert!(local.upload.is_some() && local.upload_open);
+        assert!(local.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None));
+        assert!(!local.upload_open, "Esc hides overlay");
+        assert!(local.upload.is_some(), "server keeps running in background");
+        local.upload_open = true;
+        assert!(local.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None));
+        assert!(!local.upload_open && local.upload.is_none(), "`x` stops the upload server");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

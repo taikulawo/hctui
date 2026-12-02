@@ -14,7 +14,6 @@ live terminal.
  ✦ 1 agent      ◐ now │                       │
  ▸ 2 build      ○ now │                       │
  + New space          │                       │
- + Add machine        │                       │
                       │                       │
  ◦ hctui ? help …     │                                       quit ^Q
 ```
@@ -100,7 +99,8 @@ hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
 - **Machines** are the computers the core reaches (`hc machine add`); spaces
   are grouped under each, and a terminal there is `vps/t7`. A machine's header
   right-clicks to connect now, open a local `mosh` terminal (`machine.mosh`),
-  rename or forget it (forgetting asks first). `+ Add machine`, the Settings →
+  rename or forget it (forgetting asks first). Add machine (in the window's
+  context menu), the Settings →
   Machines sheet, and the command palette also offer `mosh` connections to
   known SSH machines or `~/.ssh/config` hosts.
 - **Agents** lists every program that reports a status (OSC 7501), pinned
@@ -120,6 +120,15 @@ hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
 - **Copy mode**: select with the mouse, or `terminal.select` / `select_all`
   and `terminal.adjust_selection` from the palette; the selection copies to the
   clipboard on release (OSC 52 and `wl-copy`/`xclip`/`pbcopy`).
+- **Send images & files**: uses the core's `terminal.put` (up to 8 MB) and
+  pastes the landed path into the active terminal. Locally (e.g. macOS
+  Alacritty connected to remote machines), `Cmd+V` with a screenshot, `Ctrl+V`
+  on remote panes (`terminal.paste_image`), or dropping/pasting local file paths
+  onto a remote pane uploads automatically; `terminal.put` sends any local file.
+  Over SSH, `terminal.upload` (also in the pane menu as **Upload from browser**)
+  opens a token-protected HTTP upload page where you can `Cmd+V` screenshots or
+  drop files directly into the focused pane (configurable under `"upload"` in
+  `settings.json`).
 - **The command palette** (^P, or ^K for the go-to picker) lists every command
   by name, the way `herdr-app commands` does.
 
@@ -148,8 +157,8 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 
 ## Mouse
 
-- Click a space, an agent or a tab to open it; click `+ New space`, a
-  machine's `+`, or `+ Add machine`.
+- Click a space, an agent or a tab to open it; click `+ New space` or a
+  machine's `+`.
 - Click a pane to focus it; drag to select text (copied on release). Drag a
   divider to resize two panes; drag a pane's header onto another to swap them.
 - The pane header's buttons split, zoom and close it. `Files` and `Diff` on
@@ -159,7 +168,7 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
   zooms, closes, switches where right-clicks go, and sends a kept sub-agent
   back to its parent. A tab, a space, a machine's header and the empty window
   have their own menus; the empty window's is the app's global menu —
-  Settings, Keybinds, Reload config, Detach — then New space and the themes.
+  Settings, Keybinds, Reload config, Detach — then New space and Add machine.
 - The wheel goes to the program when it takes the mouse, else walks history;
   Shift+wheel always walks history; middle click pastes.
 
@@ -169,8 +178,9 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 
 - `keys.json` — what every key does, in the app's format.
 - `settings.json` — `theme` (`graphite`, `ink`, `moss`, `paper`,
-  `atom-one-dark`), whether the `sidebar` and `agents` parts show, and the
-  `sidebar_width`.
+  `atom-one-dark`), whether the `sidebar` and `agents` parts show,
+  `sidebar_width`, and optional `upload` (`bind`, `port`, `host`, `token`) for
+  the built-in browser upload page.
 
 A broken file is reported in the status line and the defaults stay, as the app
 keeps the last good version. **Reload config** (the window's menu, or a key
@@ -193,6 +203,7 @@ window, as `^Q` does.
 | `src/actions.rs` | what each command does |
 | `src/config.rs` | `keys.json` and `settings.json` |
 | `src/files.rs` | the Files and Changes panels' calls and parsing |
+| `src/put.rs` | `terminal.put` path quoting/parsing, clipboard images, and the HTTP upload page |
 | `src/term.rs` | one terminal: attach, feed, encode keys, snapshot |
 | `src/app.rs` | the state and the loop |
 | `src/keys.rs` | keys and the mouse, as commands |
@@ -213,7 +224,7 @@ The app's own scale (its zoom, `app.zoom_*`), its OS window controls
 (`window.minimize`/`maximize`), and its update, welcome, feedback and
 mod-layout machinery (`app.check_updates`, `app.update*`, `app.welcome`,
 `app.whats_new`, `app.feedback`, `app.hide*`, `app.show_all`, `layout.clone`/
-`reset`/`set`/`switch`, `mod.clone`/`open`, `terminal.paste_image`) are the
+`reset`/`set`/`switch`, `mod.clone`/`open`) are the
 desktop's. The ones a key could reach answer honestly here rather than doing
 nothing: `window.close` quits, `app.settings` says where the files are, and
 the zoom commands say the size is the terminal's.

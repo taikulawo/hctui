@@ -61,8 +61,10 @@ that needs the core to know something new is a core change, not one here.
 | 37 | `terminal.copy` | — | **done** |
 | 38 | `terminal.scroll` | lines, pages, to, terminal | **done** |
 | 39 | `terminal.send_key` | keys, terminal | **done** |
-| 40 | `terminal.paste` | — | **done** |
-| 41 | `terminal.paste_image` | — | **desktop** (clipboard image; this window pastes text and says so) |
+| 40 | `terminal.paste` | — | **done** (pastes text; auto-uploads local file paths to remote terminals; uploads clipboard image when no text) |
+| 41 | `terminal.paste_image` | — | **done** (uploads clipboard image via `terminal.put` on remote terminals, else forwards `Ctrl+V`; Alacritty `Cmd+V` empty paste also uploads clipboard images) |
+| — | `terminal.put` | path, terminal | **done** (uploads a local file through the core's `terminal.put` and pastes its landed path) |
+| — | `terminal.upload` | stop, port, bind | **done** (built-in token-protected HTTP upload page for pasting screenshots / dropping files over SSH) |
 | 42 | `terminal.search` | — | **done** |
 | 43 | `agent.focus` | terminal | **done** |
 | 44 | `agent.next` | — | **done** |
@@ -85,7 +87,7 @@ that needs the core to know something new is a core change, not one here.
 | 61 | `app.whats_new` | — | **desktop** (release notes after an update) |
 | 62 | `app.feedback` | message, from | **desktop** (sends to the vendor) |
 | 63 | `app.palette` | — | **done**, each command's key shown |
-| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the sidebar's footer and the window's menu too |
+| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the window's menu and `ctrl-,` |
 | 65 | `app.check_updates` | — | **desktop** |
 | 66 | `app.update_core` | — | **desktop** (the core's own `hc update`) |
 | 67 | `app.reset` | — | **done**, with the reserved `ctrl-alt-shift-escape` |
@@ -147,7 +149,7 @@ Commands this window adds because a terminal needs them (not in the app):
 | ctrl-left / ctrl-right | `send:ESC b` / `send:ESC f` | **done** |
 | ctrl-shift-c / ctrl-shift-v | `terminal.copy` / `terminal.paste` | **done** |
 | ctrl-shift-f | `terminal.search` | **done** |
-| ctrl-v | `terminal.paste_image` | **desktop** |
+| ctrl-v | `terminal.paste_image` | **done** (remote image upload; local / no-image forwards `Ctrl+V`) |
 | ctrl-insert / shift-insert | copy / paste | **done** |
 | ctrl-alt-shift-escape | reserved `app.reset` | **done** |
 
@@ -163,7 +165,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | gesture | app | this window |
 |---------|-----|-------------|
 | click space / agent / tab | open it | **done** |
-| click `+ New space`, a machine's `+`, `+ Add machine` | new space / machine | **done** |
+| click `+ New space`, a machine's `+`; context menu `Add machine` | new space / machine | **done** |
 | click a pane | focus | **done** |
 | drag over a pane | select text, copy on release | **done** |
 | drag a divider | resize | **done** |
@@ -202,8 +204,9 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   top, the **agents** panel under them, split by a hairline. The spaces
   section holds only space rows; its agents are the panel's, not rows under
   it. `^B` walks the spaces; `→` steps into the agents panel, `←` back.
-- Footer: Settings, Add machine, update dot — **done** (`⚙ Settings`,
-  `+ Add machine`; the update dot is **desktop**).
+- Footer: Settings, Add machine, update dot — moved to the window's context
+  menu (`Settings`, `Add machine`) to keep the sidebar focused on spaces and
+  agents; the update dot is **desktop**.
 - The app folds the sidebar to a rail by width; here `^B` hides it — **done**.
 
 ### 4.2 Spaces (`spaces` mod)

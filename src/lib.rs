@@ -19,6 +19,7 @@ pub mod layout;
 pub mod model;
 pub mod mosh;
 pub mod programs;
+pub mod put;
 pub mod ssh;
 pub mod term;
 pub mod theme;

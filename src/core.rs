@@ -78,6 +78,12 @@ pub enum Msg {
     /// input thread onto the same channel the core speaks on, so the main
     /// loop has one wakeup source instead of polling both.
     Input(crossterm::event::Event),
+    /// A file received by the built-in HTTP upload server for the focused terminal.
+    Upload {
+        name: String,
+        bytes: Vec<u8>,
+        reply: Sender<Result<crate::put::UploadReceipt, String>>,
+    },
 }
 
 enum Out {
