@@ -501,6 +501,9 @@ pub struct App {
     pub hits: Vec<(Hit, Rect)>,
     /// The pane drag in progress: the cell it started on, and its pane.
     pub drag: Option<(String, (u16, u16))>,
+    /// Active mouse button press forwarded to a mouse-tracking program in a pane,
+    /// so its subsequent drag and release events are delivered to the same program.
+    pub(crate) program_mouse: Option<(String, crate::vt::Button)>,
     /// The text selection shown in the pane, as screen cells.
     pub selection: Option<((u16, u16), (u16, u16))>,
     /// A selection a command made (not a drag), with its anchor and moving
@@ -641,6 +644,7 @@ impl App {
             quit: false,
             hits: Vec::new(),
             drag: None,
+            program_mouse: None,
             selection: None,
             selection_grid: None,
             selection_mode: "cell".to_string(),

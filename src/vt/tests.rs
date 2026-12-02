@@ -183,11 +183,24 @@ fn the_kitty_protocol_names_the_key_and_its_modifiers() {
 fn the_mouse_is_encoded_only_when_the_program_asked() {
     let mut t = screen(10, 5);
     let click = Mouse { action: Action::Press, button: Button::Left, x: 2, y: 3, mods: Mods::default() };
+    let drag = Mouse { action: Action::Motion, button: Button::Left, x: 4, y: 3, mods: Mods::default() };
+    let hover = Mouse { action: Action::Motion, button: Button::None, x: 4, y: 3, mods: Mods::default() };
     assert_eq!(t.encode_mouse(click), Vec::<u8>::new(), "nobody asked");
     plain(&mut t, "\x1b[?1000h\x1b[?1006h");
     assert_eq!(t.encode_mouse(click), b"\x1b[<0;3;4M", "SGR: one-based, M is a press");
+    assert_eq!(t.encode_mouse(drag), Vec::<u8>::new(), "mode 1000 does not report drags");
     let release = Mouse { action: Action::Release, ..click };
     assert_eq!(t.encode_mouse(release), b"\x1b[<0;3;4m");
+
+    // Mode 1002 (button-event tracking) reports drags with a button held, not bare hover.
+    plain(&mut t, "\x1b[?1002h");
+    assert_eq!(t.encode_mouse(drag), b"\x1b[<32;5;4M", "mode 1002 encodes left-drag as 32");
+    assert_eq!(t.encode_mouse(hover), Vec::<u8>::new(), "mode 1002 does not report bare hover");
+
+    // Mode 1003 (any-event tracking) reports both drags and bare hover (code 35).
+    plain(&mut t, "\x1b[?1003h");
+    assert_eq!(t.encode_mouse(drag), b"\x1b[<32;5;4M");
+    assert_eq!(t.encode_mouse(hover), b"\x1b[<35;5;4M", "mode 1003 encodes hover motion as 35");
 }
 
 #[test]

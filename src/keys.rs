@@ -1003,16 +1003,38 @@ impl App {
                 let peek_hover = (is_peek_btn(hit) || is_peek_btn(prev_hit)) && hit != prev_hit;
                 let divider_hover =
                     matches!(hit, Some(Hit::SidebarDivider)) != matches!(prev_hit, Some(Hit::SidebarDivider));
+                let hover_pane = match hit {
+                    Some(Hit::Pane(p)) => Some(p.clone()),
+                    _ => None,
+                };
                 if changed {
                     self.agents_hover = over.map(str::to_owned);
+                }
+                // Programs that requested any-event mouse motion (?1003h) receive
+                // hover moves when no overlay or drag owns the pointer.
+                let overlay = self.help
+                    || self.settings_open
+                    || self.prompt.is_some()
+                    || self.confirm.is_some()
+                    || self.palette.is_some()
+                    || self.new_menu.is_some()
+                    || self.menu.is_some();
+                if !overlay
+                    && self.drag.is_none()
+                    && self.program_mouse.is_none()
+                    && let Some(pane) = hover_pane
+                    && let Some(addr) = self.address_of_pane(&pane)
+                    && self.views.get(&addr).is_some_and(|v| v.screen.dec_mode(1003))
+                {
+                    self.send_program_mouse(&pane, vt::Action::Motion, vt::Button::None, ev.column, ev.row, mods);
                 }
                 changed || header_hover || dismiss_hover || plus_hover || peek_hover || divider_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
-            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
-            MouseEventKind::Up(MouseButton::Left) => self.drag_end(),
+            MouseEventKind::Drag(button) => self.drag_to(ev.column, ev.row, button, mods),
+            MouseEventKind::Up(button) => self.drag_end(ev.column, ev.row, button, mods),
             MouseEventKind::Down(MouseButton::Right) => self.right_click(ev.column, ev.row, mods),
-            MouseEventKind::Down(MouseButton::Middle) => self.paste_from_primary(),
+            MouseEventKind::Down(MouseButton::Middle) => self.middle_click(ev.column, ev.row, mods),
             _ => false,
         }
     }
@@ -1113,6 +1135,9 @@ impl App {
     }
 
     fn click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        // Clear any stale mouse-tracking press whose release was lost outside
+        // the terminal window before handling a new click.
+        self.program_mouse = None;
         let inside_overlay = self.overlay_rect.is_some_and(|r| r.contains((x, y).into()));
         // Topmost overlays take clicks first; clicking outside dismisses them.
         if self.help {
@@ -1279,14 +1304,8 @@ impl App {
                 }
                 let takes_mouse = address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
                 if takes_mouse && mods == vt::Mods::default() {
-                    let Some(address) = address else { return false };
-                    let Some(view) = self.views.get(&address) else { return false };
-                    let event =
-                        vt::Mouse { action: vt::Action::Press, button: vt::Button::Left, x: cell.0, y: cell.1, mods };
-                    let bytes = view.mouse(event);
-                    if let Some(core) = self.core.as_ref() {
-                        view.input(core, &bytes);
-                    }
+                    self.program_mouse = Some((pane.clone(), vt::Button::Left));
+                    self.send_program_mouse(&pane, vt::Action::Press, vt::Button::Left, x, y, mods);
                     return true;
                 }
                 // Ours: the body starts a text selection.
@@ -1550,6 +1569,7 @@ impl App {
     /// program's own menu when `herdr.right-click=program` and the program takes
     /// the mouse (Shift+right-click is always Herdr's menu).
     fn right_click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        self.program_mouse = None;
         // Right-clicking while a non-menu overlay is open closes it.
         if self.help || self.settings_open || self.prompt.is_some() || self.confirm.is_some() || self.palette.is_some()
             || self.new_menu.is_some()
@@ -1614,25 +1634,9 @@ impl App {
             let takes_mouse = !mods.shift
                 && to_program
                 && address.as_ref().and_then(|a| self.views.get(a)).is_some_and(View::takes_mouse);
-            if takes_mouse
-                && let (Some(address), Some(area)) = (
-                    address.clone(),
-                    self.hits.iter().rev().find(|(h, _)| *h == Hit::Pane(pane.clone())).map(|(_, r)| *r),
-                )
-            {
-                let event = vt::Mouse {
-                    action: vt::Action::Press,
-                    button: vt::Button::Right,
-                    x: x.saturating_sub(area.x),
-                    y: y.saturating_sub(area.y),
-                    mods: vt::Mods::default(),
-                };
-                if let Some(view) = self.views.get(&address)
-                    && let Some(core) = self.core.as_ref()
-                {
-                    let bytes = view.mouse(event);
-                    view.input(core, &bytes);
-                }
+            if takes_mouse {
+                self.program_mouse = Some((pane.clone(), vt::Button::Right));
+                self.send_program_mouse(&pane, vt::Action::Press, vt::Button::Right, x, y, vt::Mods::default());
                 return true;
             }
             if pane.is_empty() {
@@ -1775,9 +1779,74 @@ impl App {
         self.menu = Some(crate::app::Menu { title: "Pane".into(), items, pick: 0, at });
     }
 
-    /// Extends the pane selection under the pointer, or drags a divider or a
-    /// pane by its header.
-    fn drag_to(&mut self, x: u16, y: u16) -> bool {
+    /// Converts a screen coordinate into a cell clamped inside `pane`'s grid.
+    fn pane_cell_clamped(&self, pane: &str, x: u16, y: u16) -> Option<(u16, u16)> {
+        let area = self.hits.iter().rev().find(|(h, _)| *h == Hit::Pane(pane.to_string())).map(|(_, r)| *r)?;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        Some((
+            x.saturating_sub(area.x).min(area.width - 1),
+            y.saturating_sub(area.y).min(area.height - 1),
+        ))
+    }
+
+    /// Sends a mouse event to the program running in `pane`, clamping to its grid.
+    fn send_program_mouse(
+        &self,
+        pane: &str,
+        action: vt::Action,
+        button: vt::Button,
+        x: u16,
+        y: u16,
+        mods: vt::Mods,
+    ) -> bool {
+        let Some(cell) = self.pane_cell_clamped(pane, x, y) else { return false };
+        let Some(address) = self.address_of_pane(pane) else { return false };
+        let Some(view) = self.views.get(&address) else { return false };
+        let bytes = view.mouse(vt::Mouse { action, button, x: cell.0, y: cell.1, mods });
+        if bytes.is_empty() {
+            return false;
+        }
+        if let Some(core) = self.core.as_ref() {
+            view.input(core, &bytes);
+        }
+        true
+    }
+
+    fn middle_click(&mut self, x: u16, y: u16, mods: vt::Mods) -> bool {
+        self.program_mouse = None;
+        if let Some(pane) = self.pane_at(x, y)
+            && mods == vt::Mods::default()
+            && self
+                .address_of_pane(&pane)
+                .and_then(|a| self.views.get(&a))
+                .is_some_and(View::takes_mouse)
+        {
+            self.program_mouse = Some((pane.clone(), vt::Button::Middle));
+            self.send_program_mouse(&pane, vt::Action::Press, vt::Button::Middle, x, y, mods);
+            return true;
+        }
+        self.paste_from_primary()
+    }
+
+    /// Extends the pane selection under the pointer, forwards drag to a
+    /// mouse-tracking program, or drags a divider or a pane by its header.
+    fn drag_to(&mut self, x: u16, y: u16, button: MouseButton, mods: vt::Mods) -> bool {
+        if let Some((pane, held)) = self.program_mouse.clone() {
+            let expected = match button {
+                MouseButton::Left => vt::Button::Left,
+                MouseButton::Middle => vt::Button::Middle,
+                MouseButton::Right => vt::Button::Right,
+            };
+            if held == expected {
+                return self.send_program_mouse(&pane, vt::Action::Motion, held, x, y, mods);
+            }
+            return false;
+        }
+        if button != MouseButton::Left {
+            return false;
+        }
         if self.sidebar_drag {
             if !self.sidebar_open {
                 self.sidebar_drag = false;
@@ -1818,16 +1887,7 @@ impl App {
             return false;
         }
         let Some((pane, start)) = self.drag.clone() else { return false };
-        let Some(area) = self
-            .hits
-            .iter()
-            .rev()
-            .find(|(h, r)| *h == Hit::Pane(pane.clone()) && r.contains((x, y).into()))
-            .map(|(_, r)| *r)
-        else {
-            return false;
-        };
-        let end = (x.saturating_sub(area.x), y.saturating_sub(area.y));
+        let Some(end) = self.pane_cell_clamped(&pane, x, y) else { return false };
         self.selection = Some((start, end));
         let address = self.address_of_pane(&pane);
         if let Some(address) = address
@@ -1838,9 +1898,22 @@ impl App {
         true
     }
 
-    /// Ends a drag: a pane dropped on another swaps them, a selection goes to
-    /// the clipboard.
-    fn drag_end(&mut self) -> bool {
+    /// Ends a drag: forwards release to a mouse-tracking program, swaps panes,
+    /// or copies a selection to the clipboard.
+    fn drag_end(&mut self, x: u16, y: u16, button: MouseButton, mods: vt::Mods) -> bool {
+        let released = match button {
+            MouseButton::Left => vt::Button::Left,
+            MouseButton::Middle => vt::Button::Middle,
+            MouseButton::Right => vt::Button::Right,
+        };
+        if self.program_mouse.as_ref().is_some_and(|(_, held)| *held == released) {
+            let (pane, held) = self.program_mouse.take().expect("checked");
+            self.send_program_mouse(&pane, vt::Action::Release, held, x, y, mods);
+            return true;
+        }
+        if button != MouseButton::Left {
+            return false;
+        }
         if self.sidebar_drag {
             self.sidebar_drag = false;
             return true;
@@ -2069,7 +2142,7 @@ pub(crate) fn copy(text: &str) {
         else {
             continue;
         };
-        if let Some(stdin) = child.stdin.as_mut() {
+        if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
         let _ = child.wait();

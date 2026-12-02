@@ -1152,7 +1152,7 @@ fn draw_pane(
         hits.push((Hit::Zoom, one(2)));
         hits.push((Hit::ClosePane, one(3)));
     }
-    hits.push((Hit::Pane(pane.to_string()), body));
+    hits.push((Hit::Pane(pane.to_string()), if grid.width > 0 && grid.height > 0 { grid } else { body }));
     // The body: the terminal grid inside the pane's padding, as the app's
     // `terminal_padding` keeps its text off the frame.
     draw_terminal(f, app, t, grid, (!address.is_empty()).then_some(address.as_str()), focused);

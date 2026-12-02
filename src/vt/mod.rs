@@ -373,10 +373,17 @@ impl Terminal {
             Action::Press => (event.button.code(), true),
             Action::Release => (event.button.code(), false),
             Action::Motion => {
-                if !mode.contains(TermMode::MOUSE_MOTION) {
+                let button_held = !matches!(event.button, Button::None);
+                let allowed = if button_held {
+                    mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                } else {
+                    mode.contains(TermMode::MOUSE_MOTION)
+                };
+                if !allowed {
                     return Vec::new();
                 }
-                (event.button.code() + 32, true)
+                let btn = if button_held { event.button.code() } else { 3 };
+                (btn + 32, true)
             }
         };
         if mode.contains(TermMode::SGR_MOUSE) {
