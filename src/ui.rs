@@ -82,6 +82,17 @@ impl App {
 
 // ---- sidebar -----------------------------------------------------------
 
+/// Paints a 1-row thin horizontal rule `─` in `fg` over `bg`.
+fn draw_hline(f: &mut Frame, x: u16, y: u16, width: u16, fg: Color, bg: Color) {
+    let style = Style::default().fg(fg).bg(bg);
+    let buf = f.buffer_mut();
+    for col in x..x.saturating_add(width) {
+        let cell = &mut buf[(col, y)];
+        cell.set_symbol("─");
+        cell.set_style(style);
+    }
+}
+
 /// The sidebar: a title band, the two tabs, then one block per machine — its
 /// spaces, each with its agents numbered under it.
 ///
@@ -123,7 +134,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     y += 1;
     // A hairline under the band.
     if y < area.bottom() {
-        f.buffer_mut().set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.border));
+        draw_hline(f, area.x, y, area.width, t.border, t.chrome);
         y += 1;
     }
     let visible = area.bottom().saturating_sub(y);
@@ -153,8 +164,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     };
     draw_spaces(f, app, t, spaces_area, hits);
     if agents_h > 0 && divider_y < area.bottom() {
-        f.buffer_mut()
-            .set_style(Rect { x: area.x, y: divider_y, width: area.width, height: 1 }, Style::default().bg(t.border));
+        draw_hline(f, area.x, divider_y, area.width, t.border, t.chrome);
     }
     if app.agents_open && agents_area.height > 0 {
         draw_agents_panel(f, app, &agents_list, t, agents_area, hits);
@@ -929,7 +939,18 @@ fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Ve
         draw_pane(f, app, t, &root, id, *rect, focused.as_deref() == Some(id.as_str()), hits);
     }
     for (pane_id, axis, rect) in &dividers {
-        f.buffer_mut().set_style(*rect, Style::default().bg(t.border));
+        match axis {
+            Axis::Row => {
+                let style = Style::default().fg(t.border).bg(t.background);
+                let buf = f.buffer_mut();
+                for y in rect.y..rect.bottom() {
+                    let cell = &mut buf[(rect.x, y)];
+                    cell.set_symbol("│");
+                    cell.set_style(style);
+                }
+            }
+            Axis::Column => draw_hline(f, rect.x, rect.y, rect.width, t.border, t.background),
+        }
         // A divider is draggable: its hit area is the line.
         hits.push((Hit::Divider(tab_id.clone(), pane_id.clone(), *axis), *rect));
     }
@@ -1030,10 +1051,9 @@ fn draw_pane(
     let header = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
     let border = if focused { t.input } else { t.border };
     // The pane header sits on the pane's own surface, as the app's header does
-    // (its frame `background`), with a hairline under it.
+    // (its frame `background`), with a thin `─` hairline under it.
     f.buffer_mut().set_style(header, Style::default().bg(t.background));
-    f.buffer_mut()
-        .set_style(Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 }, Style::default().bg(border));
+    draw_hline(f, area.x, area.y + 1, area.width, border, t.background);
     let body = Rect { x: area.x, y: area.y + 2, width: area.width, height: area.height.saturating_sub(2) };
     let grid = inset(body, TERM_PAD);
     // Paint only the 1-cell padding frame around `grid` (when `grid` is drawn
@@ -1506,10 +1526,7 @@ fn draw_panel(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(H
         crate::app::Panel::None => None,
     };
     if let Some((path, text)) = preview {
-        f.buffer_mut().set_style(
-            Rect { x: area.x, y: rows[2].y.saturating_sub(1), width: area.width, height: 1 },
-            Style::default().bg(t.border),
-        );
+        draw_hline(f, area.x, rows[2].y.saturating_sub(1), area.width, t.border, t.chrome);
         let _ = path;
         let lines: Vec<Line> = match &app.panel {
             // A diff is drawn with its line-number gutter, as the app shows it.
@@ -2584,5 +2601,64 @@ mod tests {
         let zoomed_p1 = app.hits.iter().find(|(h, _)| *h == Hit::Pane("p1".into())).map(|(_, r)| *r).unwrap();
         assert!(zoomed_p1.width > unzoomed_p1.width * 3 / 2, "zoomed pane fills whole width: {unzoomed_p1:?} -> {zoomed_p1:?}");
         assert!(!app.hits.iter().any(|(h, _)| matches!(h, Hit::Divider(..))), "zoomed tab hides dividers");
+    }
+
+    #[test]
+    fn pane_header_draws_thin_hairline_for_focused_and_unfocused_panes() {
+        let mut app = App::new();
+        let mut root = Node::pane("p1", "t1");
+        root.split("p1", Axis::Row, Node::pane("p2", "t2"), "s1");
+        let mut tab = crate::workspace::Tab::new(
+            "tb1",
+            "one",
+            crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() },
+        );
+        tab.root = root;
+        tab.focused = Some("p1".into());
+        app.ws.add_space(crate::workspace::Space::new("sp1", "repo", "/repo", None, tab));
+        app.ws.active = Some("sp1".into());
+
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let t = app.theme_obj();
+        let p1_hdr = app.hits.iter().find(|(h, _)| *h == Hit::PaneHeader("p1".into())).map(|(_, r)| *r).unwrap();
+        let p2_hdr = app.hits.iter().find(|(h, _)| *h == Hit::PaneHeader("p2".into())).map(|(_, r)| *r).unwrap();
+        let buf = terminal.backend().buffer();
+
+        for x in p1_hdr.x..p1_hdr.right() {
+            let cell = &buf[(x, p1_hdr.y + 1)];
+            assert_eq!(cell.symbol(), "─");
+            assert_eq!(cell.fg, t.input);
+            assert_eq!(cell.bg, t.background);
+        }
+        // `p2_hdr.x` is overlapped by the 1-col split divider painted by `draw_panes`.
+        let split_div = &buf[(p2_hdr.x, p2_hdr.y + 1)];
+        assert_eq!(split_div.symbol(), "│");
+        assert_eq!(split_div.fg, t.border);
+        assert_eq!(split_div.bg, t.background);
+
+        for x in (p2_hdr.x + 1)..p2_hdr.right() {
+            let cell = &buf[(x, p2_hdr.y + 1)];
+            assert_eq!(cell.symbol(), "─");
+            assert_eq!(cell.fg, t.border);
+            assert_eq!(cell.bg, t.background);
+        }
+
+        // Sidebar title hairline (row 1) and section divider both draw thin `─` on `chrome`.
+        for x in 0..app.sidebar_width {
+            let top_rule = &buf[(x, 1)];
+            assert_eq!(top_rule.symbol(), "─");
+            assert_eq!(top_rule.fg, t.border);
+            assert_eq!(top_rule.bg, t.chrome);
+        }
+        let section_rules = (2..28u16)
+            .filter(|&y| (0..app.sidebar_width).all(|x| {
+                let c = &buf[(x, y)];
+                c.symbol() == "─" && c.fg == t.border && c.bg == t.chrome
+            }))
+            .count();
+        assert_eq!(section_rules, 1, "sidebar spaces/agents divider should draw a thin `─` rule");
     }
 }
