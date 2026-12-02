@@ -343,6 +343,7 @@ fn draw_agents_panel(
         hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
     }
     y += 1;
+    app.recent_expiry_ms = list.next_recent_expiry_ms;
     if list.order.is_empty() && y < area.bottom() {
         f.buffer_mut().set_string(
             area.x + 1,
@@ -400,6 +401,7 @@ fn draw_agents_panel(
             }
             crate::agents::Line::Agent {
                 address,
+                label,
                 depth,
                 last,
                 recent,
@@ -411,15 +413,10 @@ fn draw_agents_panel(
                 let Some(agent) = app.model.terminals.get(address) else { continue };
                 let row = Rect { x: area.x, y, width: area.width, height: 1 };
                 let shown = focused_addr.as_deref() == Some(address.as_str());
-                let hit = match (*recent, *depth > 0) {
-                    (true, true) => Hit::RecentSubRow(address.clone()),
-                    (true, false) => Hit::RecentAgentRow(address.clone()),
-                    (false, true) => Hit::SubRow(address.clone()),
-                    (false, false) => Hit::AgentRow(address.clone()),
-                };
+                let hit = if *depth > 0 { Hit::SubRow(address.clone()) } else { Hit::AgentRow(address.clone()) };
                 let picked = app.focus == Focus::Agents && app.sidebar_cursor.as_ref() == Some(&hit);
-                let row_hover = app.agents_hover.as_ref().is_some_and(|(r, a)| *r == *recent && a == address);
-                let hovered = row_hover || app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
+                let hovered = app.agents_hover.as_deref() == Some(address.as_str())
+                    || app.hover.is_some_and(|(hx, hy)| row.contains((hx, hy).into()));
                 let bg = if shown || picked {
                     t.selected
                 } else if hovered {
@@ -440,6 +437,8 @@ fn draw_agents_panel(
                         Style::default().fg(t.dim).bg(bg),
                     );
                 }
+                let show_dismiss = *recent && *depth == 0 && area.width > 12;
+                let right_extra: u16 = if show_dismiss { 2 } else { 0 };
                 let glyph_at = indent;
                 f.buffer_mut().set_string(
                     glyph_at,
@@ -447,20 +446,23 @@ fn draw_agents_panel(
                     agent_glyph(agent),
                     Style::default().fg(program_color(agent)).bg(bg),
                 );
-                let name = truncate(agent.label(), (area.width as usize).saturating_sub(depth * 2 + 16));
+                let name = truncate(
+                    label,
+                    (area.width as usize).saturating_sub(depth * 2 + 16 + right_extra as usize),
+                );
                 let name_at = glyph_at + 2;
                 f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
-                // The age, then the status mark, at the right.
+                // The age, then the status mark, at the right (leaving room for × on Recently rows).
                 let age = agent.since(now);
                 let age_w = age.width() as u16;
                 f.buffer_mut().set_string(
-                    area.right().saturating_sub(age_w + 3),
+                    area.right().saturating_sub(age_w + 3 + right_extra),
                     y,
                     status_glyph(agent),
                     Style::default().fg(word_color(agent, t)).bg(bg),
                 );
                 f.buffer_mut().set_string(
-                    area.right().saturating_sub(age_w + 1),
+                    area.right().saturating_sub(age_w + 1 + right_extra),
                     y,
                     &age,
                     Style::default().fg(t.dim).bg(bg),
@@ -473,7 +475,7 @@ fn draw_agents_panel(
                 }
                 if !tail.is_empty() {
                     let at = name_at + name.width() as u16 + 1;
-                    let room = area.right().saturating_sub(age_w + 6).saturating_sub(at);
+                    let room = area.right().saturating_sub(age_w + 6 + right_extra).saturating_sub(at);
                     if room > tail.width() as u16 + 1 {
                         f.buffer_mut().set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
                     }
@@ -481,7 +483,7 @@ fn draw_agents_panel(
                 hits.push((hit.clone(), row));
                 rows.push(hit);
                 // The pin button, drawn while the pointer is over this row.
-                let show_pin = row_hover && area.width > 12;
+                let show_pin = app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12;
                 // A fold chevron when it has sub-agents: ▾ open, ▸ folded with
                 // the count, colored by the most urgent one so a folded tree
                 // still says what is in it.
@@ -498,7 +500,7 @@ fn draw_agents_panel(
                         t.dim
                     };
                     let offset = if show_pin { 7 } else { 5 } + mark.width() as u16 - 1;
-                    let at = area.right().saturating_sub(age_w + offset);
+                    let at = area.right().saturating_sub(age_w + offset + right_extra);
                     f.buffer_mut().set_string(at, y, &mark, Style::default().fg(color).bg(bg));
                     hits.push((
                         Hit::FoldAgent(address.clone()),
@@ -507,9 +509,16 @@ fn draw_agents_panel(
                 }
                 if show_pin {
                     let pin = if agent.pinned() { "⊝" } else { "⊕" };
-                    let at = area.right().saturating_sub(age_w + 5);
+                    let at = area.right().saturating_sub(age_w + 5 + right_extra);
                     f.buffer_mut().set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
                     hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
+                }
+                if show_dismiss {
+                    let close_rect = Rect { x: area.right().saturating_sub(2), y, width: 1, height: 1 };
+                    let close_hovered = app.hover.is_some_and(|(hx, hy)| close_rect.contains((hx, hy).into()));
+                    let close_fg = if close_hovered { t.foreground } else { t.dim };
+                    f.buffer_mut().set_string(close_rect.x, y, "×", Style::default().fg(close_fg).bg(bg));
+                    hits.push((Hit::DismissRecent(address.clone()), close_rect));
                 }
                 y += 1;
             }

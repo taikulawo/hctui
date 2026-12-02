@@ -43,10 +43,6 @@ pub enum Hit {
     AgentRow(String),
     /// A sub-agent's row under its parent.
     SubRow(String),
-    /// A duplicate agent row shown under `Recently`.
-    RecentAgentRow(String),
-    /// A duplicate sub-agent row shown under `Recently`.
-    RecentSubRow(String),
     /// An agent's fold chevron: folds its sub-agents away or back.
     FoldAgent(String),
     Tab(String),
@@ -85,6 +81,8 @@ pub enum Hit {
     CloseTab(String),
     /// An agent's pin button, drawn while the pointer is over its row.
     PinAgent(String),
+    /// A `Recently` agent row's dismiss (`×`) button, moving it into `Idle`.
+    DismissRecent(String),
     /// The agents panel's sort button: cycles priority / grouped by space.
     AgentsSort,
     /// A group's fold chevron in the agents panel.
@@ -566,15 +564,16 @@ pub struct App {
     pub agents_sort: crate::agents::Sort,
     /// The groups and agents folded in the agents panel, by `agents::Line` key.
     pub folded_agents_list: std::collections::BTreeSet<String>,
-    /// The row with the pointer `(is_recent_section, address)`, for the pin button that shows on hover.
-    pub agents_hover: Option<(bool, String)>,
+    /// The row with the pointer, for the pin button that shows on hover.
+    pub agents_hover: Option<String>,
     /// The agents panel's rows as last drawn, top to bottom: what ↑↓ walk.
     pub agents_rows: Vec<Hit>,
-    /// When each agent was last actively viewed in this window (ms since epoch),
-    /// so recently inspected idle agents stay surfaced under `Recently`.
-    pub viewed_ms: HashMap<String, u64>,
-    /// Last focused live agent observed by `tick`, to detect focus switches.
-    last_viewed_focus: Option<String>,
+    /// Earliest ms-since-epoch at which a `Recently` entry expires into `Idle`,
+    /// so the main loop wakes up and redraws on time even while idle.
+    pub(crate) recent_expiry_ms: Option<u64>,
+    /// Idle agents manually dismissed from `Recently` into `Idle`, keyed by
+    /// address with the `activity_ms` at dismissal so newer activity restores them.
+    pub recent_dismissed: BTreeMap<String, u64>,
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
@@ -672,8 +671,8 @@ impl App {
             folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
             agents_rows: Vec::new(),
-            viewed_ms: HashMap::new(),
-            last_viewed_focus: None,
+            recent_expiry_ms: None,
+            recent_dismissed: BTreeMap::new(),
             sidebar_scroll: 0,
             ssh_config: None,
             mosh_bin: None,
@@ -791,17 +790,26 @@ impl App {
             self.sidebar_width =
                 saved.sidebar_width.unwrap_or(self.sidebar_width).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             self.space_panels = saved.panels;
+            self.recent_dismissed = saved.recent_dismissed;
         }
         // Spaces in the document whose terminals are gone are not shown.
         self.listed = listed;
         if listed {
+            self.recent_dismissed.retain(|addr, _| self.model.terminals.contains_key(addr));
             self.prune_dead_panes();
             self.prune_unknown_panes();
         }
-        // If a loaded document had duplicate/stale entries from an earlier bug,
-        // persist the clean deduplicated version right away.
-        let loaded_machines: Vec<Option<String>> = self.documents.keys().cloned().collect();
-        for machine in loaded_machines {
+        // Only a document an earlier bug left with repeated ids is healed.
+        // A clean one is never written back just for having been read: another
+        // screen shows the layout its own way and writes it too, and two
+        // screens trading "cleaned" copies flicker the window forever.
+        let corrupt: Vec<Option<String>> = self
+            .documents
+            .iter()
+            .filter(|(machine, doc)| doc.has_duplicate_ids(machine.as_deref()))
+            .map(|(machine, _)| machine.clone())
+            .collect();
+        for machine in corrupt {
             self.save_document(machine);
         }
         self.prune_views();
@@ -1041,43 +1049,23 @@ impl App {
             self.agents_sort,
             &self.folded_agents_list,
             &self.folded_agents,
+            &self.recent_dismissed,
             now_ms(),
-            &self.viewed_ms,
         )
     }
 
-    /// Records that the user explicitly viewed `address`, keeping it under
-    /// `Recently` for the 2-hour window even if its last status change was older.
-    pub(crate) fn note_agent_viewed(&mut self, address: &str) {
-        if self.model.terminals.get(address).is_some_and(|t| t.is_agent() && t.live) {
-            self.viewed_ms.insert(address.to_string(), now_ms());
+    /// Moves a `Recently` idle agent into `Idle` until it has newer activity.
+    pub(crate) fn dismiss_recent(&mut self, address: &str) -> bool {
+        let Some(t) = self.model.terminals.get(address) else { return false };
+        let at = crate::agents::activity_ms(t);
+        if at == 0 {
+            return false;
         }
-    }
-
-    /// Tracks focus transitions between live agents so leaving an inspected
-    /// agent refreshes its recency timestamp for `Recently`. Returns true when
-    /// `viewed_ms` was updated.
-    fn track_viewed_focus(&mut self) -> bool {
-        let current = self
-            .focused_address()
-            .filter(|a| self.model.terminals.get(a).is_some_and(|t| t.is_agent() && t.live));
-        if self.last_viewed_focus != current {
-            let mut updated = false;
-            if let Some(prev) = self.last_viewed_focus.take() {
-                let now = now_ms();
-                if self.model.terminals.get(&prev).is_some_and(|t| t.is_agent() && t.live) {
-                    self.viewed_ms.insert(prev, now);
-                    updated = true;
-                }
-                if let Some(cur) = current.as_ref() {
-                    self.viewed_ms.insert(cur.clone(), now);
-                    updated = true;
-                }
-            }
-            self.last_viewed_focus = current;
-            return updated;
+        self.recent_dismissed.insert(address.to_string(), at);
+        if self.agents_hover.as_deref() == Some(address) {
+            self.agents_hover = None;
         }
-        false
+        true
     }
 
     // ---- core messages ---------------------------------------------------
@@ -1164,6 +1152,7 @@ impl App {
                         if kind == "removed" {
                             self.views.remove(&address);
                             self.model.terminals.remove(&address);
+                            self.recent_dismissed.remove(&address);
                         }
                         if kind == "created" || kind == "restarted" {
                             self.adopt_new_terminals();
@@ -1698,10 +1687,11 @@ impl App {
             self.prune_dead_panes();
             self.prune_unknown_panes();
         }
-        // Heal a newly arrived corrupted/bloated doc (e.g. duplicate space ids)
-        // if our deduplicated view differs from what was stored.
-        let clean = Document::capture(&self.ws, machine.as_deref(), Some(&doc));
-        if clean != doc && self.core.is_some() {
+        // Heal only a document an earlier bug left with repeated ids. Any
+        // other difference is this screen's view, not the document's truth:
+        // writing it back makes the other screen rewrite its own copy, and the
+        // two trade documents every tick (the desktop app's tab bar flickers).
+        if self.core.is_some() && doc.has_duplicate_ids(machine.as_deref()) {
             self.save_document(machine);
         }
         self.reconcile_dirty = true;
@@ -1858,13 +1848,19 @@ impl App {
     }
 
     /// A pane whose program ended: its terminal is finished or gone from the
-    /// core. The app closes such a pane (only a kept shell stays, restarted
-    /// under the same address); left in place, its header would read
+    /// core and will not restart (the core keeps a restarted kept terminal
+    /// live). The app closes such a pane; left in place, its header would read
     /// "starting…" forever. A pane a person closed is already ending, so its
     /// address is in `closing` and it waits for the core's `removed` instead.
     /// A terminal the core never reported is left to `prune_unknown_panes`.
+    ///
+    /// The drop is local only. This screen does not own the shared document:
+    /// writing the pruned version back fights a screen that still shows the
+    /// pane (each write makes the other rewrite), so it leaves with this
+    /// screen's next real edit. The desktop app removes its own pane when its
+    /// terminal really ends.
     fn prune_dead_panes(&mut self) {
-        let mut dead: Vec<(String, Option<String>)> = Vec::new();
+        let mut dead: Vec<String> = Vec::new();
         for space in &self.ws.spaces {
             for tab in &space.tabs {
                 for pane in tab.root.panes() {
@@ -1873,18 +1869,13 @@ impl App {
                         && !self.closing.contains(address)
                         && self.model.terminals.get(address).is_some_and(|t| !t.live);
                     if finished {
-                        dead.push((pane.id.clone(), space.machine.clone()));
+                        dead.push(pane.id.clone());
                     }
                 }
             }
         }
-        let mut machines = std::collections::BTreeSet::new();
-        for (pane, machine) in dead {
+        for pane in dead {
             self.ws.remove_pane(&pane);
-            machines.insert(machine);
-        }
-        for machine in machines {
-            self.save_document(machine);
         }
     }
 
@@ -1895,10 +1886,16 @@ impl App {
     /// (which names every live terminal, on every connected machine): a
     /// terminal merely not heard of yet would otherwise be dropped, and a pane
     /// on a machine that isn't connected has no list to judge it by.
+    ///
+    /// As with `prune_dead_panes`, the drop is local. A terminal this screen
+    /// hasn't heard of may be perfectly live for another screen (a fresh
+    /// `terminal.list` skips finished terminals too); writing the drop back
+    /// would make that screen adopt it again, and the two would trade
+    /// documents. Only a real edit by this screen persists the change.
     fn prune_unknown_panes(&mut self) {
         let now = Instant::now();
         self.born.retain(|_, when| now.duration_since(*when) < Duration::from_secs(5));
-        let mut unknown: Vec<(String, Option<String>)> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
         for space in &self.ws.spaces {
             let reachable = space.machine.is_none()
                 || self.model.machine(space.machine.as_deref()).is_some_and(Machine::connected);
@@ -1913,18 +1910,13 @@ impl App {
                         && !self.born.contains_key(address)
                         && !self.model.terminals.contains_key(address);
                     if missing {
-                        unknown.push((pane.id.clone(), space.machine.clone()));
+                        unknown.push(pane.id.clone());
                     }
                 }
             }
         }
-        let mut machines = std::collections::BTreeSet::new();
-        for (pane, machine) in unknown {
+        for pane in unknown {
             self.ws.remove_pane(&pane);
-            machines.insert(machine);
-        }
-        for machine in machines {
-            self.save_document(machine);
         }
     }
 
@@ -2074,7 +2066,6 @@ impl App {
             return;
         }
         self.seen_owed.insert(address.clone(), turn);
-        self.viewed_ms.insert(address.clone(), now_ms());
         let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Label { address: address.clone() });
         self.core().call(
@@ -2137,7 +2128,10 @@ impl App {
             self.toast = None;
             changed = true;
         }
-        changed |= self.track_viewed_focus();
+        if self.recent_expiry_ms.is_some_and(|until| now_ms() >= until) {
+            self.recent_expiry_ms = None;
+            changed = true;
+        }
         if self.core.is_none() {
             return changed;
         }
@@ -2145,7 +2139,6 @@ impl App {
             self.reconcile_dirty = false;
             self.adopt_new_terminals();
             self.prune_dead_panes();
-            self.viewed_ms.retain(|addr, _| self.model.terminals.get(addr).is_some_and(|t| t.live));
             self.write_where();
         }
         self.mark_seen();
@@ -2164,6 +2157,10 @@ impl App {
         }
         if let Some(toast) = &self.toast {
             let left = Duration::from_millis(toast.until.saturating_sub(now_ms()));
+            soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
+        }
+        if let Some(until) = self.recent_expiry_ms {
+            let left = Duration::from_millis(until.saturating_sub(now_ms()));
             soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
         }
         soonest
@@ -2231,6 +2228,7 @@ impl App {
         saved.agents_sort = Some(self.agents_sort.id().into());
         saved.sidebar_width = Some(self.sidebar_width);
         saved.panels = self.space_panels.clone();
+        saved.recent_dismissed = self.recent_dismissed.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, bytes);
         }
@@ -2284,6 +2282,20 @@ pub fn now_ms() -> u64 {
 /// The loop: draw, then block until a terminal input event, a core message, or
 /// the next transient notice/toast expiry. Coalesces bursts with a bounded drain
 /// budget so continuous heavy terminal output never starves rendering or input.
+///
+/// On detach, leaves no trace of the window in the terminal: the last frame
+/// would otherwise stay in screens that keep what a program drew (Herdr panes,
+/// `hc read`, a peek). Clears the screen and its scrollback, then hands the
+/// cursor back at the top.
+fn clear_detached_screen(w: &mut impl std::io::Write) -> std::io::Result<()> {
+    crossterm::execute!(
+        w,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::Purge),
+        crossterm::cursor::MoveTo(0, 0)
+    )
+}
+
 pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<()> {
     app.start();
     let mut terminal = ratatui::init();
@@ -2339,6 +2351,8 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
         event::DisableBracketedPaste,
         crossterm::terminal::SetTitle("")
     );
+    // Leave no last frame behind for other screens to keep showing.
+    let _ = clear_detached_screen(&mut std::io::stdout());
     ratatui::restore();
     Ok(())
 }
@@ -2346,6 +2360,17 @@ pub fn run(mut app: App, rx: std::sync::mpsc::Receiver<Msg>) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detaching_clears_the_screen_and_its_scrollback() {
+        // Detach leaves no last frame for Herdr panes, `hc read` or a peek to
+        // keep showing: the screen and its scrollback are cleared.
+        let mut out = Vec::new();
+        clear_detached_screen(&mut out).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\x1b[2J"), "the screen is cleared: {text:?}");
+        assert!(text.contains("\x1b[3J"), "its scrollback is cleared too: {text:?}");
+    }
 
     #[test]
     fn a_broken_settings_file_leaves_the_window_as_it_was() {

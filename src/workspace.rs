@@ -178,6 +178,27 @@ impl Workspace {
         self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.root.panes()).find(|p| p.id == id)
     }
 
+    /// Display name for a terminal from its pane or tab name, when either is set.
+    pub fn terminal_name(&self, address: &str) -> Option<&str> {
+        for space in &self.spaces {
+            for tab in &space.tabs {
+                let mut found: Option<Option<&str>> = None;
+                tab.root.for_each_pane(&mut |pane| {
+                    if found.is_none() && pane.terminal == address {
+                        let name = (!pane.name.is_empty())
+                            .then_some(pane.name.as_str())
+                            .or_else(|| (!tab.name.is_empty()).then_some(tab.name.as_str()));
+                        found = Some(name);
+                    }
+                });
+                if let Some(name) = found {
+                    return name;
+                }
+            }
+        }
+        None
+    }
+
     /// Every tab, in space order.
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
         self.spaces.iter().flat_map(|s| s.tabs.iter())
@@ -444,6 +465,28 @@ impl Document {
                 .collect(),
             rest: Default::default(),
         }
+    }
+
+    /// Whether an earlier bug left repeated space or tab ids in the document
+    /// (`spaces_on` drops the repeats when it reads them). Only this kind of
+    /// damage is worth writing back over another screen's copy: a difference
+    /// in what a screen *shows* is not corruption.
+    pub fn has_duplicate_ids(&self, machine: Option<&str>) -> bool {
+        let mut spaces = std::collections::HashSet::new();
+        for space in &self.spaces {
+            let id = local_id(&space.id, machine);
+            if !id.is_empty() && !spaces.insert(id.to_owned()) {
+                return true;
+            }
+            let mut tabs = std::collections::HashSet::new();
+            for tab in &space.tabs {
+                let id = local_id(&tab.id, machine);
+                if !id.is_empty() && !tabs.insert(id.to_owned()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Captures one machine's spaces from `ws` in workspace order, stripping

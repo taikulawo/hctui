@@ -12,12 +12,13 @@
 //! a space: an agent whose pane was closed still reports, and the app's panel
 //! still lists it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::model::{Model, Terminal};
 use crate::workspace::{Space, Workspace};
 
-/// Idle agents active or viewed within this window also appear under `Recently`.
+/// Idle agents active within this window appear under `Recently` before aging
+/// out into `Idle`.
 pub const RECENT_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// How the list groups its rows.
@@ -77,12 +78,14 @@ pub enum Line {
     },
     Agent {
         address: String,
+        /// Display name shown in the Agents panel: pane name, tab name, else terminal label.
+        label: String,
         /// How deep in its parent's tree (0: a top-level agent).
         depth: usize,
         /// The last of its siblings: the tree draws └ rather than ├.
         last: bool,
         pinned: bool,
-        /// True when this row is the duplicate entry under `Recently`.
+        /// True when this top-level row is shown in `Recently` and can be dismissed to `Idle`.
         recent: bool,
         /// Number of live descendants under this agent (precomputed for fold badge).
         descendants: usize,
@@ -99,6 +102,8 @@ pub struct List {
     pub lines: Vec<Line>,
     /// The top-level agents in the app's navigation order.
     pub order: Vec<String>,
+    /// Earliest ms-since-epoch at which a `Recently` entry expires into `Idle`.
+    pub next_recent_expiry_ms: Option<u64>,
 }
 
 impl List {
@@ -168,16 +173,18 @@ fn compute_descendants<'a>(
     (count, max_prio)
 }
 
+/// A terminal's placement in the workspace: its space and any explicit pane/tab name.
+type Place<'a> = (&'a Space, Option<&'a str>);
+
 /// Pushes an agent's tree under its row, unless it is folded away.
 #[allow(clippy::too_many_arguments)]
 fn push_tree<'a>(
     lines: &mut Vec<Line>,
     children: &ChildrenMap<'a>,
     stats: &HashMap<&'a str, (usize, u8)>,
-    space_of: &HashMap<&'a str, &'a Space>,
+    place_of: &HashMap<&'a str, Place<'a>>,
     agent: &'a Terminal,
     depth: usize,
-    recent: bool,
     folded: &BTreeSet<String>,
 ) {
     if folded.contains(&agent.address) {
@@ -186,49 +193,55 @@ fn push_tree<'a>(
     let Some(kids) = children.get(agent.address.as_str()) else { return };
     for (i, kid) in kids.iter().enumerate() {
         let (descendants, descendant_priority) = stats.get(kid.address.as_str()).copied().unwrap_or((0, 0));
+        let place = place_of.get(kid.address.as_str()).copied();
+        let label = place.and_then(|(_, name)| name).unwrap_or_else(|| kid.label()).to_string();
         lines.push(Line::Agent {
             address: kid.address.clone(),
+            label,
             depth,
             last: i + 1 == kids.len(),
             pinned: kid.pinned(),
-            recent,
+            recent: false,
             descendants,
             descendant_priority,
-            space_label: space_of.get(kid.address.as_str()).map(|s| s.label()),
+            space_label: place.map(|(s, _)| s.label()),
         });
-        push_tree(lines, children, stats, space_of, kid, depth + 1, recent, folded);
+        push_tree(lines, children, stats, place_of, kid, depth + 1, folded);
     }
 }
 
 /// An agent and the space it is in.
 type Placed<'a> = (&'a Terminal, Option<&'a Space>);
 
-/// Most recent timestamp for an agent: its latest status/creation time or when
-/// it was last viewed in this window.
-fn recency_ms(t: &Terminal, viewed_ms: &HashMap<String, u64>) -> u64 {
-    let base = t.status_ms.max(t.created_ms);
-    let viewed = viewed_ms.get(&t.address).copied().unwrap_or(0);
-    base.max(viewed)
+/// Most recent activity timestamp for an agent: its latest status or creation time.
+pub(crate) fn activity_ms(t: &Terminal) -> u64 {
+    t.status_ms.max(t.created_ms)
 }
 
 /// The list for the window's state: the sort, the folded groups, the agents
-/// whose sub-agent trees are folded away, and the clock / view timestamps used
-/// to populate the `Recently` (last 2 hours) section.
+/// whose sub-agent trees are folded away, idle agents manually dismissed from
+/// `Recently`, and the clock used to split recent (last 2 hours) idle agents
+/// into `Recently`.
 pub fn build(
     model: &Model,
     ws: &Workspace,
     sort: Sort,
     folded: &BTreeSet<String>,
     folded_agents: &BTreeSet<String>,
+    dismissed_recent: &BTreeMap<String, u64>,
     now_ms: u64,
-    viewed_ms: &HashMap<String, u64>,
 ) -> List {
-    // O(S) map of terminal address -> space, with zero String allocations.
-    let mut space_of: HashMap<&str, &Space> = HashMap::new();
+    // O(S) map of terminal address -> (space, pane/tab name), with zero String allocations.
+    let mut place_of: HashMap<&str, Place> = HashMap::new();
     for space in &ws.spaces {
         for tab in &space.tabs {
-            tab.root.for_each_terminal(&mut |addr| {
-                space_of.entry(addr).or_insert(space);
+            tab.root.for_each_pane(&mut |pane| {
+                if !pane.terminal.is_empty() {
+                    let name = (!pane.name.is_empty())
+                        .then_some(pane.name.as_str())
+                        .or_else(|| (!tab.name.is_empty()).then_some(tab.name.as_str()));
+                    place_of.entry(pane.terminal.as_str()).or_insert((space, name));
+                }
             });
         }
     }
@@ -245,7 +258,7 @@ pub fn build(
             children.entry(parent).or_default().push(t);
         }
         if t.is_agent() {
-            top.push((t, space_of.get(t.address.as_str()).copied()));
+            top.push((t, place_of.get(t.address.as_str()).map(|&(s, _)| s)));
         }
     }
 
@@ -267,7 +280,7 @@ pub fn build(
     base.sort_by_key(|(t, _)| {
         (!t.pinned(), std::cmp::Reverse(urgency_of(t)), std::cmp::Reverse(t.status_ms.max(t.created_ms)))
     });
-    let order: Vec<String> = base.iter().map(|(t, _)| t.address.clone()).collect();
+    let mut order: Vec<String> = base.iter().map(|(t, _)| t.address.clone()).collect();
     let (pinned, rest): (Vec<Placed>, Vec<Placed>) = base.into_iter().partition(|(t, _)| t.pinned());
 
     let mut lines = Vec::new();
@@ -275,7 +288,6 @@ pub fn build(
                  key: String,
                  label: String,
                  status: Option<&'static str>,
-                 recent: bool,
                  members: &[Placed]| {
         if members.is_empty() {
             return;
@@ -285,23 +297,31 @@ pub fn build(
         if is_folded {
             return;
         }
+        let is_recent = key == "sec-recent";
         for &(t, space) in members {
             let (descendants, descendant_priority) = stats.get(t.address.as_str()).copied().unwrap_or((0, 0));
+            let label = place_of
+                .get(t.address.as_str())
+                .and_then(|&(_, name)| name)
+                .unwrap_or_else(|| t.label())
+                .to_string();
             lines.push(Line::Agent {
                 address: t.address.clone(),
+                label,
                 depth: 0,
                 last: false,
                 pinned: t.pinned(),
-                recent,
+                recent: is_recent,
                 descendants,
                 descendant_priority,
                 space_label: space.map(Space::label),
             });
-            push_tree(lines, &children, &stats, &space_of, t, 1, recent, folded_agents);
+            push_tree(lines, &children, &stats, &place_of, t, 1, folded_agents);
         }
     };
 
-    group(&mut lines, "pinned".into(), "Pinned".into(), None, false, &pinned);
+    let mut next_recent_expiry_ms = None;
+    group(&mut lines, "pinned".into(), "Pinned".into(), None, &pinned);
     match sort {
         Sort::Priority => {
             // Buckets 4..1; a rank of 0 (no word) falls into idle, as the app does.
@@ -316,23 +336,32 @@ pub fn build(
                     format!("sec-{rank}"),
                     section(rank as u8).to_string(),
                     section_status(rank as u8),
-                    false,
                     &sections[rank],
                 );
             }
-            // Idle agents active or viewed within the last 2 hours also appear
-            // under `Recently` (newest first) while staying in `Idle`.
-            let mut recent: Vec<Placed> = sections[1]
+            // Idle agents active within the last 2 hours live under `Recently`
+            // (already ordered newest-first by activity time); once past 2 hours
+            // or manually dismissed, they move to `Idle`.
+            let (recent, idle): (Vec<Placed>, Vec<Placed>) = sections[1].iter().copied().partition(|(t, _)| {
+                let at = activity_ms(t);
+                let dismissed = dismissed_recent.get(&t.address).is_some_and(|&until| at <= until);
+                at > 0 && !dismissed && now_ms.saturating_sub(at) <= RECENT_WINDOW_MS
+            });
+            next_recent_expiry_ms = recent
                 .iter()
-                .copied()
-                .filter(|(t, _)| {
-                    let at = recency_ms(t, viewed_ms);
-                    at > 0 && now_ms.saturating_sub(at) <= RECENT_WINDOW_MS
-                })
-                .collect();
-            recent.sort_by_key(|(t, _)| std::cmp::Reverse(recency_ms(t, viewed_ms)));
-            group(&mut lines, "sec-recent".into(), "Recently".into(), Some("recent"), true, &recent);
-            group(&mut lines, "sec-1".into(), section(1).to_string(), section_status(1), false, &sections[1]);
+                .map(|(t, _)| activity_ms(t).saturating_add(RECENT_WINDOW_MS).saturating_add(1))
+                .min();
+            group(&mut lines, "sec-recent".into(), "Recently".into(), Some("recent"), &recent);
+            group(&mut lines, "sec-1".into(), section(1).to_string(), section_status(1), &idle);
+
+            // Keep navigation order aligned with the top-to-bottom priority sections.
+            order.clear();
+            order.extend(pinned.iter().map(|(t, _)| t.address.clone()));
+            for rank in (2..=4).rev() {
+                order.extend(sections[rank].iter().map(|(t, _)| t.address.clone()));
+            }
+            order.extend(recent.iter().map(|(t, _)| t.address.clone()));
+            order.extend(idle.iter().map(|(t, _)| t.address.clone()));
         }
         Sort::Grouped => {
             // Agents with no space go under one group of their own, after the
@@ -341,14 +370,14 @@ pub fn build(
                 let members: Vec<Placed> =
                     rest.iter().copied().filter(|(_, s)| s.is_some_and(|s| s.id == space.id)).collect();
                 let status = members.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
-                group(&mut lines, format!("sp-{}", space.id), space.label(), status, false, &members);
+                group(&mut lines, format!("sp-{}", space.id), space.label(), status, &members);
             }
             let loose: Vec<Placed> = rest.iter().copied().filter(|(_, s)| s.is_none()).collect();
             let status = loose.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
-            group(&mut lines, "sp-none".into(), "No space".into(), status, false, &loose);
+            group(&mut lines, "sp-none".into(), "No space".into(), status, &loose);
         }
     }
-    List { lines, order }
+    List { lines, order, next_recent_expiry_ms }
 }
 
 #[cfg(test)]
@@ -398,7 +427,7 @@ mod tests {
     }
 
     fn build_list(m: &Model, w: &Workspace, sort: Sort) -> List {
-        build(m, w, sort, &BTreeSet::new(), &BTreeSet::new(), 0, &HashMap::new())
+        build(m, w, sort, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), 0)
     }
 
     #[test]
@@ -479,32 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn recently_duplicates_idle_agents_within_two_hours_between_working_and_idle() {
+    fn recently_holds_two_hour_idle_agents_exclusively_and_moves_expired_ones_to_idle() {
         let now = 10 * 60 * 60 * 1000;
+        let mut done = agent("t-done", "done");
+        done.status_ms = now - 30_000;
         let mut working = agent("t-work", "working");
         working.status_ms = now - 60_000;
+        let mut fresher = agent("t-fresh", "idle");
+        fresher.status_ms = now - 5 * 60 * 1000; // 5m ago
         let mut recent_active = agent("t-rec", "idle");
         recent_active.status_ms = now - 30 * 60 * 1000; // 30m ago
         let mut exact_edge = agent("t-edge", "idle");
         exact_edge.status_ms = now - RECENT_WINDOW_MS; // exactly 2h ago
-        let mut old_viewed = agent("t-view", "idle");
-        old_viewed.status_ms = now - 5 * 60 * 60 * 1000; // 5h ago, but viewed 5m ago
-        let mut old_unseen = agent("t-old", "idle");
-        old_unseen.status_ms = now - RECENT_WINDOW_MS - 1; // just past 2h
+        let mut old_idle = agent("t-old", "idle");
+        old_idle.status_ms = now - RECENT_WINDOW_MS - 1; // just past 2h
         let mut pinned = agent("t-pin", "idle");
         pinned.status_ms = now - 60_000;
         pinned.labels.insert("herdr.pinned".into(), "1".into());
 
-        let m = model(&[working, recent_active, exact_edge, old_viewed, old_unseen, pinned]);
-        let w = ws(&[("sp1", &["t-work", "t-rec", "t-edge", "t-view", "t-old", "t-pin"])]);
-        let mut viewed = HashMap::new();
-        viewed.insert("t-view".into(), now - 5 * 60 * 1000);
+        let m = model(&[done, working, fresher, recent_active, exact_edge, old_idle, pinned]);
+        let w = ws(&[("sp1", &["t-done", "t-work", "t-fresh", "t-rec", "t-edge", "t-old", "t-pin"])]);
 
-        let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), now, &viewed);
-
-        // `order` keeps every top-level agent unique (no duplicate counting).
-        assert_eq!(list.order.len(), 6);
-        assert_eq!(list.order.iter().collect::<HashSet<_>>().len(), 6);
+        let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now);
 
         let headers: Vec<&str> = list
             .lines
@@ -514,46 +539,87 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, ["Pinned", "Working", "Recently", "Idle"]);
+        assert_eq!(headers, ["Pinned", "Done", "Working", "Recently", "Idle"]);
 
-        let recent_rows: Vec<&str> = list
-            .lines
-            .iter()
-            .filter_map(|l| match l {
-                Line::Agent { address, recent: true, .. } => Some(address.as_str()),
-                _ => None,
-            })
-            .collect();
-        // Ordered by most recently viewed/active first: t-view (5m), t-rec (30m), t-edge (2h).
-        assert_eq!(recent_rows, ["t-view", "t-rec", "t-edge"]);
-
-        let idle_start = list
-            .lines
-            .iter()
-            .position(|l| matches!(l, Line::Header { key, .. } if key == "sec-1"))
-            .unwrap();
-        let idle_rows: Vec<&str> = list.lines[idle_start + 1..]
-            .iter()
-            .filter_map(|l| match l {
-                Line::Agent { address, recent: false, .. } => Some(address.as_str()),
-                _ => None,
-            })
-            .collect();
-        // All 4 non-pinned idle agents remain in Idle (including the 3 shown in Recently).
-        assert_eq!(idle_rows, ["t-rec", "t-edge", "t-old", "t-view"]);
-
-        // Folding Recently hides only its rows, leaving Idle intact.
-        let mut folded = BTreeSet::new();
-        folded.insert("sec-recent".into());
-        let folded_list = build(&m, &w, Sort::Priority, &folded, &BTreeSet::new(), now, &viewed);
-        assert!(!folded_list.lines.iter().any(|l| matches!(l, Line::Agent { recent: true, .. })));
-        assert_eq!(
-            folded_list
-                .lines
+        let section_rows = |list: &List, header_key: &str| -> Vec<String> {
+            let Some(start) = list.lines.iter().position(|l| matches!(l, Line::Header { key, .. } if key == header_key))
+            else {
+                return Vec::new();
+            };
+            list.lines[start + 1..]
                 .iter()
-                .filter(|l| matches!(l, Line::Agent { address, recent: false, .. } if address == "t-rec"))
-                .count(),
-            1
-        );
+                .take_while(|l| !matches!(l, Line::Header { .. }))
+                .filter_map(|l| match l {
+                    Line::Agent { address, .. } => Some(address.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Recently contains the 3 idle agents within 2h, ordered by activity time; none appear in Idle.
+        assert_eq!(section_rows(&list, "sec-recent"), ["t-fresh", "t-rec", "t-edge"]);
+        assert_eq!(section_rows(&list, "sec-1"), ["t-old"]);
+        // Top-to-bottom navigation order matches the sections with no duplicates.
+        assert_eq!(list.order, ["t-pin", "t-done", "t-work", "t-fresh", "t-rec", "t-edge", "t-old"]);
+        // Next expiry points to the exact millisecond t-edge ages out of Recently.
+        assert_eq!(list.next_recent_expiry_ms, Some(now + 1));
+
+        // 1ms later, t-edge expires and automatically moves from Recently into Idle.
+        let later = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now + 1);
+        assert_eq!(section_rows(&later, "sec-recent"), ["t-fresh", "t-rec"]);
+        assert_eq!(section_rows(&later, "sec-1"), ["t-edge", "t-old"]);
+        assert_eq!(later.next_recent_expiry_ms, Some((now - 30 * 60 * 1000) + RECENT_WINDOW_MS + 1));
+
+        // Dismissing t-fresh moves it from Recently to Idle until it has newer activity.
+        let mut dismissed = BTreeMap::new();
+        dismissed.insert("t-fresh".into(), activity_ms(&m.terminals["t-fresh"]));
+        let after_dismiss = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 1);
+        assert_eq!(section_rows(&after_dismiss, "sec-recent"), ["t-rec"]);
+        assert_eq!(section_rows(&after_dismiss, "sec-1"), ["t-fresh", "t-edge", "t-old"]);
+        assert!(after_dismiss.lines.iter().any(|l| matches!(l, Line::Agent { address, recent: true, .. } if address == "t-rec")));
+        assert!(after_dismiss.lines.iter().any(|l| matches!(l, Line::Agent { address, recent: false, .. } if address == "t-fresh")));
+
+        // Newer activity on t-fresh brings it back into Recently.
+        let mut m_updated = m.clone();
+        m_updated.terminals.get_mut("t-fresh").unwrap().status_ms = now + 2;
+        let restored = build(&m_updated, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 2);
+        assert_eq!(section_rows(&restored, "sec-recent"), ["t-fresh", "t-rec"]);
+        assert_eq!(section_rows(&restored, "sec-1"), ["t-edge", "t-old"]);
+    }
+
+    #[test]
+    fn agent_row_label_follows_tab_name_and_pane_name() {
+        let m = model(&[agent("t1", "working"), agent("t2", "working")]);
+        let mut w = ws(&[("sp1", &["t1", "t2"])]);
+
+        // Unnamed tab falls back to terminal label ("t1").
+        let list = build_list(&m, &w, Sort::Priority);
+        let label_of = |list: &List, addr: &str| -> String {
+            list.lines
+                .iter()
+                .find_map(|l| match l {
+                    Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(label_of(&list, "t1"), "t1");
+
+        // Renaming the tab updates the agent's label in the Agents panel.
+        w.tab_mut("sp1t0").unwrap().name = "简历优化".into();
+        let renamed = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&renamed, "t1"), "简历优化");
+        assert_eq!(label_of(&renamed, "t2"), "t2");
+
+        // An explicit pane name takes precedence over tab name.
+        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name = "pane-custom".into();
+        let pane_named = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&pane_named, "t1"), "pane-custom");
+
+        // Clearing both falls back to terminal label again.
+        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name.clear();
+        w.tab_mut("sp1t0").unwrap().name.clear();
+        let cleared = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&cleared, "t1"), "t1");
     }
 }

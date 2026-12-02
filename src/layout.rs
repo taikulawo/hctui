@@ -113,6 +113,11 @@ impl Node {
         }
     }
 
+    /// Visits every pane in tree order, without allocating.
+    pub fn for_each_pane<'a>(&'a self, f: &mut impl FnMut(&'a Pane)) {
+        self.walk(f);
+    }
+
     fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Pane)) {
         match self {
             Node::Pane(p) => f(p),

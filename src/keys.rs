@@ -664,10 +664,7 @@ impl App {
                 self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                Hit::AgentRow(address)
-                | Hit::SubRow(address)
-                | Hit::RecentAgentRow(address)
-                | Hit::RecentSubRow(address) => {
+                Hit::AgentRow(address) | Hit::SubRow(address) => {
                     self.show_agent(&address);
                     self.focus = Focus::Pane;
                 }
@@ -679,7 +676,7 @@ impl App {
             KeyCode::Char(' ') => {
                 // Space folds a group header or an agent's sub-agents.
                 match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
-                    Hit::AgentRow(address) | Hit::RecentAgentRow(address) => {
+                    Hit::AgentRow(address) => {
                         self.toggle_folded_agent(&address);
                     }
                     Hit::FoldGroup(key) => {
@@ -689,10 +686,8 @@ impl App {
                 }
             }
             KeyCode::Char('p') => {
-                if let Hit::AgentRow(address)
-                | Hit::SubRow(address)
-                | Hit::RecentAgentRow(address)
-                | Hit::RecentSubRow(address) = self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                if let Hit::AgentRow(address) | Hit::SubRow(address) =
+                    self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
                 {
                     let pinned = self.model.terminals.get(&address).is_some_and(crate::model::Terminal::pinned);
                     self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", !pinned));
@@ -701,21 +696,25 @@ impl App {
             KeyCode::Char('s') => {
                 self.agents_sort = self.agents_sort.next();
             }
+            KeyCode::Char('x') => {
+                if let Hit::AgentRow(address) = self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                    && self.agents_list().lines.iter().any(|l| {
+                        matches!(l, crate::agents::Line::Agent { address: a, recent: true, .. } if a == &address)
+                    })
+                {
+                    self.dismiss_recent(&address);
+                }
+            }
             _ => {}
         }
         true
     }
 
     /// Initial keyboard cursor when entering the Agents section: the row of the
-    /// currently focused agent if visible (including under `Recently`), else the first row.
+    /// currently focused agent if visible, else the first row.
     fn agents_entry_cursor(&self) -> Option<Hit> {
         self.focused_address()
-            .and_then(|addr| {
-                self.agents_rows
-                    .iter()
-                    .find(|h| matches!(h, Hit::AgentRow(a) | Hit::RecentAgentRow(a) if a == &addr))
-                    .cloned()
-            })
+            .and_then(|addr| self.agents_rows.iter().find(|h| matches!(h, Hit::AgentRow(a) if a == &addr)).cloned())
             .or_else(|| self.agents_rows.first().cloned())
     }
 
@@ -854,6 +853,69 @@ impl App {
     }
 
     fn paste(&mut self, text: String) -> bool {
+        // Modal overlays own pasted / IME-committed text before the pane
+        // underneath: terminals with bracketed paste enabled send IME commits
+        // and Cmd/Ctrl+V text as `Event::Paste`.
+        let single_line = || -> String { text.chars().filter(|&c| c != '\r' && c != '\n').collect() };
+        if let Some((address, find)) = self.find.as_mut() {
+            let clean = single_line();
+            if clean.is_empty() {
+                return false;
+            }
+            let address = address.clone();
+            find.query.push_str(&clean);
+            self.refind(address);
+            return true;
+        }
+        if let Some(palette) = self.palette.as_ref() {
+            let clean = single_line();
+            if clean.is_empty() {
+                return false;
+            }
+            let commands = palette.commands;
+            let show_earlier = palette.show_earlier;
+            let mut query = palette.query.clone();
+            query.push_str(&clean);
+            let at = if commands {
+                0
+            } else {
+                crate::find::default_pick(
+                    &crate::find::picker(&self.model, &self.ws, &query, show_earlier),
+                    &self.ws,
+                )
+            };
+            if let Some(p) = self.palette.as_mut() {
+                p.query = query;
+                p.pick = at;
+            }
+            return true;
+        }
+        if self.new_menu.is_some() || self.menu.is_some() || self.confirm.is_some() {
+            return false;
+        }
+        if let Some(prompt) = self.prompt.as_mut() {
+            let clean = single_line();
+            if clean.is_empty() {
+                return false;
+            }
+            prompt.replace_selection();
+            for c in clean.chars() {
+                prompt.insert(c);
+            }
+            prompt.error = None;
+            return true;
+        }
+        if self.help {
+            let clean = single_line();
+            if clean.is_empty() {
+                return false;
+            }
+            self.help_filter.push_str(&clean);
+            return true;
+        }
+        if self.settings_open {
+            return false;
+        }
         match self.focus {
             Focus::Pane => self.paste_text(text),
             _ => false,
@@ -921,30 +983,30 @@ impl App {
                     return hit != prev_hit;
                 }
                 // A pin button and hover highlight show on the agents row under
-                // the pointer, including when hovering its pin/fold buttons.
+                // the pointer, including when hovering its pin/fold/dismiss buttons.
                 let over = match hit {
-                    Some(Hit::AgentRow(address) | Hit::SubRow(address)) => Some((false, address.clone())),
-                    Some(Hit::RecentAgentRow(address) | Hit::RecentSubRow(address)) => Some((true, address.clone())),
-                    Some(Hit::PinAgent(address) | Hit::FoldAgent(address)) => {
-                        let is_recent = self.hits.iter().any(|(h, r)| {
-                            r.contains((ev.column, ev.row).into())
-                                && matches!(h, Hit::RecentAgentRow(a) | Hit::RecentSubRow(a) if a == address)
-                        });
-                        Some((is_recent, address.clone()))
-                    }
+                    Some(
+                        Hit::AgentRow(address)
+                        | Hit::SubRow(address)
+                        | Hit::PinAgent(address)
+                        | Hit::FoldAgent(address)
+                        | Hit::DismissRecent(address),
+                    ) => Some(address.as_str()),
                     _ => None,
                 };
-                let changed = self.agents_hover != over;
+                let changed = self.agents_hover.as_deref() != over;
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
+                let dismiss_hover =
+                    matches!(hit, Some(Hit::DismissRecent(_))) != matches!(prev_hit, Some(Hit::DismissRecent(_)));
                 let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
                 let is_peek_btn = |h: Option<&Hit>| matches!(h, Some(Hit::PeekKeep | Hit::PeekGo | Hit::PeekClose));
                 let peek_hover = (is_peek_btn(hit) || is_peek_btn(prev_hit)) && hit != prev_hit;
                 let divider_hover =
                     matches!(hit, Some(Hit::SidebarDivider)) != matches!(prev_hit, Some(Hit::SidebarDivider));
                 if changed {
-                    self.agents_hover = over;
+                    self.agents_hover = over.map(str::to_owned);
                 }
-                changed || header_hover || plus_hover || peek_hover || divider_hover
+                changed || header_hover || dismiss_hover || plus_hover || peek_hover || divider_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(MouseButton::Left) => self.drag_to(ev.column, ev.row),
@@ -1308,12 +1370,7 @@ impl App {
             Some(Hit::SplitDown) => self.run_action(Action::new("pane.split").with("direction", "down")),
             Some(Hit::Zoom) => self.run_action(Action::new("pane.zoom")),
             Some(Hit::ClosePane) => self.run_action(Action::new("pane.close")),
-            Some(
-                Hit::AgentRow(address)
-                | Hit::SubRow(address)
-                | Hit::RecentAgentRow(address)
-                | Hit::RecentSubRow(address),
-            ) => {
+            Some(Hit::AgentRow(address)) | Some(Hit::SubRow(address)) => {
                 self.show_agent(&address);
                 self.focus = Focus::Pane;
                 true
@@ -1328,6 +1385,7 @@ impl App {
                 let pinned = self.model.terminals.get(&address).is_none_or(|t| !t.pinned());
                 self.run_action(Action::new("terminal.pin").with("terminal", address).with("pinned", pinned))
             }
+            Some(Hit::DismissRecent(address)) => self.dismiss_recent(&address),
             Some(Hit::MachineHeader(machine)) => self.toggle_machine(machine),
             Some(Hit::Quit) => {
                 self.quit = true;
@@ -1518,8 +1576,9 @@ impl App {
         if let Some(
             Hit::AgentRow(address)
             | Hit::SubRow(address)
-            | Hit::RecentAgentRow(address)
-            | Hit::RecentSubRow(address),
+            | Hit::DismissRecent(address)
+            | Hit::PinAgent(address)
+            | Hit::FoldAgent(address),
         ) = self.at(x, y)
         {
             self.open_agent_menu(&address, x, y);
@@ -1868,7 +1927,7 @@ impl App {
         if text.is_empty() {
             return false;
         }
-        self.paste_text(text)
+        self.paste(text)
     }
 }
 
@@ -2593,16 +2652,22 @@ mod tests {
         let now = crate::app::now_ms();
         let tab1 = crate::workspace::Tab::new(
             "tb1",
-            "recent",
+            "recent1",
             crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() },
         );
         let tab2 = crate::workspace::Tab::new(
             "tb2",
-            "old",
+            "recent2",
             crate::layout::Pane { id: "p2".into(), terminal: "t2".into(), size: Default::default(), name: String::new() },
+        );
+        let tab3 = crate::workspace::Tab::new(
+            "tb3",
+            "old",
+            crate::layout::Pane { id: "p3".into(), terminal: "t3".into(), size: Default::default(), name: String::new() },
         );
         let mut sp = crate::workspace::Space::new("sp1", "repo", "/repo", None, tab1);
         sp.tabs.push(tab2);
+        sp.tabs.push(tab3);
         app.ws.add_space(sp);
         app.ws.active = Some("sp1".into());
         app.model.terminals.insert(
@@ -2612,7 +2677,7 @@ mod tests {
                 agent: "claude".into(),
                 state: "idle".into(),
                 live: true,
-                status_ms: now.saturating_sub(15 * 60 * 1000), // 15m ago -> in Recently + Idle
+                status_ms: now.saturating_sub(15 * 60 * 1000), // 15m ago -> Recently #1
                 ..Default::default()
             },
         );
@@ -2623,7 +2688,18 @@ mod tests {
                 agent: "claude".into(),
                 state: "idle".into(),
                 live: true,
-                status_ms: now.saturating_sub(5 * 60 * 60 * 1000), // 5h ago -> only in Idle
+                status_ms: now.saturating_sub(45 * 60 * 1000), // 45m ago -> Recently #2
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t3".into(),
+            crate::model::Terminal {
+                address: "t3".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(5 * 60 * 60 * 1000), // 5h ago -> Idle only
                 ..Default::default()
             },
         );
@@ -2632,18 +2708,18 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
         terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
 
-        assert_eq!(
-            app.agents_rows,
-            vec![
-                Hit::FoldGroup("sec-recent".into()),
-                Hit::RecentAgentRow("t1".into()),
-                Hit::FoldGroup("sec-1".into()),
-                Hit::AgentRow("t1".into()),
-                Hit::AgentRow("t2".into()),
-            ]
-        );
+        let expected_rows = vec![
+            Hit::FoldGroup("sec-recent".into()),
+            Hit::AgentRow("t1".into()),
+            Hit::AgentRow("t2".into()),
+            Hit::FoldGroup("sec-1".into()),
+            Hit::AgentRow("t3".into()),
+        ];
+        assert_eq!(app.agents_rows, expected_rows);
+        assert!(app.recent_expiry_ms.is_some(), "schedules wakeup for Recently -> Idle expiry");
+        assert!(app.next_timeout().is_some(), "main loop wakes when Recently expires");
 
-        // Walking ↓ through Recently and Idle reaches every row without looping back.
+        // Walking ↓ through Recently and Idle reaches every row cleanly.
         app.focus = Focus::Agents;
         app.sidebar_cursor = Some(app.agents_rows[0].clone());
         let mut visited = vec![app.sidebar_cursor.clone().unwrap()];
@@ -2651,67 +2727,262 @@ mod tests {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
             visited.push(app.sidebar_cursor.clone().unwrap());
         }
-        assert_eq!(visited, app.agents_rows);
+        assert_eq!(visited, expected_rows);
 
-        // Hovering Recently's t1 highlights only the Recently row (not Idle's t1).
-        let recent_rect = app.hits.iter().find(|(h, _)| *h == Hit::RecentAgentRow("t1".into())).unwrap().1;
-        let idle_t1_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t1".into())).unwrap().1;
-        app.mouse(MouseEvent {
-            kind: MouseEventKind::Moved,
-            column: recent_rect.x + 4,
-            row: recent_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert_eq!(app.agents_hover, Some((true, "t1".into())));
-        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws hover");
-        let pin_hits: Vec<u16> = app
-            .hits
-            .iter()
-            .filter(|(h, _)| *h == Hit::PinAgent("t1".into()))
-            .map(|(_, r)| r.y)
-            .collect();
-        assert_eq!(pin_hits, vec![recent_rect.y], "pin button renders only on the hovered row");
-        assert_ne!(recent_rect.y, idle_t1_rect.y);
-
-        // Right-clicking a Recently row opens the agent context menu.
-        app.mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: recent_rect.x + 4,
-            row: recent_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert!(app.menu.is_some(), "right-clicking Recently row opens agent menu");
-        app.menu = None;
-
-        // Clicking old idle agent t2 opens it and records viewed_ms so it joins Recently too.
-        let idle_t2_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t2".into())).unwrap().1;
+        // Clicking t2 (second in Recently) focuses it WITHOUT reordering Recently.
+        let t2_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t2".into())).unwrap().1;
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: idle_t2_rect.x + 4,
-            row: idle_t2_rect.y,
+            column: t2_rect.x + 4,
+            row: t2_rect.y,
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.focused_address().as_deref(), Some("t2"));
-        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws after viewing t2");
-        assert!(
-            app.agents_rows.contains(&Hit::RecentAgentRow("t2".into())),
-            "viewed old idle agent now appears in Recently: {:?}",
-            app.agents_rows
-        );
-        assert!(
-            app.agents_rows.contains(&Hit::AgentRow("t2".into())),
-            "and remains in Idle: {:?}",
-            app.agents_rows
-        );
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws after clicking t2");
+        assert_eq!(app.agents_rows, expected_rows, "clicking a Recently agent must not reorder the list");
 
-        // Clicking t1's Recently row switches focus back to t1.
-        let recent_t1_rect = app.hits.iter().find(|(h, _)| *h == Hit::RecentAgentRow("t1".into())).unwrap().1;
+        // Clicking old idle agent t3 focuses it WITHOUT moving it into Recently.
+        let t3_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t3".into())).unwrap().1;
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: recent_t1_rect.x + 4,
-            row: recent_t1_rect.y,
+            column: t3_rect.x + 4,
+            row: t3_rect.y,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.focused_address().as_deref(), Some("t1"));
+        assert_eq!(app.focused_address().as_deref(), Some("t3"));
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws after clicking t3");
+        assert_eq!(app.agents_rows, expected_rows, "clicking an Idle agent must not reorder the list");
+
+        // Once t2 ages past 2h, tick() signals redraw and t2 moves automatically into Idle.
+        app.model.terminals.get_mut("t2").unwrap().status_ms =
+            now.saturating_sub(crate::agents::RECENT_WINDOW_MS + 60_000);
+        app.recent_expiry_ms = Some(now.saturating_sub(1));
+        assert!(app.tick(), "expired Recently timer triggers a redraw");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after expiry");
+        assert_eq!(
+            app.agents_rows,
+            vec![
+                Hit::FoldGroup("sec-recent".into()),
+                Hit::AgentRow("t1".into()),
+                Hit::FoldGroup("sec-1".into()),
+                Hit::AgentRow("t2".into()),
+                Hit::AgentRow("t3".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recently_agent_dismiss_button_moves_it_to_idle() {
+        let mut app = App::new();
+        let now = crate::app::now_ms();
+        let make_tab = |id: &str, name: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                name,
+                crate::layout::Pane {
+                    id: format!("p-{id}"),
+                    terminal: term.into(),
+                    size: Default::default(),
+                    name: String::new(),
+                },
+            )
+        };
+        let mut sp = crate::workspace::Space::new("sp1", "repo", "/repo", None, make_tab("tb1", "work", "t-work"));
+        sp.tabs.push(make_tab("tb2", "rec1", "t1"));
+        sp.tabs.push(make_tab("tb3", "rec2", "t2"));
+        sp.tabs.push(make_tab("tb4", "old", "t3"));
+        app.ws.add_space(sp);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t-work".into(),
+            crate::model::Terminal {
+                address: "t-work".into(),
+                agent: "claude".into(),
+                state: "working".into(),
+                live: true,
+                status_ms: now.saturating_sub(60_000),
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t1".into(),
+            crate::model::Terminal {
+                address: "t1".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(15 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t1-sub".into(),
+            crate::model::Terminal {
+                address: "t1-sub".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                parent: Some("t1".into()),
+                status_ms: now.saturating_sub(15 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t2".into(),
+            crate::model::Terminal {
+                address: "t2".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(45 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t3".into(),
+            crate::model::Terminal {
+                address: "t3".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                live: true,
+                status_ms: now.saturating_sub(5 * 60 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+
+        let backend = ratatui::backend::TestBackend::new(110, 36);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        // Only top-level Recently rows (t1, t2) draw a DismissRecent × button,
+        // not Working (t-work), Idle (t3), or sub-agent (t1-sub).
+        let dismiss_hits: Vec<(String, ratatui::layout::Rect)> = app
+            .hits
+            .iter()
+            .filter_map(|(h, r)| match h {
+                Hit::DismissRecent(addr) => Some((addr.clone(), *r)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dismiss_hits.len(), 2);
+        assert_eq!(dismiss_hits[0].0, "t1");
+        assert_eq!(dismiss_hits[1].0, "t2");
+        assert_eq!(dismiss_hits[0].1.x, dismiss_hits[1].1.x, "× buttons align in one column");
+        let buf = terminal.backend().buffer();
+        for (_, r) in &dismiss_hits {
+            let cell = &buf[(r.x, r.y)];
+            assert_eq!(cell.symbol(), "×");
+            assert_ne!(cell.bg, ratatui::style::Color::Reset);
+        }
+
+        // Hovering × on t2 keeps agents_hover on t2 and triggers redraw for highlight.
+        let t2_x = dismiss_hits[1].1;
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: t2_x.x,
+            row: t2_x.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.agents_hover.as_deref(), Some("t2"));
+
+        // Clicking × on t2 moves t2 from Recently to Idle without changing focus from t-work.
+        assert_eq!(app.focused_address().as_deref(), Some("t-work"));
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: t2_x.x,
+            row: t2_x.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.focused_address().as_deref(), Some("t-work"), "clicking × must not switch focus");
+        assert!(app.agents_hover.is_none(), "clears hover so the moved row in Idle does not keep ghost hover");
+
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after dismiss");
+        assert_eq!(
+            app.agents_rows,
+            vec![
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-work".into()),
+                Hit::FoldGroup("sec-recent".into()),
+                Hit::AgentRow("t1".into()),
+                Hit::SubRow("t1-sub".into()),
+                Hit::FoldGroup("sec-1".into()),
+                Hit::AgentRow("t2".into()),
+                Hit::AgentRow("t3".into()),
+            ]
+        );
+        assert!(
+            !app.hits.iter().any(|(h, _)| *h == Hit::DismissRecent("t2".into())),
+            "moved Idle row no longer draws ×"
+        );
+
+        // Keyboard `x` in Focus::Agents dismisses a Recently row (t1) to Idle,
+        // removing the now-empty Recently section, and is a no-op on non-Recently rows.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = Some(Hit::AgentRow("t-work".into()));
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
+        assert!(!app.recent_dismissed.contains_key("t-work"));
+
+        app.sidebar_cursor = Some(Hit::AgentRow("t1".into()));
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after keyboard dismiss");
+        assert_eq!(
+            app.agents_rows,
+            vec![
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-work".into()),
+                Hit::FoldGroup("sec-1".into()),
+                Hit::AgentRow("t1".into()),
+                Hit::SubRow("t1-sub".into()),
+                Hit::AgentRow("t2".into()),
+                Hit::AgentRow("t3".into()),
+            ]
+        );
+        assert!(!app.hits.iter().any(|(h, _)| matches!(h, Hit::DismissRecent(_))));
+
+        // Newer activity on t2 restores it to Recently with its × button.
+        app.model.terminals.get_mut("t2").unwrap().status_ms = now;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after new activity");
+        assert!(app.hits.iter().any(|(h, _)| *h == Hit::DismissRecent("t2".into())));
+    }
+
+    #[test]
+    fn paste_and_ime_commits_go_to_open_prompt_or_overlay_instead_of_pane() {
+        let mut app = App::new();
+        let tab = crate::workspace::Tab::new(
+            "tb1",
+            "old",
+            crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() },
+        );
+        app.ws.add_space(crate::workspace::Space::new("sp1", "repo", "/repo", None, tab));
+        app.ws.active = Some("sp1".into());
+        app.focus = Focus::Pane;
+
+        // Open rename-tab prompt while Focus::Pane is active; pasted/IME text replaces selection.
+        app.run_action(Action::new("tab.rename").with("id", "tb1"));
+        assert!(app.prompt.is_some());
+        assert!(app.key(KeyEvent::from(KeyCode::Null), Some("简历优化\n".into())));
+        let prompt = app.prompt.as_ref().unwrap();
+        assert_eq!(prompt.text, "简历优化");
+        assert_eq!(prompt.cursor, "简历优化".len());
+        assert!(!prompt.select_all);
+
+        // Second paste appends at cursor without clearing.
+        assert!(app.key(KeyEvent::from(KeyCode::Null), Some(" v2".into())));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "简历优化 v2");
+
+        // Submitting renames the tab cleanly.
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.ws.tab("tb1").unwrap().name, "简历优化 v2");
+
+        // Palette also captures pasted/IME text instead of forwarding to the pane.
+        app.palette = Some(crate::app::Palette { query: String::new(), pick: 0, commands: true, show_earlier: false });
+        assert!(app.key(KeyEvent::from(KeyCode::Null), Some("rename\n".into())));
+        assert_eq!(app.palette.as_ref().unwrap().query, "rename");
+        app.palette = None;
+
+        // Non-text modal (confirm) swallows paste instead of leaking to the pane.
+        app.confirm("Close?", "Sure?", Action::new("app.quit"));
+        assert!(!app.key(KeyEvent::from(KeyCode::Null), Some("should-not-leak".into())));
     }
 }

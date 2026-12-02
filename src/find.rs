@@ -96,7 +96,7 @@ pub fn choices(model: &Model, ws: &Workspace) -> Vec<Choice> {
     let agents: Vec<&Terminal> = model.agents(ws);
     for agent in agents {
         out.push(Choice {
-            label: agent.label().to_string(),
+            label: ws.terminal_name(&agent.address).unwrap_or_else(|| agent.label()).to_string(),
             kind: "agent",
             hint: format!("{} · {}", agent.agent, agent.address),
             target: Target::Agent(agent.address.clone()),

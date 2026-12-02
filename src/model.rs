@@ -530,6 +530,10 @@ pub struct Saved {
     /// The panel each space had open (`files` or `changes`), by space id.
     #[serde(default)]
     pub panels: BTreeMap<String, String>,
+    /// Idle agents manually moved from `Recently` to `Idle`, keyed by address
+    /// with the `activity_ms` they had when dismissed.
+    #[serde(default)]
+    pub recent_dismissed: BTreeMap<String, u64>,
 }
 
 impl Saved {

@@ -125,6 +125,29 @@ fn a_pane_whose_terminal_the_core_lost_does_not_stay_starting() {
 }
 
 #[test]
+fn reading_another_screens_document_does_not_write_it_back() {
+    // Two screens share this document. A pane naming a terminal this screen
+    // doesn't know may be live for the other one; this screen drops it from
+    // its own view but must not write the "cleaned" document back. Writing it
+    // makes the other screen adopt the pane again, and the two trade documents
+    // every tick — the desktop app's tab bar flickers.
+    let session = Session::new();
+    let live = session.run_showing(&["--name", "real", "sh", "-c", &marker("real")], "real");
+    let seeded = json!({"spaces": [
+        {"id": "sp1", "folder": "/tmp", "name": "", "tabs": [
+            {"id": "tb1", "name": "", "root": {"id": "p1", "type": "block", "content": {"terminal": live}}}
+        ]},
+        {"id": "sp2", "folder": "/tmp", "name": "elsewhere", "tabs": [
+            {"id": "tb2", "name": "", "root": {"id": "p2", "type": "block", "content": {"terminal": "t99"}}}
+        ]}
+    ]});
+    session.rpc("doc.set", json!({"name": "herdr-app", "version": 0, "value": seeded.clone()}));
+    let mut window = Window::open(&session);
+    window.settle(std::time::Duration::from_millis(2000));
+    assert_eq!(session.document()["value"], seeded, "another screen's document is left as it was");
+}
+
+#[test]
 fn zoom_shows_one_pane_of_a_split() {
     let session = Session::new();
     session.run_showing(&["--name", "a", "sh", "-c", &marker("alpha")], "alpha");
