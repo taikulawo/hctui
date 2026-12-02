@@ -142,18 +142,16 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         return;
     }
     // The sidebar is two stacked sections, as the app draws it: the spaces on
-    // top, the agents panel under them, then the footer. A short window gives
-    // each half and no more.
-    let footer = 1u16.min(visible);
-    let body = visible.saturating_sub(footer);
-    let (spaces_h, agents_h) = if body < 6 {
-        let spaces = body.div_ceil(2);
-        (spaces, body.saturating_sub(spaces))
+    // top and the agents panel under them. A short window gives each half and
+    // no more.
+    let (spaces_h, agents_h) = if visible < 6 {
+        let spaces = visible.div_ceil(2);
+        (spaces, visible.saturating_sub(spaces))
     } else {
-        let spaces = ((body as f32) * 0.5).round() as u16;
-        (spaces.clamp(3, body.saturating_sub(3)), 0)
+        let spaces = ((visible as f32) * 0.5).round() as u16;
+        let spaces = spaces.clamp(3, visible.saturating_sub(3));
+        (spaces, visible.saturating_sub(spaces))
     };
-    let agents_h = if body >= 6 { body.saturating_sub(spaces_h) } else { agents_h };
     let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
     let divider_y = y + spaces_h;
     let agents_area = Rect {
@@ -168,33 +166,6 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     }
     if app.agents_open && agents_area.height > 0 {
         draw_agents_panel(f, app, &agents_list, t, agents_area, hits);
-    }
-    // The footer: the Settings row and the Add machine row, muted text that
-    // lifts on hover, as the app's footer draws its two rows.
-    if footer > 0 {
-        let y = area.bottom() - 1;
-        let settings = Rect { x: area.x + 1, y, width: 12.min(area.width.saturating_sub(1)), height: 1 };
-        f.buffer_mut().set_style(settings, Style::default().bg(t.hover));
-        f.buffer_mut().set_string(
-            settings.x + 1,
-            y,
-            truncate("⚙ Settings", settings.width.saturating_sub(1) as usize),
-            Style::default().fg(t.muted).bg(t.hover),
-        );
-        hits.push((Hit::Settings, settings));
-        let add = Rect { x: area.x + 14, y, width: area.width.saturating_sub(14), height: 1 };
-        if add.width >= 2 {
-            f.buffer_mut().set_style(add, Style::default().bg(t.hover));
-            let label = if add.width >= 14 {
-                "+ Add machine".to_string()
-            } else if add.width >= 3 {
-                truncate("+ Add machine", add.width.saturating_sub(1) as usize)
-            } else {
-                "+".to_string()
-            };
-            f.buffer_mut().set_string(add.x + 1, y, &label, Style::default().fg(t.muted).bg(t.hover));
-            hits.push((Hit::AddMachine, add));
-        }
     }
 }
 

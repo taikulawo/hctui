@@ -59,7 +59,7 @@ pub enum Hit {
     NewSpace,
     /// A machine's `+`: a new space there.
     NewSpaceOn(Option<String>),
-    /// `+ Add machine` under the spaces.
+    /// `+ Add machine` in the settings sheet's machines section.
     AddMachine,
     /// The tab bar's `+`: the new-tab menu.
     NewTab,
@@ -99,8 +99,6 @@ pub enum Hit {
     DialogOk,
     /// A dialog's cancel button.
     DialogCancel,
-    /// The sidebar's footer: open the settings sheet.
-    Settings,
     /// A machine's "reconnect" on its header: dial it again.
     MachineConnect(String),
     /// Open a mosh terminal to a machine.

@@ -1410,7 +1410,6 @@ impl App {
                 self.quit = true;
                 true
             }
-            Some(Hit::Settings) => self.run_action(Action::new("app.settings")),
             Some(Hit::MachineConnect(machine)) => {
                 self.run_action(Action::new("machine.connect").with("machine", machine))
             }
@@ -1690,23 +1689,16 @@ impl App {
             return true;
         }
         // The window itself: the app's global menu first (settings, keybinds,
-        // reload config, detach), then what makes a space and picks a theme.
+        // reload config, detach), then creating a space or adding a machine.
         if self.at(x, y).is_none() {
-            let mut items = vec![
+            let items = vec![
                 ("Settings".to_string(), Action::new("app.settings")),
                 ("Keybinds".to_string(), Action::new("app.help")),
                 ("Reload config".to_string(), Action::new("app.reload_config")),
                 ("Detach".to_string(), Action::new("app.detach")),
                 ("New space".to_string(), Action::new("space.new")),
+                ("Add machine".to_string(), Action::new("__machine.add_menu")),
             ];
-            for (name, label) in [
-                ("graphite", "Theme: graphite"),
-                ("ink", "Theme: ink"),
-                ("moss", "Theme: moss"),
-                ("atom-one-dark", "Theme: atom one dark"),
-            ] {
-                items.push((label.to_string(), Action::new("app.theme").with("name", name)));
-            }
             let at = ratatui::layout::Rect { x, y, width: 24, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Herdr".into(), items, pick: 0, at });
             return true;
@@ -3057,5 +3049,42 @@ mod tests {
         // Non-text modal (confirm) swallows paste instead of leaking to the pane.
         app.confirm("Close?", "Sure?", Action::new("app.quit"));
         assert!(!app.key(KeyEvent::from(KeyCode::Null), Some("should-not-leak".into())));
+    }
+
+    #[test]
+    fn window_context_menu_offers_add_machine_without_theme_items() {
+        let mut app = App::new();
+        app.ssh_config = Some(std::path::PathBuf::from("/nonexistent/hctui-ssh-config"));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws");
+
+        assert!(!app.hits.iter().any(|(h, _)| *h == Hit::AddMachine), "sidebar footer no longer draws Add machine");
+
+        // Right-clicking empty sidebar space opens the global Herdr menu.
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 2,
+            row: 28,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let menu = app.menu.as_ref().expect("window context menu");
+        let labels: Vec<&str> = menu.items.iter().map(|(l, _)| l.as_str()).collect();
+        let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
+        assert_eq!(labels, ["Settings", "Keybinds", "Reload config", "Detach", "New space", "Add machine"]);
+        assert!(!names.contains(&"app.theme"), "Theme rows are omitted: {names:?}");
+
+        // Clicking "Add machine" opens the Add a machine submenu.
+        let add_idx = names.iter().position(|n| *n == "__machine.add_menu").expect("Add machine item");
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("draws menu");
+        let row = app.hits.iter().find(|(h, _)| *h == Hit::Menu(add_idx)).map(|(_, r)| *r).expect("Add machine row");
+        assert!(app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 1,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let submenu = app.menu.as_ref().expect("Add a machine submenu");
+        assert_eq!(submenu.title, "Add a machine");
     }
 }

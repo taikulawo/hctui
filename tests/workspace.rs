@@ -447,9 +447,10 @@ fn the_windows_menu_offers_herdrs_global_items() {
     window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
     let menu = window.app.menu.as_ref().expect("the window's menu");
     let names: Vec<&str> = menu.items.iter().map(|(_, a)| a.name.as_str()).collect();
-    for wanted in ["app.settings", "app.help", "app.reload_config", "app.detach"] {
+    for wanted in ["app.settings", "app.help", "app.reload_config", "app.detach", "space.new", "__machine.add_menu"] {
         assert!(names.contains(&wanted), "the menu offers {wanted}: {names:?}");
     }
+    assert!(!names.contains(&"app.theme"), "theme items were removed from the context menu: {names:?}");
     // In the app's global order: settings, keybinds, reload config, detach.
     let at = |name: &str| names.iter().position(|n| *n == name).expect(name);
     assert!(at("app.settings") < at("app.help"));
@@ -457,9 +458,10 @@ fn the_windows_menu_offers_herdrs_global_items() {
     assert!(at("app.reload_config") < at("app.detach"));
     window.draw();
     let screen = window.screen();
-    for label in ["Settings", "Keybinds", "Reload config", "Detach"] {
+    for label in ["Settings", "Keybinds", "Reload config", "Detach", "New space", "Add machine"] {
         assert!(screen.contains(label), "the row says {label}: {screen}");
     }
+    assert!(!screen.contains("Theme:"), "context menu omits Theme rows: {screen}");
 }
 
 #[test]
@@ -607,21 +609,33 @@ fn enter_on_a_peeked_terminal_with_a_pane_goes_to_it() {
 }
 
 #[test]
-fn the_sidebar_footer_opens_the_settings_sheet() {
+fn the_context_menu_opens_the_settings_sheet() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("x")], "x");
     let mut window = Window::open(&session);
     window.until("the space", |w| w.screen().contains("x"));
     window.draw();
-    assert!(window.screen().contains("Settings"), "the footer names it");
-    let settings = window
+    assert!(!window.screen().contains("⚙ Settings"), "sidebar footer no longer draws Settings");
+    assert!(!window.screen().contains("+ Add machine"), "sidebar footer no longer draws Add machine");
+    window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
+    let idx = window
+        .app
+        .menu
+        .as_ref()
+        .expect("the window's menu")
+        .items
+        .iter()
+        .position(|(_, a)| a.name == "app.settings")
+        .expect("Settings row in context menu");
+    window.draw();
+    let row = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::Settings)
+        .find(|(h, _)| *h == hctui::app::Hit::Menu(idx))
         .map(|(_, r)| *r)
-        .expect("the settings button");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), settings.x, settings.y);
+        .expect("the Settings menu row");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), row.x + 1, row.y);
     assert!(window.app.settings_open, "the settings sheet opened");
 }
 
@@ -734,14 +748,24 @@ fn adding_a_machine_offers_the_ssh_configs_hosts() {
     let mut window = Window::open(&session);
     window.app.ssh_config = Some(session.root.join("home/.ssh/config"));
     window.until("the space", |w| w.screen().contains("x"));
+    window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
+    let add_idx = window
+        .app
+        .menu
+        .as_ref()
+        .expect("the window's menu")
+        .items
+        .iter()
+        .position(|(_, a)| a.name == "__machine.add_menu")
+        .expect("Add machine row in context menu");
     window.draw();
     let add = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::AddMachine)
+        .find(|(h, _)| *h == hctui::app::Hit::Menu(add_idx))
         .map(|(_, r)| *r)
-        .expect("the add-machine row");
+        .expect("the add-machine menu row");
     window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
     let menu = window.app.menu.as_ref().expect("the hosts menu");
     assert!(menu.items.iter().any(|(label, _)| label.contains("vps")), "the config's host is offered");
@@ -834,10 +858,21 @@ fn settings_sheet_switches_theme_and_sounds_and_closes_on_outside_click() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("cfg")], "cfg");
     let mut window = Window::open(&session);
-    window.until("settings footer", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::Settings));
+    window.until("the pane", |w| w.screen().contains("cfg"));
 
-    let footer = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Settings).map(|(_, r)| *r).unwrap();
-    window.mouse(MouseEventKind::Down(MouseButton::Left), footer.x + 1, footer.y);
+    window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
+    let idx = window
+        .app
+        .menu
+        .as_ref()
+        .expect("the window's menu")
+        .items
+        .iter()
+        .position(|(_, a)| a.name == "app.settings")
+        .expect("Settings row in context menu");
+    window.draw();
+    let row = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::Menu(idx)).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), row.x + 1, row.y);
     window.draw();
     assert!(window.app.settings_open);
 
@@ -1057,15 +1092,24 @@ fn add_machine_menu_offers_mosh_submenu_with_machines_and_ssh_hosts() {
         },
     );
     window.until("the space", |w| w.screen().contains("x"));
+    window.mouse(MouseEventKind::Down(MouseButton::Right), 3, 33);
+    let add_idx = window
+        .app
+        .menu
+        .as_ref()
+        .expect("the window's menu")
+        .items
+        .iter()
+        .position(|(_, a)| a.name == "__machine.add_menu")
+        .expect("Add machine row in context menu");
     window.draw();
-
     let add = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::AddMachine)
+        .find(|(h, _)| *h == hctui::app::Hit::Menu(add_idx))
         .map(|(_, r)| *r)
-        .expect("the add-machine row");
+        .expect("the add-machine menu row");
     window.mouse(MouseEventKind::Down(MouseButton::Left), add.x + 1, add.y);
     let menu = window.app.menu.as_ref().expect("the add-machine menu");
     let mosh_idx = menu

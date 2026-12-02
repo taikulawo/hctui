@@ -85,7 +85,7 @@ that needs the core to know something new is a core change, not one here.
 | 61 | `app.whats_new` | — | **desktop** (release notes after an update) |
 | 62 | `app.feedback` | message, from | **desktop** (sends to the vendor) |
 | 63 | `app.palette` | — | **done**, each command's key shown |
-| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the sidebar's footer and the window's menu too |
+| 64 | `app.settings` | section | **done** (look, alerts, machines; privacy is nothing to set here), from the window's menu and `ctrl-,` |
 | 65 | `app.check_updates` | — | **desktop** |
 | 66 | `app.update_core` | — | **desktop** (the core's own `hc update`) |
 | 67 | `app.reset` | — | **done**, with the reserved `ctrl-alt-shift-escape` |
@@ -163,7 +163,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | gesture | app | this window |
 |---------|-----|-------------|
 | click space / agent / tab | open it | **done** |
-| click `+ New space`, a machine's `+`, `+ Add machine` | new space / machine | **done** |
+| click `+ New space`, a machine's `+`; context menu `Add machine` | new space / machine | **done** |
 | click a pane | focus | **done** |
 | drag over a pane | select text, copy on release | **done** |
 | drag a divider | resize | **done** |
@@ -202,8 +202,9 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   top, the **agents** panel under them, split by a hairline. The spaces
   section holds only space rows; its agents are the panel's, not rows under
   it. `^B` walks the spaces; `→` steps into the agents panel, `←` back.
-- Footer: Settings, Add machine, update dot — **done** (`⚙ Settings`,
-  `+ Add machine`; the update dot is **desktop**).
+- Footer: Settings, Add machine, update dot — moved to the window's context
+  menu (`Settings`, `Add machine`) to keep the sidebar focused on spaces and
+  agents; the update dot is **desktop**.
 - The app folds the sidebar to a rail by width; here `^B` hides it — **done**.
 
 ### 4.2 Spaces (`spaces` mod)

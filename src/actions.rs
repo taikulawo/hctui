@@ -793,6 +793,10 @@ impl App {
                 self.core().call(tag, "machine.add", params);
                 Ok(true)
             }
+            "__machine.add_menu" => {
+                self.open_add_machine_menu();
+                Ok(true)
+            }
             "__machine.ask" => {
                 // The machine-add menu's "type a target" row.
                 self.ask(Ask::Machine, Action::new("machine.add"));

@@ -27,7 +27,8 @@ fn the_sidebar_lists_each_space_under_its_computer() {
     assert!(screen.contains("This computer"), "the sidebar groups by machine");
     assert!(screen.contains("agents"), "the band counts the agents: {screen}");
     assert!(screen.contains("+ New space"));
-    assert!(screen.contains("+ Add machine"));
+    assert!(!screen.contains("+ Add machine"), "sidebar footer no longer shows Add machine: {screen}");
+    assert!(!screen.contains("Settings"), "sidebar footer no longer shows Settings: {screen}");
 }
 
 #[test]
@@ -961,15 +962,16 @@ fn every_main_click_target_is_drawn() {
         "Space(",
         "MachineHeader(",
         "NewSpace",
-        "AddMachine",
-        "Settings",
         "Help",
         "Quit",
         "SidebarDivider",
     ] {
         assert!(has(target), "{target} is handled by a click but never drawn: {drawn:?}");
     }
+    assert!(!has("AddMachine"), "AddMachine is no longer drawn in the sidebar footer: {drawn:?}");
     let screen = window.screen();
+    assert!(!screen.contains("⚙ Settings"), "sidebar footer Settings is removed:\n{screen}");
+    assert!(!screen.contains("+ Add machine"), "sidebar footer Add machine is removed:\n{screen}");
     assert!(!screen.contains(" Chat "), "no Chat toggle is drawn:\n{screen}");
     assert!(!screen.contains(" Term "), "no Term toggle is drawn:\n{screen}");
 }

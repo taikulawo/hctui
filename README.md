@@ -14,7 +14,6 @@ live terminal.
  ✦ 1 agent      ◐ now │                       │
  ▸ 2 build      ○ now │                       │
  + New space          │                       │
- + Add machine        │                       │
                       │                       │
  ◦ hctui ? help …     │                                       quit ^Q
 ```
@@ -100,7 +99,8 @@ hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
 - **Machines** are the computers the core reaches (`hc machine add`); spaces
   are grouped under each, and a terminal there is `vps/t7`. A machine's header
   right-clicks to connect now, open a local `mosh` terminal (`machine.mosh`),
-  rename or forget it (forgetting asks first). `+ Add machine`, the Settings →
+  rename or forget it (forgetting asks first). Add machine (in the window's
+  context menu), the Settings →
   Machines sheet, and the command palette also offer `mosh` connections to
   known SSH machines or `~/.ssh/config` hosts.
 - **Agents** lists every program that reports a status (OSC 7501), pinned
@@ -148,8 +148,8 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 
 ## Mouse
 
-- Click a space, an agent or a tab to open it; click `+ New space`, a
-  machine's `+`, or `+ Add machine`.
+- Click a space, an agent or a tab to open it; click `+ New space` or a
+  machine's `+`.
 - Click a pane to focus it; drag to select text (copied on release). Drag a
   divider to resize two panes; drag a pane's header onto another to swap them.
 - The pane header's buttons split, zoom and close it. `Files` and `Diff` on
@@ -159,7 +159,7 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
   zooms, closes, switches where right-clicks go, and sends a kept sub-agent
   back to its parent. A tab, a space, a machine's header and the empty window
   have their own menus; the empty window's is the app's global menu —
-  Settings, Keybinds, Reload config, Detach — then New space and the themes.
+  Settings, Keybinds, Reload config, Detach — then New space and Add machine.
 - The wheel goes to the program when it takes the mouse, else walks history;
   Shift+wheel always walks history; middle click pastes.
 
