@@ -62,5 +62,8 @@ nothing appears on the machine's real display. Clean up scratch data.
 
 ## Contributing
 
-Work on a branch and open a pull request to `master`. CI must pass. Commit
-messages: lowercase conventional commits, single line, no AI co-author lines.
+Commit after completing each requirement or task (one logical change per commit)
+so the git history stays clear and traceable. Never push directly to `master`:
+work on a branch, open a pull request to `master` on GitHub, and merge the PR
+into `master`. CI must pass. Commit messages: lowercase conventional commits,
+single line, no AI co-author lines.
