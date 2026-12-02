@@ -230,9 +230,10 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 The app gives the agents their own block under the spaces, in the same
 sidebar. This window does the same: the panel below the spaces lists every
 live agent the core reports, whether or not a space holds its pane.
-- A row per agent: program glyph, name, its space (and the machine for a
-  remote agent), status mark, age. The app's per-program SVG icons are
-  **desktop** (image assets); a glyph and a tint stand in for them.
+- A row per agent: program glyph, name (a pane or tab name, else the agent's
+  live title, else its address), its space (and the machine for a remote
+  agent), status mark, age. The app's per-program SVG icons are **desktop**
+  (image assets); a glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
 - Sections by what the agent needs: Needs you, Done, Working, Idle; pinned

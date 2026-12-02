@@ -194,7 +194,7 @@ fn push_tree<'a>(
     for (i, kid) in kids.iter().enumerate() {
         let (descendants, descendant_priority) = stats.get(kid.address.as_str()).copied().unwrap_or((0, 0));
         let place = place_of.get(kid.address.as_str()).copied();
-        let label = place.and_then(|(_, name)| name).unwrap_or_else(|| kid.label()).to_string();
+        let label = row_label(kid, place.and_then(|(_, name)| name)).to_string();
         lines.push(Line::Agent {
             address: kid.address.clone(),
             label,
@@ -212,6 +212,18 @@ fn push_tree<'a>(
 
 /// An agent and the space it is in.
 type Placed<'a> = (&'a Terminal, Option<&'a Space>);
+
+/// What an agent row is called: an explicit pane or tab name, else the
+/// terminal's name, its live title, or its address.
+fn row_label<'a>(t: &'a Terminal, explicit: Option<&'a str>) -> &'a str {
+    if let Some(name) = explicit {
+        return name;
+    }
+    if !t.name.is_empty() {
+        return &t.name;
+    }
+    t.live_title().unwrap_or(&t.address)
+}
 
 /// Most recent activity timestamp for an agent: its latest status or creation time.
 pub(crate) fn activity_ms(t: &Terminal) -> u64 {
@@ -300,11 +312,7 @@ pub fn build(
         let is_recent = key == "sec-recent";
         for &(t, space) in members {
             let (descendants, descendant_priority) = stats.get(t.address.as_str()).copied().unwrap_or((0, 0));
-            let label = place_of
-                .get(t.address.as_str())
-                .and_then(|&(_, name)| name)
-                .unwrap_or_else(|| t.label())
-                .to_string();
+            let label = row_label(t, place_of.get(t.address.as_str()).and_then(|&(_, name)| name)).to_string();
             lines.push(Line::Agent {
                 address: t.address.clone(),
                 label,
@@ -621,5 +629,29 @@ mod tests {
         w.tab_mut("sp1t0").unwrap().name.clear();
         let cleared = build_list(&m, &w, Sort::Priority);
         assert_eq!(label_of(&cleared, "t1"), "t1");
+    }
+
+    #[test]
+    fn an_unnamed_agent_row_follows_its_live_title() {
+        let mut titled = agent("t1", "working");
+        titled.title = "Reply to greeting".into();
+        let m = model(&[titled]);
+        let mut w = ws(&[("sp1", &["t1"])]);
+        let label_of = |list: &List, addr: &str| -> String {
+            list.lines
+                .iter()
+                .find_map(|l| match l {
+                    Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let list = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&list, "t1"), "Reply to greeting");
+
+        // A name the person gave the tab still wins over the live title.
+        w.tab_mut("sp1t0").unwrap().name = "api".into();
+        let named = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&named, "t1"), "api");
     }
 }

@@ -199,6 +199,14 @@ impl Terminal {
         }
         &self.address
     }
+
+    /// The program's live title, when it says more than its agent name or
+    /// address. The tab bar and the sidebar both show this for an unnamed
+    /// agent, as the app does.
+    pub fn live_title(&self) -> Option<&str> {
+        (!self.title.is_empty() && self.title != self.agent && self.title != self.address)
+            .then_some(self.title.as_str())
+    }
 }
 
 /// Another computer this core runs programs on (`hc machine add`). Its
@@ -460,11 +468,9 @@ impl Model {
         let lead = tab.addresses().iter().find_map(|a| self.terminals.get(a));
         if let Some(t) = lead
             && t.is_agent()
-            && !t.title.is_empty()
-            && t.title != t.agent
-            && t.title != t.address
+            && let Some(title) = t.live_title()
         {
-            return t.title.clone();
+            return title.to_string();
         }
         tab.label(space)
     }
