@@ -226,7 +226,8 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   `needs_login` shows the exact `hc machine login` with a Copy button; a
   machine whose programs stop at logout warns; a machine that is down
   offers `↻` to reconnect. **done**.
-- Empty state: `+ New space there` under each empty machine (matching `herdr-app`) — **done**.
+- Empty state: `+ New space there` under each empty machine (matching
+  `herdr-app`), indented into the machine's group — **done**.
 - Drag to reorder — **done**.
 - Space status shows only when something needs you (● blocked/done) —
   **done** (a dot at the row's right).

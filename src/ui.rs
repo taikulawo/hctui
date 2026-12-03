@@ -392,10 +392,13 @@ fn draw_spaces(
                 local.push((hit.clone(), row));
                 nav_rows.push(hit);
                 let fg = if picked || hovered { t.foreground } else { t.dim };
+                // Indented to the column a space's name starts in (its chip sits
+                // at `+1`), so the row reads as belonging to this machine, not
+                // as an app-wide one.
                 buffer.set_string(
-                    band.x + 1,
+                    band.x + 3,
                     y,
-                    truncate("+ New space there", band.width.saturating_sub(2) as usize),
+                    truncate("+ New space there", band.width.saturating_sub(4) as usize),
                     Style::default().fg(fg).bg(bg),
                 );
                 y += 1;
@@ -4201,6 +4204,21 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("+ New space there"), "empty machine renders + New space there:\n{screen}");
+        // The row is indented into the machine's group, under the spaces' names,
+        // rather than starting at the sidebar's edge like a global item.
+        let local_header_y = app.hits.iter().find(|(h, _)| *h == Hit::MachineHeader(None)).unwrap().1.y;
+        let empty_line: String = (0..app.sidebar_width)
+            .map(|x| terminal.backend().buffer()[(x, local_header_y + 1)].symbol())
+            .collect();
+        assert!(
+            empty_line.trim_start().starts_with("+ New space there"),
+            "empty row starts with the label:\n{empty_line:?}"
+        );
+        assert_eq!(
+            empty_line.find('+'),
+            Some(3),
+            "empty row is indented under the machine, not at the sidebar edge:\n{empty_line:?}"
+        );
         assert_eq!(
             app.sidebar_rows,
             vec![
@@ -4213,7 +4231,6 @@ mod tests {
 
         // 2. Clicking `+` on This computer's header hits NewSpaceOn(None) (not MachineHeader)
         //    and opens the local New space dialog WITHOUT prefilling devbox's remote path.
-        let local_header_y = app.hits.iter().find(|(h, _)| *h == Hit::MachineHeader(None)).unwrap().1.y;
         let local_plus = app
             .hits
             .iter()
