@@ -203,6 +203,8 @@ impl Window {
         // A test never starts a program on the machine: a ctrl-click on a path
         // or URL is still a link, but the system's handler is not run.
         app.open_links = false;
+        // A test never leaves the person's clipboard holding its URL or text.
+        app.copy_to_clipboard = false;
         app.connect_with(tx, session.env()).expect("the core connects");
         let backend = ratatui::backend::TestBackend::new(110, 34);
         let terminal = ratatui::Terminal::new(backend.clone()).expect("a test terminal");

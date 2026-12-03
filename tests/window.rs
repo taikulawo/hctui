@@ -1489,6 +1489,7 @@ fn http_upload_server_stages_file_and_pastes_path() {
     };
     assert!(window.app.upload_open);
     assert!(window.screen().contains(&format!("/{token}")), "overlay shows upload URL");
+    assert!(!window.app.copy_to_clipboard, "a test window leaves the machine's clipboard alone");
 
     // Esc hides the overlay while keeping the upload server running (with status badge).
     window.press(KeyCode::Esc, NONE);

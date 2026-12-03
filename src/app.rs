@@ -519,6 +519,9 @@ pub struct App {
     /// Whether a ctrl-click may hand a path or URL to the system's handler.
     /// Off in tests, which must never start a program on the machine.
     pub open_links: bool,
+    /// Whether `copy` may reach the machine's clipboard. Off in tests, which
+    /// must never leave the person's clipboard holding a test's URL or text.
+    pub copy_to_clipboard: bool,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
     /// When the current notice appeared, so transient notices clear cleanly.
@@ -698,6 +701,9 @@ impl App {
             tx: None,
             clipboard_image: None,
             open_links: true,
+            // A unit test never leaves the machine's clipboard holding its text;
+            // an integration test sets this off too (it links a non-test lib).
+            copy_to_clipboard: !cfg!(test),
             notice: None,
             notice_at: None,
             overlay_rect: None,
@@ -1426,7 +1432,7 @@ impl App {
                 }
                 // OSC 52: what the program copied, on this machine's clipboard.
                 if let Some(text) = view.screen.take_clipboard() {
-                    crate::keys::copy(&text);
+                    crate::keys::copy_with(&text, self.copy_to_clipboard);
                 }
                 true
             }
