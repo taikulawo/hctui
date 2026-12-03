@@ -3,6 +3,22 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - FEATURES says where a stale "working" comes from
+
+- Commit: `483fc03` (`docs: note nested working rows and that status is the core's last report`)
+- Changed: `docs/FEATURES.md` 4.1 no longer claims the spaces section "holds
+  only space rows"; it now describes the working-tab rows nested under each
+  space (`src/agents.rs`'s `space_active`, added in `cee84ff`) and says those
+  agents also show in the panel's `Working` section. 4.3 gains a line saying
+  status is the core's last OSC 7501 report and is never guessed: a program
+  that stops reporting keeps its last word, so a Claude Code session whose
+  tool call never returns stays `working` in both places; `herdr.seen`/`turn`
+  only choose between `done` and `idle` and do not clear a stale `working`.
+  No code change — this documents what `hc get` showed for `t1c`
+  (`status_ms` frozen at 14:39:25, `turn == seen == 3`).
+- Verified: `docs/FEATURES.md` only; no build or test needed.
+- Revert: `git revert 483fc03`
+
 ## 2026-12-03 - the throwaway render probe leaves `examples/`
 
 - Commit: `cdbb227` (`chore: remove the throwaway render probe from examples`)
