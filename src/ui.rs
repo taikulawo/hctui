@@ -3467,28 +3467,70 @@ mod tests {
             ]
         );
 
-        // 3. Clicking sp1's fold chevron folds its 2 working tab rows and reclaims vertical rows.
+        // 3. Clicking anywhere on the sp1 space row (not just the right chevron) folds and unfolds its working tabs.
         let agents_y_before = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).unwrap().1.y;
-        let fold_sp1 = app.hits.iter().find(|(h, _)| *h == Hit::FoldSpace("sp1".into())).unwrap().1;
+        let sp1_row = app.hits.iter().find(|(h, _)| *h == Hit::Space("sp1".into())).unwrap().1;
         app.mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: fold_sp1.x,
-            row: fold_sp1.y,
+            column: sp1_row.x + 4,
+            row: sp1_row.y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         });
-        assert!(app.folded_spaces.contains("sp1"));
+        assert!(app.folded_spaces.contains("sp1"), "clicking space row folds its working tabs");
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let agents_y_after = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).unwrap().1.y;
         assert_eq!(agents_y_before - agents_y_after, 2, "folding 2 working tab rows moves Agents up by 2 rows");
         assert!(!app.hits.iter().any(|(h, _)| *h == Hit::SpaceTab("tb3".into())));
 
-        // 4. Spacebar in Focus::Sidebar unfolds sp1 back.
+        // Clicking the space row again unfolds it back.
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: sp1_row.x + 4,
+            row: sp1_row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(!app.folded_spaces.contains("sp1"), "clicking space row again unfolds it");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.hits.iter().any(|(h, _)| *h == Hit::SpaceTab("tb3".into())));
+
+        // Clicking the right fold chevron on sp2 folds sp2 WITHOUT switching active space away from sp1.
+        let fold_sp2 = app.hits.iter().find(|(h, _)| *h == Hit::FoldSpace("sp2".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: fold_sp2.x,
+            row: fold_sp2.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.folded_spaces.contains("sp2"));
+        assert_eq!(app.ws.active.as_deref(), Some("sp1"), "clicking chevron keeps active space unchanged");
+        app.folded_spaces.remove("sp2");
+
+        // 4. Spacebar in Focus::Sidebar also folds and unfolds sp1.
         app.focus = Focus::Sidebar;
         app.sidebar_cursor = Some(Hit::Space("sp1".into()));
+        app.key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(' '), crossterm::event::KeyModifiers::NONE), None);
+        assert!(app.folded_spaces.contains("sp1"));
         app.key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(' '), crossterm::event::KeyModifiers::NONE), None);
         assert!(!app.folded_spaces.contains("sp1"));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         assert!(app.hits.iter().any(|(h, _)| *h == Hit::SpaceTab("tb3".into())));
+
+        // Clicking a quiet space (no working tabs) switches to it without marking it folded.
+        let quiet = crate::workspace::Space::new("sp-quiet", "docs", "/code/docs", None, make_tab("tb-q", "", "t-sh"));
+        app.ws.add_space(quiet);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let quiet_row = app.hits.iter().find(|(h, _)| *h == Hit::Space("sp-quiet".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: quiet_row.x + 4,
+            row: quiet_row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.ws.active.as_deref(), Some("sp-quiet"));
+        assert!(!app.folded_spaces.contains("sp-quiet"), "quiet space is not spuriously marked folded");
+        app.ws.spaces.pop();
+        app.ws.active = Some("sp1".into());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
         // Clicking a working terminal tab row focuses it and switches to that tab.
         let cmd_rect = app.hits.iter().find(|(h, _)| *h == Hit::SpaceTab("tb3".into())).unwrap().1;
