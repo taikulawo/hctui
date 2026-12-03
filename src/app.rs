@@ -59,9 +59,7 @@ pub enum Hit {
     /// The vertical divider between the sidebar and the main area: dragging it
     /// resizes the sidebar.
     SidebarDivider,
-    /// The `+ New space` row under the spaces.
-    NewSpace,
-    /// A machine's `+`: a new space there.
+    /// A machine's `+` button or empty-group `+ New space there` row.
     NewSpaceOn(Option<String>),
     /// `+ Add machine` in the settings sheet's machines section.
     AddMachine,

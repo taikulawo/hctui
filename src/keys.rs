@@ -792,10 +792,6 @@ impl App {
                 Hit::MachineHeader(machine) => {
                     self.toggle_machine(machine);
                 }
-                Hit::NewSpace => {
-                    self.focus = Focus::Pane;
-                    self.run_action(Action::new("space.new"));
-                }
                 Hit::NewSpaceOn(machine) => {
                     self.focus = Focus::Pane;
                     self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
@@ -1045,10 +1041,10 @@ impl App {
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
                 let space_hover = (matches!(
                     hit,
-                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpace)
+                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpaceOn(_))
                 ) || matches!(
                     prev_hit,
-                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpace)
+                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpaceOn(_))
                 )) && hit != prev_hit;
                 let dismiss_hover =
                     matches!(hit, Some(Hit::DismissRecent(_))) != matches!(prev_hit, Some(Hit::DismissRecent(_)));
@@ -1435,10 +1431,6 @@ impl App {
             Some(Hit::FoldSpace(id)) => self.toggle_folded_space(&id),
             Some(Hit::SpaceTab(tab_id)) => {
                 self.switch_space_tab(&tab_id);
-                true
-            }
-            Some(Hit::NewSpace) => {
-                self.run_action(Action::new("space.new"));
                 true
             }
             Some(Hit::AddMachine) => {

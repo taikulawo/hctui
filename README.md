@@ -13,7 +13,6 @@ live terminal.
  H repo /data00/co…   │                       │
  ✦ 1 agent      ◐ now │                       │
  ▸ 2 build      ○ now │                       │
- + New space          │                       │
                       │                       │
  ◦ hctui ? help …     │                                       quit ^Q
 ```
@@ -98,8 +97,8 @@ hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
   swapped by dragging a pane's header, renamed from its menu.
 - **Tabs** are work in a space: new (⇧^T), closed (⇧^W), renamed (F2),
   moved, or settled (put away, still running).
-- **Spaces** are made with ⇧^N or `+ New space`, on this computer or on a
-  machine's `+`; closed, renamed, or moved from the command palette.
+- **Spaces** are made with ⇧^N, a machine's `+`, or `+ New space there` on an
+  empty machine; closed, renamed, or moved from the command palette.
 - **Machines** are the computers the core reaches (`hc machine add`); spaces
   are grouped under each, and a terminal there is `vps/t7`. A machine's header
   right-clicks to connect now, open a local `mosh` terminal (`machine.mosh`),
@@ -161,8 +160,8 @@ them. Everything is rebindable in `~/.config/hctui/keys.json` (sections
 
 ## Mouse
 
-- Click a space, an agent or a tab to open it; click `+ New space` or a
-  machine's `+`.
+- Click a space, an agent or a tab to open it; click a machine's `+` or
+  `+ New space there`.
 - Click a pane to focus it; drag to select text (copied on release). Drag a
   divider to resize two panes; drag a pane's header onto another to swap them.
 - The pane header's buttons split, zoom and close it. `Files` and `Diff` on

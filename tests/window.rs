@@ -26,7 +26,10 @@ fn the_sidebar_lists_each_space_under_its_computer() {
     let screen = window.screen();
     assert!(screen.contains("This computer"), "the sidebar groups by machine");
     assert!(screen.contains("agents"), "the band counts the agents: {screen}");
-    assert!(screen.contains("+ New space"));
+    assert!(
+        window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewSpaceOn(None)),
+        "This computer offers `+` to add a space there"
+    );
     assert!(!screen.contains("+ Add machine"), "sidebar footer no longer shows Add machine: {screen}");
     assert!(!screen.contains("Settings"), "sidebar footer no longer shows Settings: {screen}");
 }
@@ -184,16 +187,16 @@ fn the_new_space_dialog_refuses_a_folder_that_isnt_there() {
     session.run_showing(&["--name", "first", "sh", "-c", &marker("first screen")], "first screen");
     let mut window = Window::open(&session);
     window.until("the space to appear", |w| w.screen().contains("first screen"));
-    // The sidebar's `+ New space`, as a person clicks it.
+    // This computer's `+` button on its header, as a person clicks it.
     let plus = window
         .app
         .hits
         .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::NewSpace)
+        .find(|(h, _)| *h == hctui::app::Hit::NewSpaceOn(None))
         .map(|(_, r)| *r)
-        .expect("+ New space is drawn");
-    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x + 1, plus.y);
-    window.mouse(MouseEventKind::Up(MouseButton::Left), plus.x + 1, plus.y);
+        .expect("This computer `+` is drawn");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
+    window.mouse(MouseEventKind::Up(MouseButton::Left), plus.x, plus.y);
     assert!(window.app.prompt.is_some(), "the folder dialog is open");
     // A folder that isn't there: said in the dialog, and nothing started.
     // The field starts with the folder on screen picked out, so typing
@@ -981,7 +984,7 @@ fn every_main_click_target_is_drawn() {
         "NewTab",
         "Space(",
         "MachineHeader(",
-        "NewSpace",
+        "NewSpaceOn(",
         "Help",
         "Quit",
         "SidebarDivider",
