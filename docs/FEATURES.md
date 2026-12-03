@@ -202,9 +202,12 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   as a title band (`▤ Herdr`, then the agent count and `^P ^B`); the rail
   (narrow) mode is **desktop** look.
 - The sidebar is two stacked sections, as the app draws it: **spaces** on
-  top, the **agents** panel under them, split by a hairline. The spaces
-  section holds only space rows; its agents are the panel's, not rows under
-  it. `^B` walks the spaces; `→` steps into the agents panel, `←` back.
+  top, the **agents** panel under them, split by a hairline. A space row is
+  followed by one row per tab in that space whose agent is working (folded
+  with `▸n`); those agents also appear in the panel's `Working` section, so
+  the same status is drawn in both places — **done** (`src/agents.rs`
+  `space_active`). `^B` walks the spaces; `→` steps into the agents panel,
+  `←` back.
 - Footer: Settings, Add machine, update dot — moved to the window's context
   menu (`Settings`, `Add machine`) to keep the sidebar focused on spaces and
   agents; the update dot is **desktop**.
@@ -240,6 +243,13 @@ live agent the core reports, whether or not a space holds its pane.
   (image assets); a glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
+- Status is the core's, never guessed: it is what the program last reported
+  over OSC 7501 (`terminal.get`'s `status.state`), and hctui does not read it
+  off the screen. A program that stops reporting keeps its last word — a
+  Claude Code session whose tool call never returns stays `working` in the
+  core and in both places this window draws it. `herdr.seen`/`turn` only
+  decide whether a finished turn reads `done` or `idle`; they do not clear a
+  stale `working` (see 4.1's nested rows for why it shows twice).
 - Sections by what the agent needs: Needs you, Done, Recently, Working, Idle;
   pinned agents first. The band at the top counts the agents and how many need
   you.
