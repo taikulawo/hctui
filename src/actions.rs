@@ -909,9 +909,9 @@ impl App {
             "machine.connect" => {
                 let machine = action.str("machine").ok_or("machine.connect needs a machine")?.to_string();
                 let tag = self.core().new_tag();
-                // A newly connected machine brings terminals and documents: one
-                // `terminal.list` refresh replaces the old 3s poll.
-                self.pending.insert(tag, Pending::List);
+                // The answer is the machine's line now; its terminals and
+                // document are read after it, so a dial that failed says why.
+                self.pending.insert(tag, Pending::Connect { machine: machine.clone() });
                 self.core().call(tag, "machine.connect", json!({"machine": machine}));
                 Ok(true)
             }
