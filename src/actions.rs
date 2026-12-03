@@ -1386,7 +1386,10 @@ impl App {
         if let Some(machine) = &machine {
             params["on"] = json!(machine);
         }
-        let tag = self.core().new_tag();
+        let Some(core) = self.core.as_ref() else {
+            return Err("not connected to core".into());
+        };
+        let tag = core.new_tag();
         self.pending.insert(tag, Pending::Run { place });
         self.core().call(tag, "terminal.run", params);
         Ok(true)
@@ -1867,14 +1870,30 @@ impl App {
     /// Opens a dialog for an answer, remembering what to do with it.
     pub(crate) fn ask(&mut self, kind: Ask, action: Action) {
         let (title, text, hint) = match &kind {
-            Ask::NewSpace(Some(machine)) => (
-                "New space".to_string(),
-                String::new(),
-                format!("The folder it starts in on {machine}, or empty for that machine's home"),
-            ),
+            Ask::NewSpace(Some(machine)) => {
+                let here = self
+                    .space()
+                    .filter(|s| s.machine.as_deref() == Some(machine.as_str()))
+                    .map(|s| s.folder.clone())
+                    .unwrap_or_default();
+                (
+                    format!("New space on {machine}"),
+                    here,
+                    format!("The folder it starts in on {machine}, or empty for that machine's home"),
+                )
+            }
             Ask::NewSpace(None) => {
-                let here = self.space().map(|s| s.folder.clone()).unwrap_or_default();
-                ("New space".to_string(), here, "The folder it starts in".to_string())
+                let here = self
+                    .space()
+                    .filter(|s| s.machine.is_none())
+                    .or_else(|| self.ws.spaces.iter().find(|s| s.machine.is_none()))
+                    .map(|s| s.folder.clone())
+                    .unwrap_or_default();
+                (
+                    "New space".to_string(),
+                    here,
+                    "The folder it starts in on this computer, or empty for home".to_string(),
+                )
             }
             Ask::NewTab => {
                 let space = self.space().map(|s| s.label()).unwrap_or_default();
@@ -1941,12 +1960,18 @@ impl App {
         let line = prompt.text.trim().to_string();
         let result = match &prompt.kind {
             Ask::NewSpace(machine) => {
-                let folder = match folder_here(&line) {
-                    Ok(folder) => folder,
-                    Err(why) => {
-                        self.prompt = Some(Prompt { error: Some(why), select_all: true, ..prompt });
-                        return true;
-                    }
+                let folder = match machine {
+                    None => match folder_here(&line) {
+                        Ok(folder) => folder,
+                        Err(why) => {
+                            self.prompt = Some(Prompt { error: Some(why), select_all: true, ..prompt });
+                            return true;
+                        }
+                    },
+                    // Remote folder paths live on that machine, not here: do not
+                    // validate against local fs or expand local $HOME. Empty lets
+                    // that machine's core start in its home directory.
+                    Some(_) => line.clone(),
                 };
                 let place = Place::NewSpace {
                     name: String::new(),
@@ -2567,5 +2592,20 @@ mod tests {
         app.ssh_config = Some(ssh_dir.join("config"));
         assert_eq!(app.ssh_hosts(), ["mainbox", "alpha", "beta"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_new_space_prompt_skips_local_folder_check() {
+        let mut app = App::new();
+        app.run_action(Action::new("space.new").with("machine", "devbox"));
+        let prompt = app.prompt.as_mut().expect("remote New space prompt");
+        assert_eq!(prompt.kind, Ask::NewSpace(Some("devbox".into())));
+        prompt.text = "/only/exists/on/devbox".into();
+        app.submit_prompt();
+        // Must not fail with local `no folder /only/exists/on/devbox` — it reaches spawn_terminal.
+        assert_eq!(
+            app.prompt.as_ref().and_then(|p| p.error.as_deref()),
+            Some("not connected to core")
+        );
     }
 }

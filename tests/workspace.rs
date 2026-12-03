@@ -265,7 +265,7 @@ fn the_sidebar_hides_and_shows_with_the_shared_chord() {
     window.until("the space", |w| w.screen().contains("This computer"));
     chord(&mut window, 'b', SHIFT_CTRL);
     assert!(!window.app.sidebar_open, "the sidebar is hidden");
-    assert!(!window.screen().contains("+ New space"), "and not drawn");
+    assert!(!window.screen().contains("▤ Herdr"), "and not drawn");
     chord(&mut window, 'b', SHIFT_CTRL);
     assert!(window.app.sidebar_open, "and back");
 }

@@ -165,7 +165,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
 | gesture | app | this window |
 |---------|-----|-------------|
 | click space / agent / tab | open it | **done** |
-| click `+ New space`, a machine's `+`; context menu `Add machine` | new space / machine | **done** |
+| click a machine's `+` or `+ New space there`; context menu `Add machine` | new space / machine | **done** |
 | click a pane | focus | **done** |
 | drag over a pane | select text, copy on release | **done** |
 | drag a divider | resize | **done** |
@@ -222,7 +222,7 @@ strings, the `name:first-arg` shorthand and object bindings; `<mod>.<command>`
   `needs_login` shows the exact `hc machine login` with a Copy button; a
   machine whose programs stop at logout warns; a machine that is down
   offers `↻` to reconnect. **done**.
-- Empty state: `+ New space` under the last space — **done**.
+- Empty state: `+ New space there` under each empty machine (matching `herdr-app`) — **done**.
 - Drag to reorder — **done**.
 - Space status shows only when something needs you (● blocked/done) —
   **done** (a dot at the row's right).

@@ -303,19 +303,51 @@ fn draw_spaces(
             break;
         }
         let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
-        y = draw_machine(&mut buffer, app, t, band, y, machine.as_deref(), folded, &mut local);
+        y = draw_machine(&mut buffer, app, t, band, y, machine.as_deref(), folded, hover_local, &mut local);
         nav_rows.push(Hit::MachineHeader(machine.clone()));
         if folded {
             continue;
         }
         // A machine that needs a login says how, under its header.
+        let needs_login = machine
+            .as_deref()
+            .is_some_and(|name| app.model.machines.get(name).is_some_and(|m| m.state == "needs_login"));
         if let Some(name) = machine.as_deref()
-            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
+            && needs_login
         {
             y = draw_login_hint(&mut buffer, app, t, band, y, name, &mut local);
         }
         let spaces: Vec<usize> =
             app.ws.spaces.iter().enumerate().filter(|(_, s)| s.machine == machine).map(|(i, _)| i).collect();
+        if spaces.is_empty() {
+            if !needs_login && y < band.bottom() {
+                let hit = Hit::NewSpaceOn(machine.clone());
+                let row = Rect { x: band.x, y, width: band.width, height: 1 };
+                let picked = app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&hit);
+                let hovered = hover_local.is_some_and(|(_, hy)| hy == y);
+                let bg = if picked {
+                    t.selected
+                } else if hovered {
+                    t.hover
+                } else {
+                    t.chrome
+                };
+                if bg != t.chrome {
+                    buffer.set_style(row, Style::default().bg(bg));
+                }
+                local.push((hit.clone(), row));
+                nav_rows.push(hit);
+                let fg = if picked || hovered { t.foreground } else { t.dim };
+                buffer.set_string(
+                    band.x + 1,
+                    y,
+                    truncate("+ New space there", band.width.saturating_sub(2) as usize),
+                    Style::default().fg(fg).bg(bg),
+                );
+                y += 1;
+            }
+            continue;
+        }
         for i in spaces {
             if y >= band.bottom() {
                 break;
@@ -334,29 +366,6 @@ fn draw_spaces(
                 &mut nav_rows,
             );
         }
-    }
-    if app.ws.spaces.is_empty() && y < band.bottom() {
-        buffer.set_string(band.x + 1, y, "no spaces yet", Style::default().fg(t.dim).bg(t.chrome));
-        y += 1;
-    }
-    // Under the last space: a space here.
-    if y < band.bottom() {
-        let row = Rect { x: band.x, y, width: band.width, height: 1 };
-        let picked = app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&Hit::NewSpace);
-        let hovered = hover_local.is_some_and(|(_, hy)| hy == y);
-        let bg = if picked {
-            t.selected
-        } else if hovered {
-            t.hover
-        } else {
-            t.chrome
-        };
-        if bg != t.chrome {
-            buffer.set_style(row, Style::default().bg(bg));
-        }
-        local.push((Hit::NewSpace, row));
-        nav_rows.push(Hit::NewSpace);
-        buffer.set_string(band.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(bg));
     }
     // Copy the visible rows, and the hits on them, into the window.
     for dy in 0..visible {
@@ -691,7 +700,7 @@ fn space_lines(list: &crate::agents::List, space: &crate::workspace::Space) -> u
 
 /// How many rows the machines/spaces section takes when every row fits without
 /// scrolling (machine headers, login hints, spaces + their nested working tabs,
-/// empty notice, and `+ New space`).
+/// and `+ New space there` on empty machines).
 fn spaces_rows(app: &App, list: &crate::agents::List) -> u16 {
     let mut rows = 0u16;
     for machine in machine_order(app) {
@@ -700,19 +709,22 @@ fn spaces_rows(app: &App, list: &crate::agents::List) -> u16 {
         if folded {
             continue;
         }
-        if let Some(name) = machine.as_deref()
-            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
-        {
+        let needs_login = machine
+            .as_deref()
+            .is_some_and(|name| app.model.machines.get(name).is_some_and(|m| m.state == "needs_login"));
+        if needs_login {
             rows = rows.saturating_add(1);
         }
+        let mut any = false;
         for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
+            any = true;
             rows = rows.saturating_add(space_lines(list, space));
         }
+        if !any && !needs_login {
+            rows = rows.saturating_add(1);
+        }
     }
-    if app.ws.spaces.is_empty() {
-        rows = rows.saturating_add(1);
-    }
-    rows.saturating_add(1)
+    rows
 }
 
 /// The scroll (in rows) for the spaces section: follows the keyboard cursor
@@ -740,12 +752,15 @@ fn follow_spaces_scroll(app: &App, list: &crate::agents::List, visible: u16, tot
         if folded {
             continue;
         }
-        if let Some(name) = machine.as_deref()
-            && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
-        {
+        let needs_login = machine
+            .as_deref()
+            .is_some_and(|name| app.model.machines.get(name).is_some_and(|m| m.state == "needs_login"));
+        if needs_login {
             row = row.saturating_add(1);
         }
+        let mut any = false;
         for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
+            any = true;
             let is_active = app.ws.active.as_deref() == Some(space.id.as_str());
             let lines = space_lines(list, space);
             if app.focus == Focus::Sidebar
@@ -771,12 +786,12 @@ fn follow_spaces_scroll(app: &App, list: &crate::agents::List, visible: u16, tot
             }
             row = row.saturating_add(lines);
         }
-    }
-    if app.ws.spaces.is_empty() {
-        row = row.saturating_add(1);
-    }
-    if app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&Hit::NewSpace) {
-        cursor_row = Some(row);
+        if !any && !needs_login {
+            if app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&Hit::NewSpaceOn(machine.clone())) {
+                cursor_row = Some(row);
+            }
+            row = row.saturating_add(1);
+        }
     }
 
     let target = if app.focus == Focus::Sidebar {
@@ -830,15 +845,27 @@ fn draw_machine(
     y: u16,
     machine: Option<&str>,
     folded: bool,
+    hover_local: Option<(u16, u16)>,
     hits: &mut Vec<(Hit, Rect)>,
 ) -> u16 {
+    let row = Rect { x: area.x, y, width: area.width, height: 1 };
+    let picked = app.focus == Focus::Sidebar
+        && app.sidebar_cursor.as_ref() == Some(&Hit::MachineHeader(machine.map(Into::into)));
+    let row_bg = if picked { t.selected } else { t.chrome };
+    if row_bg != t.chrome {
+        f.set_style(row, Style::default().bg(row_bg));
+    }
+    // Register the whole-row fold hit first so inline controls (`+`, `↻`, `⚠`)
+    // pushed after it win reverse hit-testing in `App::at_ref`.
+    hits.push((Hit::MachineHeader(machine.map(Into::into)), row));
+
     let name_room = (area.width as usize).saturating_sub(6);
     let (icon, name) = match machine {
         None => ("▤", truncate("This computer", name_room)),
         Some(name) => ("⛁", truncate(name, (area.width as usize).saturating_sub(16).max(8).min(name_room))),
     };
-    f.set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(t.chrome));
-    f.set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(t.chrome));
+    f.set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(row_bg));
+    f.set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(row_bg));
     let x = area.x + 4 + name.width() as u16;
     let record = machine.and_then(|m| app.model.machines.get(m));
     let (dot, note) = match record {
@@ -850,11 +877,11 @@ fn draw_machine(
         Some(m) => (t.blocked, m.note()),
     };
     if x < area.right() {
-        f.set_string(x, y, "●", Style::default().fg(dot).bg(t.chrome));
+        f.set_string(x, y, "●", Style::default().fg(dot).bg(row_bg));
     }
     let mut end = x + 2;
     if !note.is_empty() && (x + 2 + note.len() as u16) < area.right().saturating_sub(12) {
-        f.set_string(x + 2, y, note, Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(x + 2, y, note, Style::default().fg(t.dim).bg(row_bg));
         end = x + 2 + note.width() as u16;
     }
     // A machine whose programs stop when the person disconnects warns, and the
@@ -863,19 +890,27 @@ fn draw_machine(
         && m.keeps_running_after_logout == Some(false)
         && end + 3 < area.right().saturating_sub(12)
     {
-        f.set_string(end + 1, y, "⚠", Style::default().fg(t.blocked).bg(t.chrome));
+        f.set_string(end + 1, y, "⚠", Style::default().fg(t.blocked).bg(row_bg));
         hits.push((Hit::MachineLogout(name.to_string()), Rect { x: end + 1, y, width: 1, height: 1 }));
         end += 2;
     }
     // A folded group says so; a machine's `+` makes a space there.
     if folded && x + 1 < area.right() {
-        f.set_string(x + 1, y, "▸", Style::default().fg(t.dim).bg(t.chrome));
+        f.set_string(x + 1, y, "▸", Style::default().fg(t.dim).bg(row_bg));
     }
     let label = "+";
     let at = area.right().saturating_sub(2);
     if at > end + 1 {
-        f.set_string(at, y, label, Style::default().fg(t.dim).bg(t.chrome));
-        hits.push((Hit::NewSpaceOn(machine.map(Into::into)), Rect { x: at, y, width: 2, height: 1 }));
+        let plus_rect = Rect { x: at, y, width: 2, height: 1 };
+        let plus_hovered = hover_local.is_some_and(|(hx, hy)| plus_rect.contains((hx, hy).into()));
+        let style = if plus_hovered {
+            Style::default().fg(t.foreground).bg(t.hover)
+        } else {
+            Style::default().fg(t.dim).bg(row_bg)
+        };
+        f.set_style(plus_rect, style);
+        f.set_string(at, y, label, style);
+        hits.push((Hit::NewSpaceOn(machine.map(Into::into)), plus_rect));
     }
     // A machine whose line is down offers to dial again, as the app's header
     // does; the click is `machine.connect`.
@@ -884,10 +919,9 @@ fn draw_machine(
         && at > end + 5
     {
         let reconnect = Rect { x: at.saturating_sub(4), y, width: 3, height: 1 };
-        f.set_string(reconnect.x, y, "↻", Style::default().fg(t.accent).bg(t.chrome));
+        f.set_string(reconnect.x, y, "↻", Style::default().fg(t.accent).bg(row_bg));
         hits.push((Hit::MachineConnect(name.to_string()), reconnect));
     }
-    hits.push((Hit::MachineHeader(machine.map(Into::into)), Rect { x: area.x, y, width: area.width, height: 1 }));
     y + 1
 }
 
@@ -3257,20 +3291,18 @@ mod tests {
 
         let render_positions = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
             terminal.draw(|f| draw(f, app)).unwrap();
-            let new_space_y = app.hits.iter().find(|(h, _)| *h == Hit::NewSpace).map(|(_, r)| r.y);
             let agents_y = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).map(|(_, r)| r.y);
             let drawn_agents = app.hits.iter().filter(|(h, _)| matches!(h, Hit::AgentRow(_))).count();
-            (new_space_y, agents_y, drawn_agents)
+            (agents_y, drawn_agents)
         };
 
-        // 1 machine ("This computer") + 1 space + "+ New space" = rows 2, 3, 4;
-        // divider at row 5, Agents header at row 6, all 18 agents fit.
-        let (ns1, ag1, count1) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ns1, Some(4));
-        assert_eq!(ag1, Some(6), "agents panel should start right under the divider below `+ New space`");
+        // 1 machine ("This computer") + 1 space = rows 2, 3;
+        // divider at row 4, Agents header at row 5, all 18 agents fit.
+        let (ag1, count1) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ag1, Some(5), "agents panel should start right under the divider below the last space");
         assert_eq!(count1, 18, "all 18 agents should fit with reclaimed space");
 
-        // Adding a machine shifts Agents down by 1 row.
+        // Adding an empty connected machine adds 2 rows (machine header + "+ New space there").
         app.model.machines.insert(
             "vps".into(),
             crate::model::Machine {
@@ -3285,12 +3317,11 @@ mod tests {
                 why: None,
             },
         );
-        let (ns2, ag2, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ns2, Some(5));
-        assert_eq!(ag2, Some(7), "adding a machine should move Agents down by 1 row");
+        let (ag2, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ag2, Some(7), "adding an empty machine shifts Agents down by 2 rows (header + New space there)");
 
-        // Adding a space on that machine and a machine needing login shifts Agents down by 3 more rows
-        // (1 space + 1 machine header + 1 login hint).
+        // Adding a space on "vps" replaces its "+ New space there" row (+0 net rows),
+        // and adding a machine needing login adds 2 rows (header + login hint).
         app.ws.add_space(make_space("s2", "remote", Some("vps")));
         app.model.machines.insert(
             "box".into(),
@@ -3306,15 +3337,13 @@ mod tests {
                 why: None,
             },
         );
-        let (ns3, ag3, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ns3, Some(8));
-        assert_eq!(ag3, Some(10), "adding a space and a needs_login machine shifts Agents down by 3 rows");
+        let (ag3, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ag3, Some(9), "replacing empty row with a space and adding needs_login machine shifts Agents down by 2 rows");
 
         // Folding "box" hides its login hint and moves Agents back up by 1 row.
         app.folded.insert("box".into());
-        let (ns4, ag4, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ns4, Some(7));
-        assert_eq!(ag4, Some(9), "folding a machine reclaims its rows for Agents");
+        let (ag4, _) = render_positions(&mut terminal, &mut app);
+        assert_eq!(ag4, Some(8), "folding a machine reclaims its rows for Agents");
 
         // Many spaces cap the top section at ~60% of the sidebar when both sections
         // overflow so Agents retains its ~40% floor.
@@ -3322,7 +3351,7 @@ mod tests {
         for i in 0..20 {
             app.ws.add_space(make_space(&format!("extra{i}"), &format!("extra{i}"), None));
         }
-        let (_, ag5, count5) = render_positions(&mut terminal, &mut app);
+        let (ag5, count5) = render_positions(&mut terminal, &mut app);
         // Window height 34 -> 33 above status -> 31 visible rows -> agents floor = 12 -> max spaces = 19 -> divider at 21 -> Agents at 22.
         assert_eq!(ag5, Some(22), "spaces section caps at ~60% of the sidebar when both overflow");
         assert!(count5 >= 9, "agents panel retains its ~40% floor when spaces overflow: {count5}");
@@ -3449,7 +3478,6 @@ mod tests {
                 Hit::SpaceTab("tb3".into()),
                 Hit::Space("sp2".into()),
                 Hit::SpaceTab("tb6".into()),
-                Hit::NewSpace,
             ]
         );
         // 2. Agents panel keeps Needs you, Done, Recently, Idle (no in-space Working).
@@ -3558,7 +3586,7 @@ mod tests {
         let short_backend = ratatui::backend::TestBackend::new(100, 12);
         let mut short_term = ratatui::Terminal::new(short_backend).unwrap();
         app.focus = Focus::Sidebar;
-        app.sidebar_cursor = Some(Hit::NewSpace);
+        app.sidebar_cursor = Some(Hit::SpaceTab("tb6".into()));
         app.sidebar_scroll_follow = true;
         short_term.draw(|f| draw(f, &mut app)).unwrap();
         assert!(app.sidebar_scroll > 0, "keyboard cursor at bottom scrolls spaces viewport");
@@ -3572,5 +3600,115 @@ mod tests {
                 assert_ne!(buf[(x, y)].bg, Color::Reset, "unpainted cell at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn empty_machine_shows_new_space_there_and_machine_plus_targets_its_own_machine() {
+        let mut app = App::new();
+        app.model.machines.insert(
+            "devbox".into(),
+            crate::model::Machine {
+                name: "devbox".into(),
+                state: "connected".into(),
+                host: "devbox.lan".into(),
+                version: String::new(),
+                target: "devbox".into(),
+                via: false,
+                temporary: false,
+                keeps_running_after_logout: None,
+                why: None,
+            },
+        );
+        let tab = crate::workspace::Tab::new(
+            "tb1",
+            "",
+            crate::layout::Pane { id: "p1".into(), terminal: "devbox/t1".into(), size: Default::default(), name: String::new() },
+        );
+        app.ws.add_space(crate::workspace::Space::new(
+            "devbox/sp1",
+            "gateway",
+            "/data00/codes/gateway",
+            Some("devbox".into()),
+            tab,
+        ));
+        app.ws.active = Some("devbox/sp1".into());
+
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // 1. This computer has 0 spaces while devbox has 1 space: "+ New space there" appears under This computer.
+        let screen: String = (0..10u16)
+            .map(|y| (0..app.sidebar_width).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("+ New space there"), "empty machine renders + New space there:\n{screen}");
+        assert_eq!(
+            app.sidebar_rows,
+            vec![
+                Hit::MachineHeader(None),
+                Hit::NewSpaceOn(None),
+                Hit::MachineHeader(Some("devbox".into())),
+                Hit::Space("devbox/sp1".into()),
+            ]
+        );
+
+        // 2. Clicking `+` on This computer's header hits NewSpaceOn(None) (not MachineHeader)
+        //    and opens the local New space dialog WITHOUT prefilling devbox's remote path.
+        let local_header_y = app.hits.iter().find(|(h, _)| *h == Hit::MachineHeader(None)).unwrap().1.y;
+        let local_plus = app
+            .hits
+            .iter()
+            .find(|(h, r)| *h == Hit::NewSpaceOn(None) && r.y == local_header_y)
+            .map(|(_, r)| *r)
+            .expect("This computer header `+` hit");
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: local_plus.x,
+            row: local_plus.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(!app.folded.contains(""), "clicking + must not fold This computer");
+        let prompt = app.prompt.as_ref().expect("New space prompt opened for This computer");
+        assert_eq!(prompt.kind, Ask::NewSpace(None));
+        assert_eq!(prompt.text, "", "This computer dialog must not prefill remote devbox path");
+        app.prompt = None;
+
+        // 3. Clicking `+ New space there` under This computer also opens local New space without devbox path.
+        let empty_row = app
+            .hits
+            .iter()
+            .find(|(h, r)| *h == Hit::NewSpaceOn(None) && r.y == local_header_y + 1)
+            .map(|(_, r)| *r)
+            .expect("+ New space there row hit");
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: empty_row.x + 2,
+            row: empty_row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        let prompt = app.prompt.as_ref().expect("New space prompt opened from + New space there");
+        assert_eq!(prompt.kind, Ask::NewSpace(None));
+        assert_eq!(prompt.text, "", "empty local machine must not inherit devbox path");
+        app.prompt = None;
+
+        // 4. Clicking `+` on devbox's header hits NewSpaceOn(Some("devbox")) and prefills devbox's active folder.
+        let devbox_header_y = app.hits.iter().find(|(h, _)| *h == Hit::MachineHeader(Some("devbox".into()))).unwrap().1.y;
+        let devbox_plus = app
+            .hits
+            .iter()
+            .find(|(h, r)| *h == Hit::NewSpaceOn(Some("devbox".into())) && r.y == devbox_header_y)
+            .map(|(_, r)| *r)
+            .expect("devbox header `+` hit");
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: devbox_plus.x,
+            row: devbox_plus.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        let prompt = app.prompt.as_ref().expect("New space prompt opened for devbox");
+        assert_eq!(prompt.kind, Ask::NewSpace(Some("devbox".into())));
+        assert_eq!(prompt.title, "New space on devbox");
+        assert_eq!(prompt.text, "/data00/codes/gateway");
     }
 }
