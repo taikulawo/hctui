@@ -195,7 +195,7 @@ impl Terminal {
     fn end_stale_sync(&mut self) {
         let now = std::time::Instant::now();
         for _ in 0..8 {
-            if !self.parser.sync_timeout().sync_timeout().is_some_and(|at| at <= now) {
+            if self.parser.sync_timeout().sync_timeout().is_none_or(|at| at > now) {
                 return;
             }
             self.parser.stop_sync(&mut self.term);

@@ -137,7 +137,8 @@ fn follow_range(current: u16, target_start: u16, target_len: u16, visible: u16, 
 
 /// The sidebar: a title band, then two stacked sections — spaces (with each
 /// space's active working agents and terminals nested directly underneath) and
-/// the agents panel (Done, Recently, Idle) under a hairline divider.
+/// the agents panel (Pinned, Needs you, Done, Working, Recently, Idle) under a
+/// hairline divider.
 fn draw_sidebar(
     f: &mut Frame,
     app: &mut App,
@@ -400,9 +401,9 @@ fn draw_spaces(
     app.sidebar_rows = nav_rows;
 }
 
-/// The agents panel: Done, Recently, and Idle agents (plus Pinned and any loose
-/// active agents that belong to no space), grouped by priority or by space,
-/// with smooth scrolling when the list overflows its section.
+/// The agents panel: Pinned, Needs you, Done, Working, Recently and Idle agents,
+/// grouped by priority or by space, with smooth scrolling when the list
+/// overflows its section.
 fn draw_agents_panel(
     f: &mut Frame,
     app: &mut App,
@@ -457,19 +458,6 @@ fn draw_agents_panel(
                 body.x + 1,
                 body.y,
                 truncate("no agent status yet", body.width.saturating_sub(2) as usize),
-                Style::default().fg(t.dim).bg(t.chrome),
-            );
-        }
-        app.agents_rows.clear();
-        app.agents_scroll = 0;
-        return;
-    }
-    if list.lines.is_empty() {
-        if body.height > 0 {
-            f.buffer_mut().set_string(
-                body.x + 1,
-                body.y,
-                truncate("all agents working above", body.width.saturating_sub(2) as usize),
                 Style::default().fg(t.dim).bg(t.chrome),
             );
         }
@@ -3956,7 +3944,8 @@ mod tests {
                 Hit::SpaceTab("tb6".into()),
             ]
         );
-        // 2. Agents panel keeps Needs you, Done, Recently, Idle (no in-space Working).
+        // 2. Agents panel lists Needs you, Done, Working, Recently, Idle: the
+        //    working agents also show here even though their tabs nest under spaces.
         assert_eq!(
             app.agents_rows,
             vec![
@@ -3964,6 +3953,10 @@ mod tests {
                 Hit::AgentRow("t-blk".into()),
                 Hit::FoldGroup("sec-3".into()),
                 Hit::AgentRow("t-done".into()),
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-gw".into()),
+                Hit::AgentRow("t-work".into()),
+                Hit::SubRow("t-sub".into()),
                 Hit::FoldGroup("sec-recent".into()),
                 Hit::AgentRow("t-rec".into()),
                 Hit::FoldGroup("sec-1".into()),
