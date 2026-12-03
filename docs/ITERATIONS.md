@@ -3,6 +3,23 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - tests leave the machine's clipboard alone
+
+- Commit: `5b7de3f` (`fix: keep tests from writing the machine's clipboard`)
+- Changed: the upload test in `src/keys.rs` ran `terminal.upload`, and
+  `keys::copy` unconditionally wrote `pbcopy` and OSC 52, so `cargo test`
+  left the person's clipboard holding `http://127.0.0.1:<port>/<token>`.
+  `App` now has `copy_to_clipboard` (off under `cfg!(test)` and in the
+  integration `Window`); every copy call site goes through
+  `keys::copy_with(text, self.copy_to_clipboard)`, split into `copy_with_to`
+  so a test can assert the disabled path writes nothing.
+- Verified: with a sentinel on the clipboard, `cargo test --lib` and the
+  `window`/`panels`/`workspace` integration tests leave it unchanged; 196
+  lib tests pass (the one failure, `a_typed_folder_is_checked_before_a_space_starts_in_it`,
+  needs `/etc/hostname` and fails on `master` too). `cargo clippy
+  --all-targets -- -D warnings` is clean.
+- Revert: `git revert 5b7de3f`
+
 ## 2026-12-03 - the window draws as the app does: stepped tones, pane cards
 
 - Commit: `cdabc66` (`feat: draw the window as the app does, in stepped tones with pane cards`)
