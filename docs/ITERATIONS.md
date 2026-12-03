@@ -133,3 +133,18 @@ command exact, so a change can be undone without reconstructing it.
   tests skipped); new tests cover the folder rule, the tab bar's `+`, and a
   pane split.
 - Revert: `git revert 733153c`
+
+## 2026-12-03 - `+ New space there` indents into its machine
+
+- Commit: `774f6b5` (`fix: indent the empty machine's new space row into its group`)
+- Changed: the empty-machine row in the spaces sidebar was drawn from
+  `band.x + 1`, the same column as a machine header, so a row under `devbox`
+  read as an app-wide item. It now starts at `band.x + 3`, the column a
+  space's name starts in, so it reads as that machine's. The label's width
+  budget shrinks with the indent. The `ui` test for the row now asserts its
+  indent, and `docs/FEATURES.md` says so.
+- Verified: `cargo test` — the targeted `ui` test passes; the one lib failure
+  (`a_typed_folder_is_checked_before_a_space_starts_in_it`, `/etc/hostname`
+  missing on macOS) fails identically on `master`.
+  `cargo clippy --all-targets -- -D warnings` is clean.
+- Revert: `git revert 774f6b5`
