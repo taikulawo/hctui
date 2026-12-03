@@ -3,6 +3,17 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - the throwaway render probe leaves `examples/`
+
+- Commit: `cdbb227` (`chore: remove the throwaway render probe from examples`)
+- Changed: `examples/dump.rs`, a temporary script that rendered a sample
+  window to text for comparing the look, had been swept into `633a062` by
+  accident. It is removed; nothing references it and `cargo` does not build
+  it as part of the app.
+- Verified: `cargo clippy --all-targets -- -D warnings` is clean (it builds
+  examples too).
+- Revert: `git revert cdbb227`
+
 ## 2026-12-03 - tests leave the machine's clipboard alone
 
 - Commit: `5b7de3f` (`fix: keep tests from writing the machine's clipboard`)
