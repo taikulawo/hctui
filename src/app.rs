@@ -27,6 +27,12 @@ pub const SIDEBAR_DEFAULT_WIDTH: u16 = 30;
 pub const SIDEBAR_MIN_WIDTH: u16 = 16;
 pub const SIDEBAR_MAX_WIDTH: u16 = 120;
 
+/// How often the window asks the core for its machines. The core has no event
+/// for a line dropping or coming back, and asks slowly itself (a failed login
+/// is retried up to every 10 minutes), so a short clock here is the only way
+/// the sidebar follows it without the person clicking.
+const MACHINE_REFRESH: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
     Pane,
@@ -156,6 +162,11 @@ pub(crate) enum Pending {
     },
     /// A machine being added; its name is the answer's.
     Machine,
+    /// A dial of a machine: `machine.connect`'s answer is the machine's line
+    /// now, so a failed dial can say why instead of looking like nothing.
+    Connect {
+        machine: String,
+    },
     /// A document read: (machine, version this screen last wrote).
     ReadDoc {
         machine: Option<String>,
@@ -531,6 +542,10 @@ pub struct App {
     pub overlay_rect: Option<Rect>,
     /// Whether at least one `terminal.list` snapshot has been received.
     pub listed: bool,
+    /// When `machine.list` was last asked. A machine's line changes inside the
+    /// core (a dropped ssh, a retry that worked) and the core sends no event
+    /// for it, so the sidebar's view of it is refreshed on a clock.
+    last_machines: Option<Instant>,
     /// Terminals freshly started by this screen, protected briefly from being
     /// pruned before the core's list includes them.
     born: HashMap<String, Instant>,
@@ -708,6 +723,7 @@ impl App {
             notice_at: None,
             overlay_rect: None,
             listed: false,
+            last_machines: None,
             born: HashMap::new(),
             branch: None,
             space_branches: std::collections::BTreeMap::new(),
@@ -1529,6 +1545,32 @@ impl App {
                 }
                 true
             }
+            Some(Pending::Connect { machine }) => {
+                // The answer is the machine's line as it stands now: a dial
+                // that failed says why, and a dial that worked brings its
+                // terminals and document, so refresh both lists.
+                match result {
+                    Ok(v) => {
+                        let m = Machine::from_record(&v);
+                        if m.connected() {
+                            self.set_notice(format!("{machine} connected"));
+                        } else {
+                            // The core's own reason, not just the state word.
+                            let why = m.why.as_deref().filter(|w| !w.is_empty()).unwrap_or_else(|| m.note());
+                            self.set_notice(format!("{machine} is not connected: {why}"));
+                        }
+                        self.model.machines.insert(machine.clone(), m);
+                    }
+                    Err(e) => self.set_notice(format!("cannot reach {machine}: {}", e.message)),
+                }
+                if self.core.is_some() {
+                    self.refresh_machines();
+                    let tag = self.core().new_tag();
+                    self.pending.insert(tag, Pending::List);
+                    self.core().call(tag, "terminal.list", json!({"all": false}));
+                }
+                true
+            }
             Some(Pending::List) => {
                 if let Ok(list) = result {
                     self.listed = true;
@@ -2100,6 +2142,7 @@ impl App {
 
     /// Refreshes the machine list once, after a machine is added or removed.
     fn refresh_machines(&mut self) {
+        self.last_machines = Some(Instant::now());
         let tag = self.core().new_tag();
         self.pending.insert(tag, Pending::Machines);
         self.core().call(tag, "machine.list", json!({}));
@@ -2494,6 +2537,13 @@ impl App {
         if self.core.is_none() {
             return changed;
         }
+        // A machine's line changes inside the core with no event to hear, so
+        // ask now and then: a line that dropped, or a retry that worked, shows
+        // without the person having to click anything.
+        if self.last_machines.is_none_or(|at| at.elapsed() >= MACHINE_REFRESH) {
+            self.last_machines = Some(Instant::now());
+            self.refresh_machines();
+        }
         if self.reconcile_dirty {
             self.reconcile_dirty = false;
             self.adopt_new_terminals();
@@ -2520,6 +2570,11 @@ impl App {
         }
         if let Some(until) = self.recent_expiry_ms {
             let left = Duration::from_millis(until.saturating_sub(now_ms()));
+            soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
+        }
+        // A quiet window still has to wake to ask the core for its machines.
+        if self.core.is_some() {
+            let left = self.last_machines.map_or(Duration::ZERO, |at| MACHINE_REFRESH.saturating_sub(at.elapsed()));
             soonest = Some(soonest.map_or(left, |cur| cur.min(left)));
         }
         soonest
@@ -2824,6 +2879,46 @@ mod tests {
         assert!(app.ws.pane_of("t1").is_some(), "live t1 stays after applying doc");
         assert!(app.ws.pane_of("t26").is_none(), "stale doc cannot re-introduce missing t26");
         assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn a_dial_that_failed_says_why_instead_of_looking_like_nothing() {
+        // `machine.connect` answers with the machine's line as it is now. A
+        // dial that failed used to be read as a terminal list (its answer has
+        // no `terminals`, so nothing happened at all): the person clicked
+        // reconnect and the window said nothing.
+        let mut app = App::new();
+        app.pending.insert(7, Pending::Connect { machine: "devbox".into() });
+        app.reply(
+            7,
+            Ok(json!({
+                "name": "devbox", "state": "unreachable", "host": "box",
+                "target": "devbox", "version": "0.1.22",
+                "why": "cannot reach devbox: ssh: connect to host devbox port 22: Operation timed out"
+            })),
+        );
+        let notice = app.notice.as_deref().unwrap_or_default();
+        assert!(notice.contains("devbox"), "the machine is named: {notice:?}");
+        assert!(notice.contains("timed out"), "the core's reason is shown, not just the state: {notice:?}");
+        assert_eq!(
+            app.model.machines.get("devbox").map(|m| m.state.as_str()),
+            Some("unreachable"),
+            "the sidebar takes the answer's state"
+        );
+
+        // A dial that worked says so, and the machine reads connected.
+        app.pending.insert(8, Pending::Connect { machine: "devbox".into() });
+        app.reply(8, Ok(json!({"name": "devbox", "state": "connected", "host": "box", "target": "devbox"})));
+        assert_eq!(app.notice.as_deref(), Some("devbox connected"));
+        assert!(app.model.machines.get("devbox").is_some_and(Machine::connected));
+    }
+
+    #[test]
+    fn a_dial_the_core_refused_says_what_the_core_said() {
+        let mut app = App::new();
+        app.pending.insert(9, Pending::Connect { machine: "ghost".into() });
+        app.reply(9, Err(RpcError { message: "no machine \"ghost\"".into(), kind: Some("machine_unknown".into()) }));
+        assert_eq!(app.notice.as_deref(), Some("cannot reach ghost: no machine \"ghost\""));
     }
 
     #[test]
