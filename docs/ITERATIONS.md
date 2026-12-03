@@ -3,6 +3,27 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - the window draws as the app does: stepped tones, pane cards
+
+- Commit: `cdabc66` (`feat: draw the window as the app does, in stepped tones with pane cards`)
+- Changed: the graphite palette was re-measured from a screenshot of the
+  desktop app: `chrome` #14151b, `canvas` #181b20, pane surface #1e2127, with
+  `selected`/`hover`/`border`/`input`/`accent`/`blocked`/`done` following it.
+  Each pane is now a rounded card (`draw_card`) floating on the canvas: its
+  frame is `accent` when focused and `border` otherwise, the header sits one
+  row inside the frame with its own rule, and the terminal is padded off the
+  frame. A split's divider is the canvas gutter between two cards, and its
+  drag hit area is that gutter. The tab bar gains a blank row above and below,
+  the sidebar titles its `Spaces` and `Agents` sections with a blank row above
+  each, and a machine header is its own `hover` band. `PANE_GUTTER` is the
+  gutter width.
+- Verified: `cargo test --lib` passes 195 tests (the one failure,
+  `a_typed_folder_is_checked_before_a_space_starts_in_it`, needs
+  `/etc/hostname`, which macOS lacks, and fails identically on the parent
+  commit); `cargo clippy --all-targets -- -D warnings` is clean. The look was
+  compared against the app's screenshot by rendering the window to PNG.
+- Revert: `git revert cdabc66`
+
 ## 2026-12-03 - tests never open a path in the system's handler
 
 - Commit: `d30ad7c` (`fix: keep tests from opening paths in the system's handler`)
