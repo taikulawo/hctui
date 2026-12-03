@@ -1399,6 +1399,10 @@ impl App {
         machine: Option<String>,
         place: Place,
     ) -> Result<bool, String> {
+        // A tab or split that names no folder starts where the terminal it is
+        // made from is. Letting the core choose would use the core's own
+        // folder (often `/`), not the space's.
+        let folder = if folder.is_empty() { self.folder_for(&place).unwrap_or_default() } else { folder };
         // hctui embeds `alacritty_terminal` and does not render Kitty graphics
         // or Sixel. Overriding herdr-core's default `TERM_PROGRAM=ghostty`
         // prevents child TUIs from reserving blank rows for Kitty image
@@ -1453,6 +1457,28 @@ impl App {
         self.pending.insert(tag, Pending::Run { place });
         self.core().call(tag, "terminal.run", params);
         Ok(true)
+    }
+
+    /// The folder a new tab or split starts in when its request names none:
+    /// the focused terminal's for a tab, the split pane's for a split, then
+    /// the space's folder. None keeps the core's default (a machine's home).
+    fn folder_for(&self, place: &Place) -> Option<String> {
+        let (terminal, space) = match place {
+            Place::NewTab { space, .. } => {
+                let space = self.ws.space_by_id(space)?;
+                (space.focused_address().map(str::to_owned), space)
+            }
+            Place::Split { pane, .. } => {
+                let pane = self.ws.pane_of_id(pane)?;
+                (Some(pane.terminal.clone()).filter(|a| !a.is_empty()), self.ws.space_of_pane(&pane.id)?)
+            }
+            Place::NewSpace { .. } | Place::Keep { .. } => return None,
+        };
+        terminal
+            .and_then(|address| self.model.terminals.get(&address))
+            .map(|t| t.cwd.clone())
+            .filter(|folder| !folder.is_empty())
+            .or_else(|| (!space.folder.is_empty()).then(|| space.folder.clone()))
     }
 
     /// The key presses `terminal.send_key` and key bindings name.
@@ -2518,6 +2544,37 @@ mod tests {
         assert_eq!(folder_here("~"), Ok(home.clone()));
         assert_eq!(folder_here(""), Ok(home.clone()), "empty is the home folder");
         assert_eq!(folder_here("/tmp/"), Ok("/tmp".into()));
+    }
+
+    #[test]
+    fn a_new_tab_or_split_without_a_folder_starts_where_its_terminal_is() {
+        let mut app = App::new();
+        let pane = |id: &str, terminal: &str| crate::layout::Pane {
+            id: id.into(),
+            terminal: terminal.into(),
+            size: Default::default(),
+            name: String::new(),
+        };
+        let mut space =
+            crate::workspace::Space::new("sp1", "", "/space", None, Tab::new("tb1", "", pane("p1", "t1")));
+        space.tabs.push(Tab::new("tb2", "", pane("p2", "t2")));
+        app.ws.add_space(space);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t1".into(),
+            crate::model::Terminal { address: "t1".into(), cwd: "/repo".into(), ..Default::default() },
+        );
+        app.model.terminals.insert(
+            "t2".into(),
+            crate::model::Terminal { address: "t2".into(), cwd: "/split".into(), ..Default::default() },
+        );
+
+        let new_tab = Place::NewTab { space: "sp1".into(), name: String::new(), focus: true };
+        assert_eq!(app.folder_for(&new_tab), Some("/repo".into()), "a new tab uses the focused terminal's folder");
+        let split = Place::Split { pane: "p2".into(), axis: crate::layout::Axis::Row };
+        assert_eq!(app.folder_for(&split), Some("/split".into()), "a split uses the pane it splits");
+        app.model.terminals.get_mut("t1").unwrap().cwd.clear();
+        assert_eq!(app.folder_for(&new_tab), Some("/space".into()), "without one, the space's folder");
     }
 
     #[test]

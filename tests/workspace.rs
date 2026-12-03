@@ -43,6 +43,32 @@ fn a_split_lands_in_the_shared_document_and_shows_beside_the_pane() {
 }
 
 #[test]
+fn a_split_starts_in_the_pane_it_splits_folder() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let address =
+        session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("left screen")], "left screen");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.screen().contains("left screen"));
+    chord(&mut window, 'n', CTRL);
+    window.type_text("printf 'right screen\\n'; cat");
+    window.press(KeyCode::Enter, NONE);
+    window.until("both panes", |w| {
+        w.app.ws.space().and_then(|s| s.tab()).is_some_and(|t| t.root.panes().len() == 2)
+    });
+    let split = window
+        .app
+        .ws
+        .space()
+        .and_then(|s| s.tab())
+        .and_then(|t| t.root.panes().into_iter().find(|p| p.terminal != address))
+        .map(|p| p.terminal.clone())
+        .expect("the split pane's terminal");
+    common::wait_until("the split's folder", || session.json(&["get", &split])["cwd"] == *folder.to_string_lossy());
+}
+
+#[test]
 fn another_screen_reading_the_same_core_sees_the_splits() {
     let session = Session::new();
     session.run_showing(&["--name", "one", "sh", "-c", &marker("one screen")], "one screen");

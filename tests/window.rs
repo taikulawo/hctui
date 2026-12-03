@@ -475,6 +475,30 @@ fn the_new_tab_menus_terminal_row_starts_a_shell_without_asking() {
 }
 
 #[test]
+fn a_new_tab_starts_in_the_focused_terminals_folder() {
+    let session = Session::new();
+    let folder = session.root.join("home").join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    session.run_showing(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("first")], "first");
+    let mut window = Window::open(&session);
+    window.until("the tab", |w| w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::NewTab));
+    let plus = window.app.hits.iter().find(|(h, _)| *h == hctui::app::Hit::NewTab).map(|(_, r)| *r).unwrap();
+    window.mouse(MouseEventKind::Down(MouseButton::Left), plus.x, plus.y);
+    // Enter on the first row starts a shell without asking.
+    window.press(KeyCode::Enter, NONE);
+    window.until("the second tab", |w| w.app.ws.space().map(|s| s.tabs.len()) == Some(2));
+    let address = window
+        .app
+        .ws
+        .space()
+        .and_then(|s| s.tabs.get(1))
+        .and_then(|t| t.root.panes().into_iter().next())
+        .map(|p| p.terminal.clone())
+        .expect("the new tab's terminal");
+    common::wait_until("the new tab's folder", || session.json(&["get", &address])["cwd"] == *folder.to_string_lossy());
+}
+
+#[test]
 fn the_new_tab_menus_digit_starts_an_installed_agent() {
     let session = Session::new();
     let folder = session.root.join("home");
