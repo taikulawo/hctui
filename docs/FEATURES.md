@@ -240,8 +240,9 @@ live agent the core reports, whether or not a space holds its pane.
   (image assets); a glyph and a tint stand in for them.
 - Status marks: spinner **working**, "Needs you" chip **blocked**, dot
   **done**, ring **idle** — **done** as ◐ ◉ ● ○.
-- Sections by what the agent needs: Needs you, Done, Working, Idle; pinned
-  agents first. The band at the top counts the agents and how many need you.
+- Sections by what the agent needs: Needs you, Done, Recently, Working, Idle;
+  pinned agents first. The band at the top counts the agents and how many need
+  you.
 - Pinned agents first; a pin/unpin button on hover — **done**.
 - Sub-agents: a tree under the parent with ├/└ lines and depth, the fold
   chevron (folded: the count, colored by the most urgent child); a parent

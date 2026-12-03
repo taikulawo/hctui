@@ -24,7 +24,7 @@ pub const RECENT_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 /// How the list groups its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Sort {
-    /// Sections by what the agent needs: Needs you, Done, Working, Recently, Idle.
+    /// Sections by what the agent needs: Needs you, Done, Recently, Working, Idle.
     #[default]
     Priority,
     /// One group per space.
@@ -128,8 +128,8 @@ pub struct SpaceActive {
 /// The list and the order `agent.next`, `agent.prev` and `agent.select` walk.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct List {
-    /// Rows drawn in the Agents panel (`Pinned`, `Needs you`, `Done`, `Working`,
-    /// `Recently`, `Idle`).
+    /// Rows drawn in the Agents panel (`Pinned`, `Needs you`, `Done`, `Recently`,
+    /// `Working`, `Idle`).
     pub lines: Vec<Line>,
     /// Currently working tabs nested directly under each space, keyed by space id.
     pub space_active: BTreeMap<String, SpaceActive>,
@@ -287,7 +287,7 @@ pub(crate) fn activity_ms(t: &Terminal) -> u64 {
 
 /// Builds both the per-space working tabs (non-settled tabs containing a working
 /// agent or a live non-agent terminal running a foreground command) and the
-/// bottom Agents panel (`Pinned`, `Needs you`, `Done`, `Working`, `Recently`,
+/// bottom Agents panel (`Pinned`, `Needs you`, `Done`, `Recently`, `Working`,
 /// `Idle`).
 #[allow(clippy::too_many_arguments)]
 pub fn build(
@@ -457,14 +457,14 @@ pub fn build(
     group(&mut lines, "pinned".into(), "Pinned".into(), None, &pinned);
     match sort {
         Sort::Priority => {
-            // Buckets 4..1 for panel rows (`Needs you`, `Done`, `Working`, then
-            // `Recently` and `Idle`).
+            // Buckets 4..1 for panel rows (`Needs you`, `Done`, then `Recently`,
+            // `Working` and `Idle`).
             let mut panel_sections: [Vec<Placed>; 5] = Default::default();
             for &(t, space) in &rest {
                 let rank = urgency_of(t).clamp(1, 4) as usize;
                 panel_sections[rank].push((t, space));
             }
-            for rank in (2..=4).rev() {
+            for rank in (3..=4).rev() {
                 group(
                     &mut lines,
                     format!("sec-{rank}"),
@@ -487,16 +487,25 @@ pub fn build(
                 .map(|(t, _)| activity_ms(t).saturating_add(RECENT_WINDOW_MS).saturating_add(1))
                 .min();
             group(&mut lines, "sec-recent".into(), "Recently".into(), Some("recent"), &recent);
+            // `Working` sits below `Recently`, above the aged-out `Idle` rows.
+            group(
+                &mut lines,
+                "sec-2".into(),
+                section(2).to_string(),
+                section_status(2),
+                &panel_sections[2],
+            );
             group(&mut lines, "sec-1".into(), section(1).to_string(), section_status(1), &idle);
 
-            // Keep navigation order aligned across ALL agents (blocked > done >
-            // working > recently > idle) so Alt+Up/Down visits every live agent.
+            // Keep navigation order aligned with the panel's top-to-bottom rows
+            // (needs you > done > recently > working > idle).
             order.clear();
             order.extend(pinned.iter().map(|(t, _)| t.address.clone()));
-            for rank in (2..=4).rev() {
+            for rank in (3..=4).rev() {
                 order.extend(panel_sections[rank].iter().map(|(t, _)| t.address.clone()));
             }
             order.extend(recent.iter().map(|(t, _)| t.address.clone()));
+            order.extend(panel_sections[2].iter().map(|(t, _)| t.address.clone()));
             order.extend(idle.iter().map(|(t, _)| t.address.clone()));
         }
         Sort::Grouped => {
@@ -711,7 +720,7 @@ mod tests {
 
         let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now);
 
-        // Agents panel keeps Needs you, Done, Working, Recently, Idle; the same
+        // Agents panel keeps Needs you, Done, Recently, Working, Idle; the same
         // working agent also appears as a tab nested under its space.
         let headers: Vec<&str> = list
             .lines
@@ -721,7 +730,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, ["Needs you", "Done", "Working", "Recently", "Idle"]);
+        assert_eq!(headers, ["Needs you", "Done", "Recently", "Working", "Idle"]);
         let working_rows: Vec<&str> = list
             .lines
             .iter()
@@ -786,7 +795,7 @@ mod tests {
             .collect();
         // Working agent t-work also shows in the panel's Working section, while
         // its tab nests under sp1.
-        assert_eq!(headers, ["Pinned", "Done", "Working", "Recently", "Idle"]);
+        assert_eq!(headers, ["Pinned", "Done", "Recently", "Working", "Idle"]);
         assert_eq!(list.space_active["sp1"].count, 1);
 
         let section_rows = |list: &List, header_key: &str| -> Vec<String> {
@@ -807,8 +816,9 @@ mod tests {
         // Recently contains the 3 idle agents within 2h, ordered by activity time; none appear in Idle.
         assert_eq!(section_rows(&list, "sec-recent"), ["t-fresh", "t-rec", "t-edge"]);
         assert_eq!(section_rows(&list, "sec-1"), ["t-old"]);
-        // Top-to-bottom navigation order covers every agent (including t-work) with no duplicates.
-        assert_eq!(list.order, ["t-pin", "t-done", "t-work", "t-fresh", "t-rec", "t-edge", "t-old"]);
+        // Top-to-bottom navigation order covers every agent (including t-work)
+        // with no duplicates, matching the panel: Recently then Working.
+        assert_eq!(list.order, ["t-pin", "t-done", "t-fresh", "t-rec", "t-edge", "t-work", "t-old"]);
         // Next expiry points to the exact millisecond t-edge ages out of Recently.
         assert_eq!(list.next_recent_expiry_ms, Some(now + 1));
 

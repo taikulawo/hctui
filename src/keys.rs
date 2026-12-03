@@ -3173,11 +3173,11 @@ mod tests {
         assert_eq!(
             app.agents_rows,
             vec![
-                Hit::FoldGroup("sec-2".into()),
-                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-recent".into()),
                 Hit::AgentRow("t1".into()),
                 Hit::SubRow("t1-sub".into()),
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-1".into()),
                 Hit::AgentRow("t2".into()),
                 Hit::AgentRow("t3".into()),
