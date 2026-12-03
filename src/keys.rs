@@ -686,13 +686,18 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone());
                 self.agents_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone());
                 self.agents_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                 Hit::AgentRow(address) | Hit::SubRow(address) => {
+                    self.preview_suppressed = true;
                     self.show_agent(&address);
                     self.focus = Focus::Pane;
                 }
@@ -711,6 +716,13 @@ impl App {
                         self.toggle_group(&key);
                     }
                     _ => {}
+                }
+            }
+            KeyCode::Char('g') => {
+                if let Hit::AgentRow(address) | Hit::SubRow(address) =
+                    self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                {
+                    self.run_action(Action::new("terminal.goal").with("terminal", address));
                 }
             }
             KeyCode::Char('p') => {
@@ -759,6 +771,8 @@ impl App {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
                     self.agents_scroll_follow = true;
+                    self.preview_from_cursor = true;
+                    self.preview_suppressed = false;
                     self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Tabs;
@@ -776,10 +790,14 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone());
                 self.sidebar_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone());
                 self.sidebar_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                 Hit::Space(id) => {
@@ -787,6 +805,7 @@ impl App {
                     self.focus = Focus::Pane;
                 }
                 Hit::SpaceTab(tab_id) => {
+                    self.preview_suppressed = true;
                     self.switch_space_tab(&tab_id);
                 }
                 Hit::MachineHeader(machine) => {
@@ -798,6 +817,13 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Char('g') => {
+                if let Hit::SpaceTab(tab_id) = self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone())
+                    && let Some(addr) = self.ws.tab(&tab_id).and_then(|t| t.addresses().into_iter().next())
+                {
+                    self.run_action(Action::new("terminal.goal").with("terminal", addr));
+                }
+            }
             KeyCode::Char(' ') => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                 Hit::Space(id) => {
                     self.toggle_folded_space(&id);
@@ -826,10 +852,14 @@ impl App {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
                     self.agents_scroll_follow = true;
+                    self.preview_from_cursor = true;
+                    self.preview_suppressed = false;
                     self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Sidebar;
                     self.sidebar_scroll_follow = true;
+                    self.preview_from_cursor = true;
+                    self.preview_suppressed = false;
                     self.sidebar_cursor = self
                         .ws
                         .active
@@ -861,6 +891,7 @@ impl App {
 
     /// Keys to the program, encoded for its modes. The app's own chords first.
     fn pane_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.preview_suppressed = true;
         let Some(address) = self.focused_address() else { return false };
         // Page keys on the live screen scroll its history; on a full-screen
         // program they go to it, as in any terminal.
@@ -978,7 +1009,13 @@ impl App {
             MouseEventKind::ScrollDown => self.wheel(ev, false, mods),
             MouseEventKind::Moved => {
                 let prev = self.hover;
+                let moved_pos = prev != Some((ev.column, ev.row));
+                let was_suppressed = self.preview_suppressed;
                 self.hover = Some((ev.column, ev.row));
+                if moved_pos {
+                    self.preview_from_cursor = false;
+                    self.preview_suppressed = false;
+                }
                 if self.menu.is_some() {
                     let next = match self.at_ref(ev.column, ev.row) {
                         Some(Hit::Menu(i)) => Some(*i),
@@ -1057,6 +1094,8 @@ impl App {
                     Some(Hit::Pane(p)) => Some(p.clone()),
                     _ => None,
                 };
+                let preview_restored =
+                    was_suppressed && moved_pos && (over.is_some() || matches!(hit, Some(Hit::SpaceTab(_))));
                 if changed {
                     self.agents_hover = over.map(str::to_owned);
                 }
@@ -1079,7 +1118,14 @@ impl App {
                 {
                     self.send_program_mouse(&pane, vt::Action::Motion, vt::Button::None, ev.column, ev.row, mods);
                 }
-                changed || header_hover || space_hover || dismiss_hover || plus_hover || peek_hover || divider_hover
+                changed
+                    || header_hover
+                    || space_hover
+                    || dismiss_hover
+                    || plus_hover
+                    || peek_hover
+                    || divider_hover
+                    || preview_restored
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(button) => self.drag_to(ev.column, ev.row, button, mods),
@@ -1430,6 +1476,7 @@ impl App {
             }
             Some(Hit::FoldSpace(id)) => self.toggle_folded_space(&id),
             Some(Hit::SpaceTab(tab_id)) => {
+                self.preview_suppressed = true;
                 self.switch_space_tab(&tab_id);
                 true
             }
@@ -1486,6 +1533,7 @@ impl App {
             Some(Hit::Zoom) => self.run_action(Action::new("pane.zoom")),
             Some(Hit::ClosePane) => self.run_action(Action::new("pane.close")),
             Some(Hit::AgentRow(address)) | Some(Hit::SubRow(address)) => {
+                self.preview_suppressed = true;
                 self.show_agent(&address);
                 self.focus = Focus::Pane;
                 true
@@ -1771,15 +1819,23 @@ impl App {
             self.open_pane_menu(&pane, x, y);
             return true;
         }
-        // A tab (in the tab bar or nested under its space): rename, new tab, or close.
-        if let Some(Hit::Tab(id) | Hit::SpaceTab(id)) = self.at(x, y) {
+        // A tab (in the tab bar or nested under its space): rename, (note for sidebar working tabs), new tab, or close.
+        if let Some(hit @ (Hit::Tab(_) | Hit::SpaceTab(_))) = self.at(x, y) {
+            let (id, is_sidebar_tab) = match hit {
+                Hit::Tab(id) => (id, false),
+                Hit::SpaceTab(id) => (id, true),
+                _ => unreachable!(),
+            };
             let space = self.ws.space_of_tab(&id).map(|s| s.id.clone());
-            let items = vec![
-                ("Rename".to_string(), Action::new("tab.rename").with("id", id.clone())),
-                ("New tab".to_string(), Action::new("tab.new").with("space", space.unwrap_or_default())),
-                ("Close".to_string(), Action::new("tab.close").with("id", id)),
-            ];
-            let at = ratatui::layout::Rect { x, y, width: 22, height: items.len() as u16 + 2 };
+            let mut items = vec![("Rename".to_string(), Action::new("tab.rename").with("id", id.clone()))];
+            if is_sidebar_tab
+                && let Some(addr) = self.ws.tab(&id).and_then(|t| t.addresses().into_iter().next())
+            {
+                items.push(("Set note / goal".to_string(), Action::new("terminal.goal").with("terminal", addr)));
+            }
+            items.push(("New tab".to_string(), Action::new("tab.new").with("space", space.unwrap_or_default())));
+            items.push(("Close".to_string(), Action::new("tab.close").with("id", id)));
+            let at = ratatui::layout::Rect { x, y, width: 24, height: items.len() as u16 + 2 };
             self.menu = Some(crate::app::Menu { title: "Tab".into(), items, pick: 0, at });
             return true;
         }
@@ -1832,7 +1888,7 @@ impl App {
 
     fn open_agent_menu(&mut self, address: &str, x: u16, y: u16) {
         let Some(term) = self.model.terminals.get(address) else { return };
-        let title = term.display().to_string();
+        let title = term.task_title().to_string();
         let pinned = term.pinned();
         let has_pane = self.ws.pane_of(address).is_some();
         let mut items = vec![
@@ -1841,6 +1897,7 @@ impl App {
             } else {
                 ("Peek".to_string(), Action::new("terminal.peek").with("terminal", address))
             },
+            ("Set note / goal".to_string(), Action::new("terminal.goal").with("terminal", address)),
             (
                 if pinned { "Unpin".to_string() } else { "Pin".to_string() },
                 Action::new("terminal.pin").with("terminal", address).with("pinned", !pinned),
@@ -1869,10 +1926,15 @@ impl App {
             .map(|p| p.terminal.clone());
         let mut items = vec![
             ("Rename".to_string(), Action::new("pane.rename").with("pane", pane)),
+        ];
+        if let Some(term) = address.as_ref().and_then(|a| self.model.terminals.get(a)) {
+            items.push(("Set note / goal".to_string(), Action::new("terminal.goal").with("terminal", term.address.clone())));
+        }
+        items.extend([
             ("Split right".to_string(), Action::new("pane.split").with("direction", "right").with("pane", pane)),
             ("Split down".to_string(), Action::new("pane.split").with("direction", "down").with("pane", pane)),
             ("Zoom".to_string(), Action::new("pane.zoom").with("pane", pane)),
-        ];
+        ]);
         if let Some(term) = address.as_ref().and_then(|a| self.model.terminals.get(a)) {
             // The app's menu switches where right-clicks go, and sends a kept
             // sub-agent back under its parent, still running.
@@ -3472,5 +3534,89 @@ mod tests {
         });
         let order_after: Vec<String> = app.ws.spaces.iter().map(|s| s.id.clone()).collect();
         assert_eq!(order_after, order_before, "plain click to fold must not reorder spaces");
+    }
+
+    #[test]
+    fn agent_tab_and_pane_menus_plus_sidebar_g_shortcut_edit_goal_note() {
+        let mut app = App::new();
+        let mk_tab = |id: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                "",
+                crate::layout::Pane { id: format!("p-{id}"), terminal: term.into(), size: Default::default(), name: String::new() },
+            )
+        };
+        let mut sp = crate::workspace::Space::new("sp1", "hctui", "/repo", None, mk_tab("tb1", "t-work"));
+        sp.tabs.push(mk_tab("tb2", "t-done"));
+        app.ws.add_space(sp);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t-work".into(),
+            crate::model::Terminal { address: "t-work".into(), agent: "claude".into(), state: "working".into(), live: true, ..Default::default() },
+        );
+        app.model.terminals.insert(
+            "t-done".into(),
+            crate::model::Terminal { address: "t-done".into(), agent: "codex".into(), state: "done".into(), live: true, ..Default::default() },
+        );
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 28)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        // 1. Right-click Done agent row -> menu offers "Set note / goal" wired to `terminal.goal`.
+        let done_rect = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t-done".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: done_rect.x + 4,
+            row: done_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let menu = app.menu.as_ref().expect("agent context menu");
+        let idx = menu.items.iter().position(|(l, _)| l == "Set note / goal").expect("Set note / goal item");
+        assert_eq!(menu.items[idx].1.name, "terminal.goal");
+        assert_eq!(menu.items[idx].1.str("terminal"), Some("t-done"));
+        // Activate via Enter after moving pick -> opens pre-filled prompt, submitting updates goal.
+        app.menu.as_mut().unwrap().pick = idx;
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().map(|p| &p.kind), Some(&Ask::Goal { address: "t-done".into() }));
+        app.prompt.as_mut().unwrap().text = "修复内存泄漏".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.model.terminals["t-done"].goal(), Some("修复内存泄漏"));
+
+        // 2. Right-click working SpaceTab -> menu offers "Set note / goal".
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let tab_rect = app.hits.iter().find(|(h, _)| *h == Hit::SpaceTab("tb1".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: tab_rect.x + 4,
+            row: tab_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.menu.as_ref().unwrap().items.iter().any(|(l, a)| l == "Set note / goal" && a.str("terminal") == Some("t-work")));
+        app.menu = None;
+
+        // 3. Right-click pane header -> menu offers "Set note / goal".
+        let hdr_rect = app.hits.iter().find(|(h, _)| *h == Hit::PaneHeader("p-tb1".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: hdr_rect.x + 4,
+            row: hdr_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.menu.as_ref().unwrap().items.iter().any(|(l, a)| l == "Set note / goal" && a.str("terminal") == Some("t-work")));
+        app.menu = None;
+
+        // 4. Pressing 'g' in Focus::Agents opens the goal prompt for the selected agent;
+        //    pressing 'g' on a SpaceTab in Focus::Sidebar opens it for that working tab's terminal.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = Some(Hit::AgentRow("t-done".into()));
+        app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().map(|p| p.text.as_str()), Some("修复内存泄漏"));
+        app.prompt = None;
+
+        app.focus = Focus::Sidebar;
+        app.sidebar_cursor = Some(Hit::SpaceTab("tb1".into()));
+        app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), None);
+        assert_eq!(app.prompt.as_ref().map(|p| &p.kind), Some(&Ask::Goal { address: "t-work".into() }));
+        app.prompt = None;
     }
 }

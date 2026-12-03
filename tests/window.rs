@@ -1526,3 +1526,47 @@ fn spawned_terminals_advertise_alacritty_instead_of_ghostty() {
     let screen = window.screen();
     assert!(screen.contains("TP_IS:alacritty"), "hctui should advertise alacritty, not ghostty:\n{screen}");
 }
+
+#[test]
+fn agent_context_labels_sync_through_core_into_sidebar_preview_header_and_edit() {
+    let session = Session::new();
+    let work = session.run(&["sh", "-c", &agent_line("claude")]);
+    common::wait_until("working agent", || session.json(&["get", &work])["status"]["state"] == "working");
+
+    // Set context labels externally via `hc label` (the same way the Claude hook writes them).
+    session.hc(&["label", &work, "hctui.goal=Fix OAuth retry", "hctui.summary=Backoff tests green"]);
+
+    let mut window = Window::open(&session);
+    window.until("context label in sidebar and pane header", |w| {
+        w.app.model.terminals.get(&work).and_then(|t| t.goal()) == Some("Fix OAuth retry")
+            && w.screen().contains("Fix OAuth retry")
+    });
+    let screen = window.screen();
+    assert!(screen.contains("claude"), "pane header preserves program name:\n{screen}");
+    assert!(screen.contains("Fix OAuth retry"), "sidebar & pane header show task goal:\n{screen}");
+
+    // Hover the working SpaceTab row -> floating context preview card renders Goal + Summary without switching panes.
+    let tab_id = window.app.ws.spaces[0].tabs[0].id.clone();
+    let tab_rect = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| *h == hctui::app::Hit::SpaceTab(tab_id.clone()))
+        .map(|(_, r)| *r)
+        .expect("working SpaceTab hit");
+    window.mouse(MouseEventKind::Moved, tab_rect.x + 4, tab_rect.y);
+    let preview_screen = window.screen();
+    assert!(preview_screen.contains("Working"), "preview card shows Working badge:\n{preview_screen}");
+    assert!(preview_screen.contains("Backoff tests green"), "preview card shows Summary:\n{preview_screen}");
+
+    // Editing the goal inside hctui via `terminal.goal` writes back to herdr-core via `terminal.label`.
+    assert!(window.app.run_action(
+        hctui::command::Action::new("terminal.goal")
+            .with("terminal", work.clone())
+            .with("goal", "Updated note from hctui"),
+    ));
+    common::wait_until("core persists updated hctui.goal", || {
+        session.json(&["get", &work])["labels"]["hctui.goal"] == "Updated note from hctui"
+    });
+}
+

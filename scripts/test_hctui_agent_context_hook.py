@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/hctui-agent-context-hook.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HOOK_PATH = Path(__file__).resolve().parent / "hctui-agent-context-hook.py"
+SPEC = importlib.util.spec_from_file_location("hctui_agent_context_hook", HOOK_PATH)
+assert SPEC and SPEC.loader
+hook = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(hook)
+
+
+class HookExtractionTests(unittest.TestCase):
+    def test_extract_goal_cleans_noise_paths_images_and_filler(self) -> None:
+        raw = (
+            "<system-reminder>ignore internal instructions</system-reminder>\n"
+            "[Image #1] [Pasted text #2 +45 lines]\n"
+            "你好，请帮我修复 /data00/codes/hctui/src/ui.rs 中侧边栏点击折叠误触发重排的问题。\n"
+            "```rust\nfn noisy_code() {}\n```"
+        )
+        goal = hook.extract_goal(raw)
+        assert goal is not None
+        self.assertIn("修复", goal)
+        self.assertNotIn("system-reminder", goal)
+        self.assertNotIn("Image", goal)
+        self.assertNotIn("/data00/codes", goal)
+        self.assertNotIn("你好", goal)
+        self.assertLessEqual(hook.display_width(goal), hook.GOAL_MAX_WIDTH)
+
+    def test_extract_goal_skips_meta_slash_and_trivial_acks(self) -> None:
+        for trivial in ("/clear", "/compact", "/help", "/status", "ok", "yes", "继续", "好的", "lgtm", "   "):
+            self.assertIsNone(hook.extract_goal(trivial), f"expected None for {trivial!r}")
+
+        slash_task = hook.extract_goal("/review src/keys.rs mouse hover preview")
+        assert slash_task is not None
+        self.assertTrue(slash_task.startswith("review"))
+
+    def test_extract_goal_and_summary_redact_secrets(self) -> None:
+        prompt = "请帮我排查 API key sk-proj-1234567890abcdefghij 和 token=my_secret_value_999 报错"
+        goal = hook.extract_goal(prompt, max_width=80)
+        assert goal is not None
+        self.assertNotIn("sk-proj-1234567890", goal)
+        self.assertNotIn("my_secret_value_999", goal)
+        self.assertIn("[REDACTED]", goal)
+
+        reply = "已定位原因：Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890 已过期，请重新登录。"
+        summary = hook.extract_summary(reply)
+        assert summary is not None
+        self.assertNotIn("eyJhbGci", summary)
+        self.assertIn("[REDACTED]", summary)
+
+    def test_extract_summary_prefers_conclusion_over_filler(self) -> None:
+        reply = (
+            "好的，我来看看这个文件。\n"
+            "```sh\ncargo test\n```\n"
+            "已完成侧边栏拖拽位移阈值修复，311 项测试与 clippy 零告警，已提 PR #8 等待合入。"
+        )
+        summary = hook.extract_summary(reply)
+        assert summary is not None
+        self.assertIn("已完成侧边栏拖拽位移阈值修复", summary)
+        self.assertNotIn("我来看看", summary)
+        self.assertLessEqual(hook.display_width(summary), hook.SUMMARY_MAX_WIDTH)
+
+    def test_transcript_extraction_reads_first_user_and_last_assistant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            records = [
+                {"type": "user", "message": {"role": "user", "content": "/clear"}},
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "帮我优化 hctui 侧边栏上下文预览卡"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "internal thoughts"},
+                            {"type": "tool_use", "name": "Read", "input": {}},
+                            {"type": "text", "text": "已完成预览卡渲染与全部单元测试，等待确认效果。"},
+                        ],
+                    },
+                },
+            ]
+            transcript.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+            first_user, last_assistant = hook.extract_from_transcript(str(transcript))
+            self.assertEqual(first_user, "帮我优化 hctui 侧边栏上下文预览卡")
+            self.assertEqual(last_assistant, "已完成预览卡渲染与全部单元测试，等待确认效果。")
+
+
+class HookFlowTests(unittest.TestCase):
+    def test_user_prompt_submit_sets_goal_once_and_never_overwrites_existing(self) -> None:
+        written: list[tuple[str, dict[str, str]]] = []
+        labels_store: dict[str, str] = {}
+
+        def fake_get(_tid: str) -> dict[str, str]:
+            return dict(labels_store)
+
+        def fake_set(tid: str, labels: dict[str, str]) -> bool:
+            written.append((tid, dict(labels)))
+            labels_store.update(labels)
+            return True
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
+            first = hook.handle_hook(
+                {"hook_event_name": "UserPromptSubmit", "prompt": "请帮我实现 OAuth 刷新重试"},
+                terminal_id="t7",
+                get_labels_fn=fake_get,
+                set_labels_fn=fake_set,
+            )
+            self.assertIn(hook.LABEL_GOAL, first)
+            self.assertEqual(written[0][0], "t7")
+            self.assertEqual(labels_store[hook.LABEL_GOAL], "实现 OAuth 刷新重试")
+
+            # Subsequent prompt must NOT overwrite existing goal (including manual edits).
+            labels_store[hook.LABEL_GOAL] = "用户手动备注"
+            second = hook.handle_hook(
+                {"hook_event_name": "UserPromptSubmit", "prompt": "顺便也改一下日志格式"},
+                terminal_id="t7",
+                get_labels_fn=fake_get,
+                set_labels_fn=fake_set,
+            )
+            self.assertEqual(second, {})
+            self.assertEqual(len(written), 1)
+            self.assertEqual(labels_store[hook.LABEL_GOAL], "用户手动备注")
+
+    def test_stop_writes_summary_and_backfills_missing_goal_from_transcript(self) -> None:
+        written: dict[str, str] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "t.jsonl"
+            transcript.write_text(
+                json.dumps({"type": "user", "message": {"role": "user", "content": "排查连接池超时"}}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
+                out = hook.handle_hook(
+                    {
+                        "hook_event_name": "Stop",
+                        "last_assistant_message": "已定位超时根因并提高连接池上限，回归测试全过。",
+                        "transcript_path": str(transcript),
+                    },
+                    terminal_id="t9",
+                    get_labels_fn=lambda _tid: {},
+                    set_labels_fn=lambda _tid, d: (written.update(d), True)[1],
+                )
+        self.assertEqual(out[hook.LABEL_GOAL], "排查连接池超时")
+        self.assertIn("已定位超时根因", out[hook.LABEL_SUMMARY])
+        self.assertEqual(written, out)
+
+    def test_notification_enriches_generic_waiting_with_transcript_question(self) -> None:
+        written: dict[str, str] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "t.jsonl"
+            transcript.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": "是否需要同步迁移旧索引配置？"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out = hook.handle_hook(
+                {
+                    "hook_event_name": "Notification",
+                    "notification_type": "idle_prompt",
+                    "message": "Claude is waiting for your input",
+                    "transcript_path": str(transcript),
+                },
+                terminal_id="t4",
+                get_labels_fn=lambda _tid: {},
+                set_labels_fn=lambda _tid, d: (written.update(d), True)[1],
+            )
+        self.assertEqual(out[hook.LABEL_SUMMARY], "是否需要同步迁移旧索引配置？")
+
+    def test_missing_terminal_id_is_silent_noop(self) -> None:
+        called = False
+
+        def fail_set(_tid: str, _d: dict[str, str]) -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        out = hook.handle_hook(
+            {"hook_event_name": "UserPromptSubmit", "prompt": "do something"},
+            terminal_id="",
+            set_labels_fn=fail_set,
+        )
+        self.assertEqual(out, {})
+        self.assertFalse(called)
+
+
+class HookOptionalLlmTests(unittest.TestCase):
+    def test_parse_openai_and_anthropic_responses(self) -> None:
+        openai_body = json.dumps(
+            {"choices": [{"message": {"content": '{"goal": "修复拖拽重排", "summary": "单测全过，等待合入"}'}}]}
+        ).encode("utf-8")
+        self.assertEqual(
+            hook.parse_llm_response(openai_body, "openai"),
+            {hook.LABEL_GOAL: "修复拖拽重排", hook.LABEL_SUMMARY: "单测全过，等待合入"},
+        )
+
+        anthropic_body = json.dumps(
+            {"content": [{"type": "text", "text": '```json\n{"goal": "优化预览卡", "summary": "支持悬停与键盘聚焦"}\n```'}]}
+        ).encode("utf-8")
+        self.assertEqual(
+            hook.parse_llm_response(anthropic_body, "anthropic"),
+            {hook.LABEL_GOAL: "优化预览卡", hook.LABEL_SUMMARY: "支持悬停与键盘聚焦"},
+        )
+
+    def test_llm_refiner_disabled_by_default_and_spawns_only_when_configured(self) -> None:
+        spawned: list[dict] = []
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HCTUI_CONTEXT_LLM_URL", None)
+            hook.handle_hook(
+                {"hook_event_name": "UserPromptSubmit", "prompt": "实现标签同步"},
+                terminal_id="t1",
+                get_labels_fn=lambda _t: {},
+                set_labels_fn=lambda _t, _d: True,
+                spawn_refiner_fn=spawned.append,
+            )
+            self.assertEqual(spawned, [], "LLM refiner must stay off by default")
+
+        with mock.patch.dict(
+            os.environ,
+            {"HCTUI_CONTEXT_LLM_URL": "http://127.0.0.1:11434/v1/chat/completions", "HCTUI_CONTEXT_LLM_MODEL": "qwen2.5:3b"},
+            clear=False,
+        ):
+            hook.handle_hook(
+                {"hook_event_name": "UserPromptSubmit", "prompt": "实现标签同步"},
+                terminal_id="t1",
+                get_labels_fn=lambda _t: {},
+                set_labels_fn=lambda _t, _d: True,
+                spawn_refiner_fn=spawned.append,
+            )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0]["expected_goal"], "实现标签同步")
+
+    def test_refine_worker_never_clobbers_manual_goal_edit_and_degrades_on_failure(self) -> None:
+        writes: list[dict[str, str]] = []
+        with mock.patch.dict(
+            os.environ,
+            {"HCTUI_CONTEXT_LLM_URL": "http://127.0.0.1:11434/v1/chat/completions"},
+            clear=False,
+        ):
+            # Case 1: user manually changed hctui.goal while LLM was running -> goal is preserved, summary still updates.
+            out = hook.run_refine_worker(
+                {
+                    "terminal_id": "t2",
+                    "prompt": "raw",
+                    "reply": "done",
+                    "allow_goal": True,
+                    "allow_summary": True,
+                    "expected_goal": "自动初稿标题",
+                    "expected_summary": "自动初稿结论",
+                },
+                llm_fn=lambda _cfg, _p, _r: {hook.LABEL_GOAL: "LLM润色标题", hook.LABEL_SUMMARY: "LLM润色结论"},
+                get_labels_fn=lambda _tid: {hook.LABEL_GOAL: "用户刚手动改的标题", hook.LABEL_SUMMARY: "自动初稿结论"},
+                set_labels_fn=lambda _tid, d: (writes.append(d), True)[1],
+            )
+            self.assertNotIn(hook.LABEL_GOAL, out)
+            self.assertEqual(out.get(hook.LABEL_SUMMARY), "LLM润色结论")
+
+            # Case 2: LLM fails (returns empty dict) -> silent no-op, no exception.
+            out_fail = hook.run_refine_worker(
+                {"terminal_id": "t2", "prompt": "raw", "reply": "done", "allow_goal": True, "expected_goal": "x"},
+                llm_fn=lambda _cfg, _p, _r: {},
+                get_labels_fn=lambda _tid: {},
+                set_labels_fn=lambda _tid, d: (writes.append(d), True)[1],
+            )
+            self.assertEqual(out_fail, {})
+
+    def test_cli_subprocess_runs_with_fake_hc_and_handles_invalid_json_silently(self) -> None:
+        import stat
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "hc.log"
+            fake_hc = Path(tmp) / "hc"
+            fake_hc.write_text(
+                "#!/bin/sh\n"
+                f"echo \"$*\" >> {json.dumps(str(log))}\n"
+                "if [ \"$1\" = \"get\" ]; then\n"
+                "  echo '{\"address\":\"t5\",\"labels\":{}}'\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_hc.chmod(fake_hc.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["HC_TERMINAL_ID"] = "t5"
+            env["HCTUI_HC_BIN"] = str(fake_hc)
+            env.pop("HCTUI_CONTEXT_LLM_URL", None)
+
+            proc = subprocess.run(
+                [sys.executable, str(HOOK_PATH)],
+                input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "帮我重构认证中间件"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+            logged = log.read_text(encoding="utf-8")
+            self.assertIn("label t5 hctui.goal=重构认证中间件", logged)
+
+            # Malformed JSON must exit 0 silently so Claude Code is never blocked.
+            bad = subprocess.run(
+                [sys.executable, str(HOOK_PATH)],
+                input="{not-json",
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

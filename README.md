@@ -113,6 +113,13 @@ hctui --mosh user@host[:port] [--session <name>] [-- <mosh-args>...]
   Sub-agents show under their parent as a tree (Space folds it; a kept
   sub-agent shows once, in the tree, unless pinned); a parent takes its most
   urgent sub-agent's place in the order, and a sub-agent is never "done".
+- **Agent context memory** (`docs/AGENT_CONTEXT.md`): reads synced `hctui.goal`
+  and `hctui.summary` terminal labels (manual tab/pane/agent names always take
+  priority), shows task short titles in the sidebar and pane top bar, pops a
+  compact hover/keyboard context preview card beside the sidebar without leaving
+  the active workspace, enriches attention toasts, supports quick inline editing
+  (`Set note / goal`, sidebar `g`, `terminal.goal`), and includes an optional
+  Claude Code hook script (`scripts/hctui-agent-context-hook.py`).
 - **Peek** shows a terminal with no pane of its own (a sub-agent, or one
   started elsewhere) over the tab; Enter keeps it as a tab.
 - **Files** and **Changes** panels read the focused pane's folder through the

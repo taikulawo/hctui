@@ -10,6 +10,11 @@ use std::collections::BTreeMap;
 
 use crate::workspace::Workspace;
 
+/// Shared terminal label keys for agent task context (`hc label <t> k=v`),
+/// synced automatically across every Herdr client through `terminal.label`.
+pub const LABEL_GOAL: &str = "hctui.goal";
+pub const LABEL_SUMMARY: &str = "hctui.summary";
+
 /// The foreground process group running inside a terminal, as reported by the core.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Foreground {
@@ -138,6 +143,49 @@ impl Terminal {
     /// Pinned to the top of the agent lists (`herdr.pinned`, non-empty).
     pub fn pinned(&self) -> bool {
         self.labels.get("herdr.pinned").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Short task goal / note from `hctui.goal` (trimmed, empty treated as None).
+    pub fn goal(&self) -> Option<&str> {
+        self.labels.get(LABEL_GOAL).map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Latest completion conclusion or waiting question from `hctui.summary`.
+    pub fn summary(&self) -> Option<&str> {
+        self.labels.get(LABEL_SUMMARY).map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Best observed progress / conclusion text: `hctui.summary`, falling back
+    /// to the program's own OSC 7501 status message (`message`).
+    pub fn context_summary(&self) -> Option<&str> {
+        self.summary().or_else(|| {
+            let msg = self.message.trim();
+            (!msg.is_empty()).then_some(msg)
+        })
+    }
+
+    /// Whether this terminal carries any task context worth previewing
+    /// (`hctui.goal`, `hctui.summary`, or OSC 7501 `message`).
+    pub fn has_context(&self) -> bool {
+        self.goal().is_some() || self.context_summary().is_some()
+    }
+
+    /// Preferred short title for this terminal: manual name first, then
+    /// `hctui.goal`, then meaningful `live_title`, then program, then address.
+    pub fn task_title(&self) -> &str {
+        if !self.name.is_empty() {
+            return &self.name;
+        }
+        if let Some(goal) = self.goal() {
+            return goal;
+        }
+        if let Some(title) = self.live_title() {
+            return title;
+        }
+        if !self.agent.is_empty() {
+            return &self.agent;
+        }
+        &self.address
     }
 
     /// The word every Herdr client shows, from the program's report and the
@@ -573,18 +621,27 @@ impl Model {
         }
     }
 
-    /// What a tab is called: a name the person gave stays; an unnamed tab
-    /// follows its lead agent's live title, as the app's tab bar does.
+    /// What a tab is called: a name the person gave (tab or single-pane name)
+    /// stays; an unnamed tab prefers its lead terminal's manual name (when a
+    /// goal is present), then `hctui.goal`, then its lead agent's live title.
     pub fn tab_display(&self, tab: &crate::workspace::Tab, space: &crate::workspace::Space) -> String {
         if !tab.name.is_empty() {
             return tab.name.clone();
         }
+        let panes = tab.root.panes();
+        if panes.len() == 1 && !panes[0].name.is_empty() {
+            return panes[0].name.clone();
+        }
         let lead = tab.addresses().iter().find_map(|a| self.terminals.get(a));
-        if let Some(t) = lead
-            && t.is_agent()
-            && let Some(title) = t.live_title()
-        {
-            return title.to_string();
+        if let Some(t) = lead {
+            if let Some(goal) = t.goal() {
+                return if !t.name.is_empty() { t.name.clone() } else { goal.to_string() };
+            }
+            if t.is_agent()
+                && let Some(title) = t.live_title()
+            {
+                return title.to_string();
+            }
         }
         tab.label(space)
     }
@@ -981,5 +1038,59 @@ mod tests {
         }
         saved.apply(&mut back);
         assert_eq!(back.space().and_then(|s| s.tabs.iter().find(|t| t.id == "tb2")).and_then(|t| t.settled), Some(42));
+    }
+
+    #[test]
+    fn terminal_context_labels_and_title_priority() {
+        let mut t = terminal("t1", "done", 2);
+        assert!(!t.has_context());
+        assert_eq!(t.goal(), None);
+        assert_eq!(t.summary(), None);
+        assert_eq!(t.context_summary(), None);
+        assert_eq!(t.task_title(), "claude");
+
+        // Whitespace-only labels are ignored; OSC message acts as summary fallback.
+        t.labels.insert(LABEL_GOAL.into(), "   ".into());
+        t.labels.insert(LABEL_SUMMARY.into(), "\t\n".into());
+        t.message = "Waiting for approval".into();
+        assert_eq!(t.goal(), None);
+        assert_eq!(t.summary(), None);
+        assert_eq!(t.context_summary(), Some("Waiting for approval"));
+        assert!(t.has_context());
+
+        // `hctui.summary` takes precedence over OSC message; `hctui.goal` beats `live_title`.
+        t.title = "OSC live title".into();
+        assert_eq!(t.task_title(), "OSC live title");
+        t.labels.insert(LABEL_GOAL.into(), " 修复拖拽重排误触发 ".into());
+        t.labels.insert(LABEL_SUMMARY.into(), " 311 项单测全过 ".into());
+        assert_eq!(t.goal(), Some("修复拖拽重排误触发"));
+        assert_eq!(t.summary(), Some("311 项单测全过"));
+        assert_eq!(t.context_summary(), Some("311 项单测全过"));
+        assert_eq!(t.task_title(), "修复拖拽重排误触发");
+
+        // Manual terminal name always beats `hctui.goal`.
+        t.name = "manual-agent".into();
+        assert_eq!(t.task_title(), "manual-agent");
+
+        // Tab display priority: manual tab name > manual pane name > manual terminal name > goal > live_title.
+        let mut m = Model::default();
+        let mut unnamed_term = terminal("t2", "working", 1);
+        unnamed_term.title = "osc-title".into();
+        unnamed_term.labels.insert(LABEL_GOAL.into(), "优化预览卡".into());
+        m.terminals.insert("t2".into(), unnamed_term);
+        let mut space = Space::new(
+            "sp1",
+            "repo",
+            "/repo",
+            None,
+            Tab::new("tb1", "", Pane { id: "p1".into(), terminal: "t2".into(), size: Default::default(), name: String::new() }),
+        );
+        assert_eq!(m.tab_display(&space.tabs[0], &space), "优化预览卡");
+        m.terminals.get_mut("t2").unwrap().name = "term-manual".into();
+        assert_eq!(m.tab_display(&space.tabs[0], &space), "term-manual");
+        space.tabs[0].root.get_pane_mut("p1").unwrap().name = "pane-manual".into();
+        assert_eq!(m.tab_display(&space.tabs[0], &space), "pane-manual");
+        space.tabs[0].name = "tab-manual".into();
+        assert_eq!(m.tab_display(&space.tabs[0], &space), "tab-manual");
     }
 }

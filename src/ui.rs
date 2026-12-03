@@ -36,18 +36,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(rows[0]);
     let mut hits = Vec::new();
+    let agents_list = app.agents_list();
     app.spaces_rect = None;
     app.agents_rect = None;
     if app.sidebar_open {
-        draw_sidebar(f, app, &t, cols[0], &mut hits);
+        draw_sidebar(f, app, &agents_list, &t, cols[0], &mut hits);
         draw_sidebar_divider(f, app, &t, cols[1], &mut hits);
     }
+    let sidebar_hits_len = hits.len();
     draw_main(f, app, &t, cols[2], &mut hits);
     if panel > 0 {
         draw_panel(f, app, &t, cols[3], &mut hits);
     }
     if app.peek.is_some() {
         draw_peek(f, app, &t, cols[2], &mut hits);
+    } else {
+        draw_context_preview(f, app, &agents_list, &hits[..sidebar_hits_len], &t, rows[0], cols[2]);
     }
     draw_status(f, app, &t, rows[1], &mut hits);
     // Overlays sit on top and take every click.
@@ -134,11 +138,18 @@ fn follow_range(current: u16, target_start: u16, target_len: u16, visible: u16, 
 /// The sidebar: a title band, then two stacked sections — spaces (with each
 /// space's active working agents and terminals nested directly underneath) and
 /// the agents panel (Done, Recently, Idle) under a hairline divider.
-fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+fn draw_sidebar(
+    f: &mut Frame,
+    app: &mut App,
+    agents_list: &crate::agents::List,
+    t: &Theme,
+    area: Rect,
+    hits: &mut Vec<(Hit, Rect)>,
+) {
+    f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     if area.width < 8 || area.height < 4 {
         return;
     }
-    f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     let mut y = area.y;
     // The title band, as the app's brand row: the wordmark in semibold, the
     // agent count at the band's right.
@@ -151,7 +162,6 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         Style::default().fg(t.foreground).bg(t.chrome).add_modifier(Modifier::BOLD),
     );
     // How many agents there are, and how many need you, at the band's right.
-    let agents_list = app.agents_list();
     let agents = agents_list.order.len();
     let (_, needs) = app.model.agent_counts(&app.ws);
     let plural = if agents == 1 { "agent" } else { "agents" };
@@ -185,7 +195,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     // working agents/terminals nested beneath each space) on top, and the
     // agents panel (Done / Recently / Idle) below. Each section shrinks to fit
     // its content so neither wastes blank rows when the other needs room.
-    let spaces_needed = spaces_rows(app, &agents_list);
+    let spaces_needed = spaces_rows(app, agents_list);
     let agents_needed = 2u16.saturating_add(agents_list.lines.len().max(1) as u16);
     let (spaces_h, agents_h) = sidebar_split(visible, spaces_needed, agents_needed, app.agents_open);
     let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
@@ -198,12 +208,12 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     };
     app.spaces_rect = (spaces_area.height > 0).then_some(spaces_area);
     app.agents_rect = (app.agents_open && agents_area.height > 0).then_some(agents_area);
-    draw_spaces(f, app, &agents_list, t, spaces_area, hits);
+    draw_spaces(f, app, agents_list, t, spaces_area, hits);
     if agents_h > 0 && divider_y < area.bottom() {
         draw_hline(f, area.x, divider_y, area.width, t.border, t.chrome);
     }
     if app.agents_open && agents_area.height > 0 {
-        draw_agents_panel(f, app, &agents_list, t, agents_area, hits);
+        draw_agents_panel(f, app, agents_list, t, agents_area, hits);
     } else if !app.agents_open {
         app.agents_rows.clear();
     }
@@ -1301,7 +1311,14 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
                 glyph,
                 Style::default().fg(if lead.is_some() { t.dim } else { t.idle }).bg(bg),
             );
-            let shown = truncate(&label, width.saturating_sub(5) as usize);
+            let right_reserve = if !dot.is_empty() {
+                8
+            } else if open {
+                7
+            } else {
+                6
+            };
+            let shown = truncate(&label, width.saturating_sub(right_reserve) as usize);
             f.buffer_mut().set_string(
                 x + 4,
                 area.y,
@@ -1523,31 +1540,16 @@ fn draw_pane(
             pad_style,
         );
     }
-    // The header: a glyph, the terminal's name, where it works.
+    // The pane header buttons at the right: split right, split down, zoom, close.
+    let buttons = "⊟ ⊞ ⤢ ×";
+    let buttons_at = area.right().saturating_sub(buttons.width() as u16 + 1);
+    let show_buttons = buttons_at > area.x + 12;
+    let mut right_edge = if show_buttons { buttons_at } else { area.right().saturating_sub(1) };
+
+    // The header: a glyph, the program/pane name, soft task short title, folder, status.
     if let Some(term) = app.model.terminals.get(&address) {
-        f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(t.dim).bg(t.background));
-        let name = truncate(if pane_name.is_empty() { term.display() } else { &pane_name }, 30);
-        f.buffer_mut().set_string(
-            area.x + 3,
-            area.y,
-            &name,
-            Style::default().fg(t.foreground).bg(t.background).add_modifier(Modifier::BOLD),
-        );
-        let folder = tilde(&term.cwd);
-        let where_ = match term.machine() {
-            Some(machine) => format!("{machine}:{folder}"),
-            None => folder,
-        };
-        let at = area.x + 4 + name.width() as u16;
-        let room = area.width.saturating_sub(name.width() as u16 + 16);
-        if !where_.is_empty() && room > 8 {
-            f.buffer_mut().set_string(
-                at,
-                area.y,
-                truncate(&where_, room as usize),
-                Style::default().fg(t.dim).bg(t.background),
-            );
-        }
+        let glyph_fg = if term.is_agent() { program_color(term) } else { t.dim };
+        f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(glyph_fg).bg(t.background));
         // The status word at the right of the header, left of the pane buttons
         // so neither overwrites the other.
         let word = match term.attention() {
@@ -1558,20 +1560,77 @@ fn draw_pane(
         };
         if let Some((word, color)) = word {
             let at = area.right().saturating_sub(word.width() as u16 + 10);
-            if at > area.x + 20 {
+            if at > area.x + 20 && at < right_edge {
                 f.buffer_mut().set_string(at, area.y, word, Style::default().fg(color).bg(t.background));
+                right_edge = at.saturating_sub(1);
             }
+        }
+        // Keep the program (or explicit pane/terminal) name in bold, then softly
+        // show the current task short title (`hctui.goal`) beside it.
+        let primary_raw = if !pane_name.is_empty() {
+            pane_name.as_str()
+        } else if !term.name.is_empty() {
+            term.name.as_str()
+        } else if term.goal().is_some() && !term.agent.is_empty() {
+            term.agent.as_str()
+        } else {
+            term.display()
+        };
+        let left_start = area.x + 3;
+        let left_room = right_edge.saturating_sub(left_start + 1) as usize;
+        let name = truncate(primary_raw, left_room.min(30));
+        if !name.is_empty() {
+            f.buffer_mut().set_string(
+                left_start,
+                area.y,
+                &name,
+                Style::default().fg(t.foreground).bg(t.background).add_modifier(Modifier::BOLD),
+            );
+        }
+        let mut cursor = left_start + name.width() as u16;
+        let folder = tilde(&term.cwd);
+        let where_ = match term.machine() {
+            Some(machine) => format!("{machine}:{folder}"),
+            None => folder,
+        };
+        if let Some(goal) = term.goal().filter(|g| *g != primary_raw) {
+            let rem = right_edge.saturating_sub(cursor + 4) as usize;
+            if rem >= 6 {
+                let goal_cap = if !where_.is_empty() && rem > 22 {
+                    (rem * 3 / 5).max(16).min(goal.width())
+                } else {
+                    rem.min(goal.width())
+                };
+                if goal_cap >= 4 {
+                    f.buffer_mut().set_string(cursor + 1, area.y, "·", Style::default().fg(t.dim).bg(t.background));
+                    let shown_goal = truncate(goal, goal_cap);
+                    f.buffer_mut().set_string(
+                        cursor + 3,
+                        area.y,
+                        &shown_goal,
+                        Style::default().fg(t.muted).bg(t.background),
+                    );
+                    cursor = cursor + 3 + shown_goal.width() as u16;
+                }
+            }
+        }
+        let where_at = cursor + 2;
+        let where_room = right_edge.saturating_sub(where_at + 1) as usize;
+        if !where_.is_empty() && where_room >= 8 {
+            f.buffer_mut().set_string(
+                where_at,
+                area.y,
+                truncate(&where_, where_room),
+                Style::default().fg(t.dim).bg(t.background),
+            );
         }
     } else {
         f.buffer_mut().set_string(area.x + 1, area.y, "▸ starting…", Style::default().fg(t.dim).bg(t.background));
     }
     hits.push((Hit::PaneHeader(pane.to_string()), header));
-    // The pane header buttons at the right: split right, split down, zoom, close.
-    let buttons = "⊟ ⊞ ⤢ ×";
-    let at = area.right().saturating_sub(buttons.width() as u16 + 1);
-    if at > area.x + 12 {
-        f.buffer_mut().set_string(at, area.y, buttons, Style::default().fg(t.dim).bg(t.background));
-        let one = |i: u16| Rect { x: at + i * 2, y: area.y, width: 1, height: 1 };
+    if show_buttons {
+        f.buffer_mut().set_string(buttons_at, area.y, buttons, Style::default().fg(t.dim).bg(t.background));
+        let one = |i: u16| Rect { x: buttons_at + i * 2, y: area.y, width: 1, height: 1 };
         hits.push((Hit::SplitRight, one(0)));
         hits.push((Hit::SplitDown, one(1)));
         hits.push((Hit::Zoom, one(2)));
@@ -1691,20 +1750,55 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     if area.width < 2 || area.height == 0 {
         return;
     }
-    // An agent needs you or finished: a toast over the status line, click to go.
+    // An agent needs you or finished: a two-tone toast over the status line, click to go.
     if let Some(toast) = &app.toast {
         let color = if toast.blocked { t.blocked } else { t.done };
-        let text = format!(" {}   {}   ", toast.title, toast.detail);
-        let width = (text.width() as u16).min(area.width);
-        let pop = Rect { x: area.x, y: area.y, width, height: 1 };
-        f.buffer_mut().set_style(pop, Style::default().bg(color));
+        let icon = if toast.blocked { "◉" } else { "●" };
+        let badge_raw = format!(" {icon} {} ", toast.title);
+        let badge_cap = if toast.detail.is_empty() {
+            area.width as usize
+        } else {
+            (area.width as usize * 3 / 5).max(16).min(area.width as usize)
+        };
+        let badge = truncate(&badge_raw, badge_cap);
+        let badge_w = (badge.width() as u16).min(area.width);
+        let badge_rect = Rect { x: area.x, y: area.y, width: badge_w, height: 1 };
+        f.buffer_mut().set_style(badge_rect, Style::default().bg(color));
         f.buffer_mut().set_string(
-            pop.x + 1,
-            pop.y,
-            truncate(&text, width.saturating_sub(1) as usize),
-            Style::default().fg(t.solid_foreground).bg(color),
+            badge_rect.x,
+            badge_rect.y,
+            &badge,
+            Style::default().fg(t.solid_foreground).bg(color).add_modifier(Modifier::BOLD),
         );
-        hits.push((Hit::Toast, pop));
+        let mut toast_w = badge_w;
+        let rem_x = area.x.saturating_add(badge_w);
+        let rem_w = area.right().saturating_sub(rem_x);
+        if !toast.detail.is_empty() && rem_w >= 4 {
+            let hint = " click to open ";
+            let hint_w = hint.width() as u16;
+            let show_hint = rem_w >= hint_w + 18;
+            let detail_room = if show_hint {
+                rem_w.saturating_sub(hint_w + 3) as usize
+            } else {
+                rem_w.saturating_sub(2) as usize
+            };
+            let detail_shown = truncate(&toast.detail, detail_room);
+            let fill_w = if show_hint { rem_w } else { (detail_shown.width() as u16 + 2).min(rem_w) };
+            let detail_rect = Rect { x: rem_x, y: area.y, width: fill_w, height: 1 };
+            f.buffer_mut().set_style(detail_rect, Style::default().bg(t.popover));
+            f.buffer_mut().set_string(
+                rem_x + 1,
+                area.y,
+                &detail_shown,
+                Style::default().fg(t.foreground).bg(t.popover),
+            );
+            if show_hint {
+                let hx = area.right().saturating_sub(hint_w);
+                f.buffer_mut().set_string(hx, area.y, hint, Style::default().fg(t.dim).bg(t.popover));
+            }
+            toast_w = badge_w.saturating_add(fill_w);
+        }
+        hits.push((Hit::Toast, Rect { x: area.x, y: area.y, width: toast_w.min(area.width), height: 1 }));
         return;
     }
     if let Some(notice) = &app.notice {
@@ -1758,7 +1852,7 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
     } else {
         match app.focus {
             Focus::Pane => "^B sidebar · ^P commands · ^K go to · ^N split · ? help · ^Q quit",
-            Focus::Agents => "↑↓ pick an agent · Enter open · ← spaces · → tabs · Esc back · ^Q quit",
+            Focus::Agents => "↑↓ pick · Enter open · g note · p pin · ← spaces · Esc back · ^Q quit",
             Focus::Sidebar => "↑↓ pick · Space fold · Enter open · → agents/tabs · Esc back · ^Q quit",
             Focus::Tabs => "←→ pick a tab · Enter open · ← sidebar · Esc back · ^Q quit",
         }
@@ -2590,6 +2684,387 @@ fn draw_peek(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     }
 }
 
+/// Wraps `text` into at most `max_lines` lines, each at most `max_width` display
+/// columns wide, handling CJK double-width characters and ASCII word boundaries
+/// cleanly and ending the final line with `…` if truncated.
+fn wrap_display(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+    if max_width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() && lines.len() < max_lines {
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if lines.len() + 1 == max_lines {
+            let rest: String = chars[i..].iter().collect();
+            lines.push(truncate(&rest, max_width));
+            break;
+        }
+        let start = i;
+        let mut used = 0usize;
+        let mut last_space: Option<usize> = None;
+        while i < chars.len() {
+            let ch = chars[i];
+            let cw = ch.width().unwrap_or(0);
+            if used + cw > max_width {
+                break;
+            }
+            if ch == ' ' {
+                last_space = Some(i);
+            }
+            used += cw;
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        if i < chars.len()
+            && chars[i].is_ascii_alphanumeric()
+            && chars[i - 1].is_ascii_alphanumeric()
+            && let Some(sp) = last_space
+            && sp > start
+        {
+            i = sp;
+        }
+        let line: String = chars[start..i].iter().collect::<String>().trim_end().to_string();
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Compact floating context preview card shown beside the sidebar when hovering
+/// or keyboard-selecting an agent that carries task context (`goal`/`summary`/`message`).
+/// Never obscures the selected row, never overflows the window, and degrades
+/// safely on narrow screens.
+fn draw_context_preview(
+    f: &mut Frame,
+    app: &App,
+    list: &crate::agents::List,
+    sidebar_hits: &[(Hit, Rect)],
+    t: &Theme,
+    body_area: Rect,
+    main_area: Rect,
+) {
+    let Some(preview) = app.context_preview(sidebar_hits, list) else { return };
+    let Some(term) = app.model.terminals.get(&preview.address) else { return };
+    if body_area.width < 22 || body_area.height < 6 {
+        return;
+    }
+
+    let now = crate::app::now_ms();
+    let (status_glyph_s, status_word, status_color) = match term.attention() {
+        "blocked" => ("◉", "Needs you", t.blocked),
+        "done" => ("●", "Done", t.done),
+        "working" => ("◐", "Working", t.working),
+        _ if preview.is_recent => ("○", "Recently", t.muted),
+        _ => ("○", "Idle", t.idle),
+    };
+    let age = term.since(now);
+
+    // Explicit manual name (pane/tab/terminal), else program name, with address tag.
+    let explicit_name = app
+        .ws
+        .pane_of(&preview.address)
+        .and_then(|pane| {
+            if !pane.name.is_empty() {
+                return Some(pane.name.clone());
+            }
+            let space = app.ws.space_of_pane(&pane.id)?;
+            let tab = space.tab_of(&pane.id)?;
+            (tab.root.panes().len() == 1 && !tab.name.is_empty()).then(|| tab.name.clone())
+        })
+        .or_else(|| (!term.name.is_empty()).then(|| term.name.clone()));
+    let (head_primary, head_tag) = if let Some(name) = explicit_name {
+        let tag = if !term.agent.is_empty() && term.agent != name {
+            format!(" · {}", term.agent)
+        } else if term.address != name {
+            format!(" · {}", term.address)
+        } else {
+            String::new()
+        };
+        (name, tag)
+    } else if !term.agent.is_empty() {
+        let tag = if term.address != term.agent { format!(" · {}", term.address) } else { String::new() };
+        (term.agent.clone(), tag)
+    } else {
+        (term.address.clone(), String::new())
+    };
+
+    let goal = term.goal();
+    let summary = term.context_summary();
+
+    // Anchor: owning space (or parent's space for a sub-agent), git branch, machine.
+    let space = app
+        .ws
+        .space_of_address(&preview.address)
+        .or_else(|| term.parent.as_deref().and_then(|p| app.ws.space_of_address(p)));
+    let space_name = space.map(crate::workspace::Space::label);
+    let branch = space.and_then(|s| app.space_branches.get(&s.id)).cloned();
+    let machine = term.machine();
+
+    // Choose placement: right of the sidebar divider whenever space allows, else
+    // above or below the selected row without overlapping it.
+    let right_x = main_area.x.saturating_add(1);
+    let avail_right = body_area.right().saturating_sub(right_x.saturating_add(1));
+
+    let header_need = 2 + head_primary.width() + head_tag.width() + 4 + status_word.width() + 3 + age.width();
+    let body_need = goal.map_or(0, UnicodeWidthStr::width).max(summary.map_or(0, UnicodeWidthStr::width)) + 10;
+    let footer_need = space_name.as_deref().map_or(8, UnicodeWidthStr::width)
+        + branch.as_deref().map_or(0, |b| b.width() + 5)
+        + 16;
+    let desired_inner = header_need.max(body_need).max(footer_need).clamp(32, 54) as u16;
+    let desired_w = desired_inner.saturating_add(4);
+
+    let (card_x, card_w, vertical_bounds) = if avail_right >= 26 {
+        let w = desired_w.min(avail_right).max(26);
+        (right_x, w, (body_area.y, body_area.bottom()))
+    } else {
+        let w = desired_w.min(body_area.width.saturating_sub(2));
+        if w < 22 {
+            return;
+        }
+        let below_y = preview.row_rect.bottom();
+        let below_h = body_area.bottom().saturating_sub(below_y);
+        let above_h = preview.row_rect.y.saturating_sub(body_area.y);
+        if below_h >= above_h && below_h >= 6 {
+            (body_area.x + 1, w, (below_y, body_area.bottom()))
+        } else if above_h >= 6 {
+            (body_area.x + 1, w, (body_area.y, preview.row_rect.y))
+        } else {
+            return;
+        }
+    };
+
+    let inner_w = card_w.saturating_sub(2) as usize;
+    let content_w = inner_w.saturating_sub(2);
+    if content_w < 16 {
+        return;
+    }
+    let stacked = content_w < 32;
+    let label_col = if stacked { 0 } else { 9 };
+    let text_w = content_w.saturating_sub(label_col).max(8);
+
+    let max_avail_h = vertical_bounds.1.saturating_sub(vertical_bounds.0);
+    if max_avail_h < 6 {
+        return;
+    }
+    let mut goal_lines = goal.map_or_else(Vec::new, |g| wrap_display(g, text_w, 2));
+    let mut summary_lines = summary.map_or_else(Vec::new, |s| wrap_display(s, text_w, 3));
+
+    // Trim wrapped lines if the available vertical space is very short.
+    let chrome_rows: u16 = 6; // top border + header + top rule + bottom rule + footer + bottom border
+    let mut body_rows = (goal_lines.len() + summary_lines.len()
+        + usize::from(stacked && !goal_lines.is_empty())
+        + usize::from(stacked && !summary_lines.is_empty())) as u16;
+    let max_body = max_avail_h.saturating_sub(chrome_rows);
+    while body_rows > max_body {
+        if summary_lines.len() > 1 {
+            summary_lines.pop();
+        } else if goal_lines.len() > 1 {
+            goal_lines.pop();
+        } else if !summary_lines.is_empty() && !goal_lines.is_empty() {
+            summary_lines.clear();
+        } else {
+            break;
+        }
+        body_rows = (goal_lines.len() + summary_lines.len()
+            + usize::from(stacked && !goal_lines.is_empty())
+            + usize::from(stacked && !summary_lines.is_empty())) as u16;
+    }
+    let card_h = (chrome_rows + body_rows.max(1)).min(max_avail_h);
+    let min_y = if vertical_bounds.0 == body_area.y && body_area.y + 1 + card_h <= vertical_bounds.1 {
+        body_area.y + 1
+    } else {
+        vertical_bounds.0
+    };
+    let max_y = vertical_bounds.1.saturating_sub(card_h);
+    let card_y = if avail_right >= 26 {
+        preview.row_rect.y.saturating_sub(1).clamp(min_y, max_y.max(min_y))
+    } else if vertical_bounds.0 >= preview.row_rect.bottom() {
+        vertical_bounds.0
+    } else {
+        max_y
+    };
+
+    let card = Rect { x: card_x, y: card_y, width: card_w, height: card_h };
+    f.render_widget(Clear, card);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(t.input).bg(t.popover))
+        .style(Style::default().bg(t.popover));
+    let inner = block.inner(card);
+    f.render_widget(block, card);
+    if inner.width < 4 || inner.height < 4 {
+        return;
+    }
+    f.buffer_mut().set_style(inner, Style::default().bg(t.popover));
+
+    let pad_x = inner.x + 1;
+    let right_x_edge = inner.right().saturating_sub(1);
+    let mut y = inner.y;
+
+    // Row 0: agent identity (left) + status badge & elapsed time (right).
+    let age_tail = format!(" · {age}");
+    let status_text = format!("{status_glyph_s} {status_word}");
+    let right_w = (status_text.width() + age_tail.width()) as u16;
+    let status_at = right_x_edge.saturating_sub(right_w);
+    let left_limit = status_at.saturating_sub(1);
+
+    let buf = f.buffer_mut();
+    if pad_x < left_limit {
+        buf.set_string(pad_x, y, agent_glyph(term), Style::default().fg(program_color(term)).bg(t.popover));
+    }
+    let name_x = pad_x + 2;
+    if name_x < left_limit {
+        let name_room = left_limit.saturating_sub(name_x) as usize;
+        let shown_name = truncate(&head_primary, name_room);
+        buf.set_string(
+            name_x,
+            y,
+            &shown_name,
+            Style::default().fg(t.foreground).bg(t.popover).add_modifier(Modifier::BOLD),
+        );
+        let tag_x = name_x + shown_name.width() as u16;
+        let tag_room = left_limit.saturating_sub(tag_x) as usize;
+        if !head_tag.is_empty() && tag_room >= 3 {
+            buf.set_string(tag_x, y, truncate(&head_tag, tag_room), Style::default().fg(t.dim).bg(t.popover));
+        }
+    }
+    if status_at > pad_x {
+        buf.set_string(
+            status_at,
+            y,
+            &status_text,
+            Style::default().fg(status_color).bg(t.popover).add_modifier(Modifier::BOLD),
+        );
+        let age_x = status_at + status_text.width() as u16;
+        if age_x < right_x_edge {
+            buf.set_string(age_x, y, &age_tail, Style::default().fg(t.dim).bg(t.popover));
+        }
+    }
+    y += 1;
+
+    // Row 1: top hairline separator (use `t.input` so it reads cleanly over `t.popover`).
+    if y < inner.bottom() {
+        draw_hline(f, pad_x, y, inner.width.saturating_sub(2), t.input, t.popover);
+        y += 1;
+    }
+
+    // Body rows: Goal + Summary.
+    let footer_top = inner.bottom().saturating_sub(2);
+    let draw_field = |f: &mut Frame,
+                      y: &mut u16,
+                      label: &str,
+                      label_fg: Color,
+                      lines: &[String],
+                      text_style: Style| {
+        if lines.is_empty() || *y >= footer_top {
+            return;
+        }
+        if stacked {
+            f.buffer_mut().set_string(pad_x, *y, label, Style::default().fg(label_fg).bg(t.popover));
+            *y += 1;
+            for line in lines {
+                if *y >= footer_top {
+                    break;
+                }
+                f.buffer_mut().set_string(pad_x, *y, truncate(line, content_w), text_style);
+                *y += 1;
+            }
+        } else {
+            for (idx, line) in lines.iter().enumerate() {
+                if *y >= footer_top {
+                    break;
+                }
+                if idx == 0 {
+                    f.buffer_mut().set_string(pad_x, *y, label, Style::default().fg(label_fg).bg(t.popover));
+                }
+                f.buffer_mut().set_string(
+                    pad_x + label_col as u16,
+                    *y,
+                    truncate(line, text_w),
+                    text_style,
+                );
+                *y += 1;
+            }
+        }
+    };
+
+    draw_field(
+        f,
+        &mut y,
+        "Goal",
+        t.accent,
+        &goal_lines,
+        Style::default().fg(t.foreground).bg(t.popover).add_modifier(Modifier::BOLD),
+    );
+    let summary_label_fg = if term.attention() == "blocked" { t.blocked } else { t.muted };
+    let summary_text_fg = if matches!(term.attention(), "blocked" | "done") { t.foreground } else { t.muted };
+    draw_field(
+        f,
+        &mut y,
+        "Summary",
+        summary_label_fg,
+        &summary_lines,
+        Style::default().fg(summary_text_fg).bg(t.popover),
+    );
+
+    // Bottom hairline separator + footer anchor row.
+    if footer_top < inner.bottom() {
+        draw_hline(f, pad_x, footer_top, inner.width.saturating_sub(2), t.input, t.popover);
+    }
+    let foot_y = inner.bottom().saturating_sub(1);
+    if foot_y > inner.y + 1 {
+        let hint = if content_w >= 40 { "Enter / Click" } else { "Enter" };
+        let hint_w = hint.width() as u16;
+        let hint_x = right_x_edge.saturating_sub(hint_w);
+        let anchor_limit = hint_x.saturating_sub(2);
+        let mut ax = pad_x;
+        let buf = f.buffer_mut();
+        let mut put_anchor = |text: &str, fg: Color| {
+            if ax >= anchor_limit {
+                return;
+            }
+            let room = anchor_limit.saturating_sub(ax) as usize;
+            let clipped = truncate(text, room);
+            buf.set_string(ax, foot_y, &clipped, Style::default().fg(fg).bg(t.popover));
+            ax = ax.saturating_add(clipped.width() as u16);
+        };
+        if let Some(sp) = space_name.as_deref() {
+            put_anchor(sp, t.muted);
+            if let Some(br) = branch.as_deref() {
+                put_anchor(" · ", t.dim);
+                put_anchor(&format!("⎇ {br}"), t.accent);
+            }
+            if let Some(m) = machine {
+                put_anchor(" · ", t.dim);
+                put_anchor(m, t.dim);
+            }
+        } else if !term.cwd.is_empty() {
+            put_anchor(&tilde(&term.cwd), t.dim);
+        } else {
+            put_anchor("No space", t.dim);
+        }
+        if hint_x > pad_x {
+            buf.set_string(hint_x, foot_y, hint, Style::default().fg(t.dim).bg(t.popover));
+        }
+    }
+}
+
 /// A folder with the home folder as `~`, as the app's headers show it.
 fn tilde(path: &str) -> String {
     let home = crate::model::home_dir();
@@ -2989,6 +3464,7 @@ fn ask_label(ask: &Ask) -> &'static str {
         Ask::WorktreeNew { .. } => "worktree",
         Ask::Commit { .. } => "commit",
         Ask::PutFile { .. } => "file",
+        Ask::Goal { .. } => "goal",
         Ask::TerminalOpen => "terminal",
         Ask::Command(_) => "command",
     }
@@ -3710,5 +4186,300 @@ mod tests {
         assert_eq!(prompt.kind, Ask::NewSpace(Some("devbox".into())));
         assert_eq!(prompt.title, "New space on devbox");
         assert_eq!(prompt.text, "/data00/codes/gateway");
+    }
+
+    #[test]
+    fn wrap_display_handles_cjk_and_ascii_boundaries_safely() {
+        assert_eq!(wrap_display("hello world foo bar", 10, 2), vec!["hello", "world foo…"]);
+        assert_eq!(wrap_display("修复侧边栏点击折叠误触发问题", 10, 2), vec!["修复侧边栏", "点击折叠…"]);
+        assert_eq!(wrap_display("311 项单测与 clippy 零告警", 30, 3), vec!["311 项单测与 clippy 零告警"]);
+        assert!(wrap_display("中文", 1, 2).is_empty(), "single char wider than width never loops");
+        assert!(wrap_display("hello", 10, 0).is_empty());
+    }
+
+    #[test]
+    fn context_preview_card_follows_hover_and_keyboard_without_switching_workspace_and_fits_bounds() {
+        let mut app = App::new();
+        let now = crate::app::now_ms();
+        let mk_tab = |id: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                "",
+                crate::layout::Pane { id: format!("p-{id}"), terminal: term.into(), size: Default::default(), name: String::new() },
+            )
+        };
+        let mut sp1 = crate::workspace::Space::new("sp1", "hctui", "/data00/codes/hctui", None, mk_tab("tb1", "t-work"));
+        sp1.tabs.push(mk_tab("tb2", "t-done"));
+        sp1.tabs.push(mk_tab("tb3", "t-plain"));
+        let sp2 = crate::workspace::Space::new("sp2", "billing", "/data00/codes/billing", None, mk_tab("tb4", "t-blk"));
+        app.ws.add_space(sp1);
+        app.ws.add_space(sp2);
+        app.ws.active = Some("sp1".into());
+        app.space_branches.insert("sp1".into(), "feat/context-card".into());
+        app.space_branches.insert("sp2".into(), "fix/invoice-lock".into());
+
+        let mut work = Terminal {
+            address: "t-work".into(),
+            agent: "claude".into(),
+            state: "working".into(),
+            live: true,
+            cwd: "/data00/codes/hctui".into(),
+            status_ms: now - 120_000,
+            turn: 2,
+            ..Default::default()
+        };
+        work.labels.insert(crate::model::LABEL_GOAL.into(), "实现上下文预览卡".into());
+        work.labels.insert(crate::model::LABEL_SUMMARY.into(), "正在编写 UI 渲染与单测".into());
+
+        let mut done = Terminal {
+            address: "t-done".into(),
+            agent: "claude".into(),
+            state: "done".into(),
+            live: true,
+            cwd: "/data00/codes/hctui".into(),
+            status_ms: now - 180_000,
+            turn: 3,
+            ..Default::default()
+        };
+        done.labels.insert(crate::model::LABEL_GOAL.into(), "修复拖拽排序误触发".into());
+        done.labels.insert(crate::model::LABEL_SUMMARY.into(), "311 项单测与 clippy 零告警，已提 PR #8".into());
+
+        let mut blk = Terminal {
+            address: "t-blk".into(),
+            agent: "codex".into(),
+            state: "blocked".into(),
+            live: true,
+            cwd: "/data00/codes/billing".into(),
+            status_ms: now - 60_000,
+            turn: 1,
+            ..Default::default()
+        };
+        blk.labels.insert(crate::model::LABEL_GOAL.into(), "排查账单锁冲突".into());
+        blk.labels.insert(crate::model::LABEL_SUMMARY.into(), "需要确认是否允许在线重建索引？".into());
+
+        let plain = Terminal {
+            address: "t-plain".into(),
+            agent: "claude".into(),
+            state: "idle".into(),
+            live: true,
+            cwd: "/data00/codes/hctui".into(),
+            status_ms: now - 3 * 60 * 60 * 1000,
+            ..Default::default()
+        };
+
+        for t in [work, done, blk, plain] {
+            app.model.terminals.insert(t.address.clone(), t);
+        }
+
+        let buf_text = |buf: &Buffer| -> String {
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0u16;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    out.push_str(sym);
+                    x = x.saturating_add((sym.width() as u16).max(1));
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let backend = ratatui::backend::TestBackend::new(120, 32);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        // No hover and focus is Pane -> no context preview card yet, while Pane header shows working goal.
+        let initial = buf_text(terminal.backend().buffer());
+        assert!(!initial.contains("311 项单测与 clippy 零告警"), "no card before hover/select");
+        assert!(initial.contains("claude") && initial.contains("实现上下文预览卡"), "pane header shows program + soft goal");
+
+        // Hover over the Done agent row in the Agents panel -> card pops up WITHOUT switching active space/pane.
+        let done_row = app.hits.iter().find(|(h, _)| *h == Hit::AgentRow("t-done".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column: done_row.x + 5,
+            row: done_row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.ws.active.as_deref(), Some("sp1"));
+        assert_eq!(app.focused_address().as_deref(), Some("t-work"), "hover never steals active pane");
+        let hovered = buf_text(terminal.backend().buffer());
+        assert!(hovered.contains("● Done"), "shows Done badge: {hovered}");
+        assert!(hovered.contains("修复拖拽排序误触发"), "shows Goal");
+        assert!(hovered.contains("311 项单测与 clippy"), "shows Summary");
+        assert!(hovered.contains("⎇ feat/context-card"), "shows git branch anchor");
+        assert!(hovered.contains("Enter / Click"), "shows shortcut hint");
+        // Verify selected row itself is NOT overwritten by the card (card sits right of sidebar divider).
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(app.sidebar_width, done_row.y)].symbol(), "│", "sidebar divider stays intact");
+
+        // Keyboard focus in Agents -> Up/Down selects Needs you agent without switching workspace.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = Some(Hit::AgentRow("t-blk".into()));
+        app.preview_from_cursor = true;
+        app.preview_suppressed = false;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.ws.active.as_deref(), Some("sp1"), "keyboard focus in Agents does not switch space");
+        let kb = buf_text(terminal.backend().buffer());
+        assert!(kb.contains("◉ Needs you"), "shows Needs you badge");
+        assert!(kb.contains("排查账单锁冲突"), "shows blocked agent goal");
+        assert!(kb.contains("需要确认是否允许在线重建索引"), "shows waiting question");
+        assert!(kb.contains("⎇ fix/invoice-lock"), "shows blocked agent branch");
+
+        // Agent without any context renders NO preview card.
+        app.sidebar_cursor = Some(Hit::AgentRow("t-plain".into()));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let no_ctx = buf_text(terminal.backend().buffer());
+        assert!(!no_ctx.contains("Enter / Click"), "agent without context shows no card");
+
+        // Clicking an agent row suppresses lingering hover preview until pointer moves again.
+        app.focus = Focus::Pane;
+        app.preview_from_cursor = false;
+        app.hover = Some((done_row.x + 5, done_row.y));
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: done_row.x + 5,
+            row: done_row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.preview_suppressed);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!buf_text(terminal.backend().buffer()).contains("Enter / Click"), "clicking suppresses card");
+
+        // Boundary sizes (narrow & tiny): renders safely with zero unpainted cells and zero panics.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = Some(Hit::AgentRow("t-done".into()));
+        app.preview_from_cursor = true;
+        app.preview_suppressed = false;
+        for (w, h) in [(100, 26), (52, 18), (38, 14), (24, 10), (12, 6), (4, 3)] {
+            let mut small = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            small.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 24 && h >= 10 {
+                let b = small.backend().buffer();
+                for y in 0..h {
+                    let mut x = 0u16;
+                    while x < w {
+                        let cell = &b[(x, y)];
+                        assert_ne!(cell.bg, Color::Reset, "unpainted cell at ({x},{y}) for {w}x{h}");
+                        x = x.saturating_add((cell.symbol().width() as u16).max(1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toast_includes_task_goal_and_summary_and_updates_on_label_event() {
+        let mut app = App::new();
+        app.sounds = false;
+        let mk_tab = |id: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                "",
+                crate::layout::Pane { id: format!("p-{id}"), terminal: term.into(), size: Default::default(), name: String::new() },
+            )
+        };
+        let mut sp = crate::workspace::Space::new("sp1", "hctui", "/repo", None, mk_tab("tb1", "t1"));
+        sp.tabs.push(mk_tab("tb2", "t2"));
+        app.ws.add_space(sp);
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert("t1".into(), Terminal { address: "t1".into(), agent: "claude".into(), state: "working".into(), live: true, ..Default::default() });
+        let mut t2 = Terminal { address: "t2".into(), agent: "claude".into(), state: "done".into(), live: true, turn: 2, ..Default::default() };
+        t2.labels.insert(crate::model::LABEL_GOAL.into(), "补齐单测覆盖".into());
+        app.model.terminals.insert("t2".into(), t2);
+
+        // Background agent finishes -> toast carries goal immediately.
+        app.alert_for("t2", true);
+        let toast = app.toast.as_ref().expect("done toast raised");
+        assert!(!toast.blocked);
+        assert_eq!(toast.title, "补齐单测覆盖 finished");
+
+        // Stop hook writes `hctui.summary` right afterward -> live toast updates in place!
+        app.message(crate::core::Msg::Notification(serde_json::json!({
+            "method": "event",
+            "params": {
+                "terminal": "t2",
+                "type": "labels",
+                "data": {
+                    "labels": {
+                        "hctui.goal": "补齐单测覆盖",
+                        "hctui.summary": "新增 18 项测试全部通过"
+                    }
+                }
+            }
+        })));
+        let toast = app.toast.as_ref().expect("toast preserved");
+        assert_eq!(toast.title, "补齐单测覆盖 finished");
+        assert!(toast.detail.contains("新增 18 项测试全部通过"), "detail: {}", toast.detail);
+        assert!(toast.detail.contains("hctui"), "space anchor included: {}", toast.detail);
+
+        // Draw toast and verify rendered text and clickable Hit::Toast.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut last_row = String::new();
+        let mut x = 0u16;
+        while x < 120 {
+            let sym = buf[(x, 23)].symbol();
+            last_row.push_str(sym);
+            x = x.saturating_add((sym.width() as u16).max(1));
+        }
+        assert!(last_row.contains("补齐单测覆盖 finished"), "toast title drawn: {last_row}");
+        assert!(last_row.contains("新增 18 项测试全部通过"), "toast detail drawn: {last_row}");
+        assert!(app.hits.iter().any(|(h, _)| *h == Hit::Toast));
+    }
+
+    #[test]
+    fn pane_header_preserves_program_name_shows_soft_goal_and_degrades_gracefully_when_narrow() {
+        let mut app = App::new();
+        app.sidebar_open = false;
+        let pane = crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() };
+        app.ws.add_space(crate::workspace::Space::new("sp1", "hctui", "/repo", None, crate::workspace::Tab::new("tb1", "", pane)));
+        app.ws.active = Some("sp1".into());
+        let mut t1 = Terminal {
+            address: "t1".into(),
+            agent: "claude".into(),
+            state: "working".into(),
+            live: true,
+            cwd: "/data00/codes/hctui".into(),
+            ..Default::default()
+        };
+        t1.labels.insert(crate::model::LABEL_GOAL.into(), "重构侧边栏预览卡与提示".into());
+        app.model.terminals.insert("t1".into(), t1);
+
+        let header_line = |app: &mut App, w: u16| -> String {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 12)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            let hdr = app.hits.iter().find(|(h, _)| *h == Hit::PaneHeader("p1".into())).unwrap().1;
+            let buf = terminal.backend().buffer();
+            let mut line = String::new();
+            let mut x = hdr.x;
+            while x < hdr.right() {
+                let sym = buf[(x, hdr.y)].symbol();
+                line.push_str(sym);
+                x = x.saturating_add((sym.width() as u16).max(1));
+            }
+            line
+        };
+
+        // Wide pane: program name, soft task goal, folder, status and buttons all fit cleanly.
+        let wide = header_line(&mut app, 100);
+        assert!(wide.contains("claude"), "preserves program name: {wide}");
+        assert!(wide.contains("· 重构侧边栏预览卡与提示"), "softly displays task goal: {wide}");
+        assert!(wide.contains("/data00/codes/hctui"), "keeps folder when wide: {wide}");
+        assert!(wide.contains("◐ working") && wide.contains("⊟ ⊞ ⤢ ×"), "status and buttons intact: {wide}");
+
+        // Narrow pane: omits folder first, truncates goal cleanly, keeps program name and buttons without overlap.
+        let narrow = header_line(&mut app, 36);
+        assert!(narrow.contains("claude"), "keeps program name on narrow pane: {narrow}");
+        assert!(narrow.contains("⊟ ⊞ ⤢ ×"), "buttons never overwritten on narrow pane: {narrow}");
+        assert!(narrow.contains("· 重构"), "shows truncated goal when medium-narrow: {narrow}");
+
+        // Very narrow pane (24 cols total -> 22 pane cols): omits goal cleanly while preserving program name and buttons.
+        let tiny = header_line(&mut app, 24);
+        assert!(tiny.contains("claude"), "keeps program name on tiny pane: {tiny}");
+        assert!(tiny.contains("⊟ ⊞ ⤢ ×"), "buttons intact on tiny pane: {tiny}");
+        assert!(!tiny.contains("重构"), "omits goal gracefully when too narrow: {tiny}");
     }
 }

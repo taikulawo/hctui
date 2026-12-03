@@ -269,6 +269,8 @@ pub enum Ask {
     Commit { folder: String, machine: Option<String> },
     /// A local file path to send to a terminal via `terminal.put`.
     PutFile { address: String },
+    /// A short task note / goal (`hctui.goal` label) for a terminal.
+    Goal { address: String },
     /// Run a command by name, with its arguments.
     Command(String),
 }
@@ -371,6 +373,15 @@ pub struct Menu {
 /// tab. Keep gives it a tab; close leaves it running without a view.
 pub struct Peek {
     pub address: String,
+}
+
+/// Which sidebar agent currently merits the floating context preview card,
+/// along with its on-screen anchor row and whether it sits in `Recently`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextPreview {
+    pub address: String,
+    pub row_rect: Rect,
+    pub is_recent: bool,
 }
 
 /// A toast: an agent needs you or finished, drawn for a few seconds, click to
@@ -597,6 +608,12 @@ pub struct App {
     pub folded_agents_list: std::collections::BTreeSet<String>,
     /// The row with the pointer, for the pin button that shows on hover.
     pub agents_hover: Option<String>,
+    /// True when the latest sidebar interaction came from keyboard `↑↓` rather
+    /// than mouse motion, so the context preview card follows the keyboard cursor.
+    pub preview_from_cursor: bool,
+    /// Suppresses hover-triggered context preview after clicking into a pane or
+    /// typing until the pointer moves again or keyboard sidebar navigation resumes.
+    pub preview_suppressed: bool,
     /// The agents panel's rows as last drawn, top to bottom: what ↑↓ walk.
     pub agents_rows: Vec<Hit>,
     /// Earliest ms-since-epoch at which a `Recently` entry expires into `Idle`,
@@ -719,6 +736,8 @@ impl App {
             agents_sort: crate::agents::Sort::Priority,
             folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
+            preview_from_cursor: false,
+            preview_suppressed: false,
             agents_rows: Vec::new(),
             recent_expiry_ms: None,
             recent_dismissed: BTreeMap::new(),
@@ -1134,6 +1153,96 @@ impl App {
         true
     }
 
+    /// Resolves which sidebar agent (hovered by mouse or selected by keyboard
+    /// `↑↓`) should show the compact floating context preview card. Pure
+    /// decision logic with no IO so it tests without a terminal.
+    pub fn context_preview(
+        &self,
+        sidebar_hits: &[(Hit, Rect)],
+        list: &crate::agents::List,
+    ) -> Option<ContextPreview> {
+        if !self.sidebar_open
+            || self.help
+            || self.upload_open
+            || self.settings_open
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.palette.is_some()
+            || self.new_menu.is_some()
+            || self.menu.is_some()
+            || self.peek.is_some()
+            || self.sidebar_drag
+            || self.divider_drag.is_some()
+            || self.pane_drag.is_some()
+            || self.tab_drag.is_some()
+            || self.space_drag.is_some()
+        {
+            return None;
+        }
+
+        let find_agent_row = |addr: &str| -> Option<Rect> {
+            sidebar_hits
+                .iter()
+                .find(|(h, _)| matches!(h, Hit::AgentRow(a) | Hit::SubRow(a) if a == addr))
+                .map(|(_, r)| *r)
+        };
+        let resolve_space_tab = |tab_id: &str| -> Option<String> {
+            list.space_active
+                .values()
+                .flat_map(|s| s.tabs.iter())
+                .find(|t| t.tab_id == tab_id)
+                .map(|t| t.agent.clone().unwrap_or_else(|| t.terminal.clone()))
+        };
+
+        let cursor_candidate = match (self.focus, self.sidebar_cursor.as_ref()) {
+            (Focus::Agents, Some(Hit::AgentRow(addr) | Hit::SubRow(addr))) => {
+                find_agent_row(addr).map(|r| (addr.clone(), r))
+            }
+            (Focus::Sidebar, Some(Hit::SpaceTab(tab_id))) => sidebar_hits
+                .iter()
+                .find(|(h, _)| matches!(h, Hit::SpaceTab(id) if id == tab_id))
+                .and_then(|(_, r)| resolve_space_tab(tab_id).map(|addr| (addr, *r))),
+            _ => None,
+        };
+
+        let hover_candidate = if self.preview_suppressed {
+            None
+        } else if let Some((hx, hy)) = self.hover {
+            let hit = sidebar_hits.iter().rev().find(|(_, r)| r.contains((hx, hy).into()));
+            match hit {
+                Some((
+                    Hit::AgentRow(addr)
+                    | Hit::SubRow(addr)
+                    | Hit::PinAgent(addr)
+                    | Hit::FoldAgent(addr)
+                    | Hit::DismissRecent(addr),
+                    r,
+                )) => Some((addr.clone(), find_agent_row(addr).unwrap_or(*r))),
+                Some((Hit::SpaceTab(tab_id), r)) => resolve_space_tab(tab_id).map(|addr| (addr, *r)),
+                _ => None,
+            }
+        } else if let Some(addr) = self.agents_hover.as_deref() {
+            find_agent_row(addr).map(|r| (addr.to_string(), r))
+        } else {
+            None
+        };
+
+        let (address, row_rect) = if self.preview_from_cursor && matches!(self.focus, Focus::Agents | Focus::Sidebar) {
+            cursor_candidate.or(hover_candidate)?
+        } else {
+            hover_candidate.or(cursor_candidate)?
+        };
+
+        if !self.model.terminals.get(&address).is_some_and(Terminal::has_context) {
+            return None;
+        }
+        let is_recent = list
+            .lines
+            .iter()
+            .any(|l| matches!(l, crate::agents::Line::Agent { address: a, recent: true, .. } if a == &address));
+        Some(ContextPreview { address, row_rect, is_recent })
+    }
+
     // ---- core messages ---------------------------------------------------
 
     /// Applies one core message. True when the screen changed.
@@ -1217,6 +1326,16 @@ impl App {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                        }
+                        // If a live toast belongs to this agent, refresh its title/detail
+                        // so a Stop/Notification hook label arriving right after `turn`
+                        // surfaces immediately without resetting the timer.
+                        if let Some(blocked) = self.toast.as_ref().filter(|t| t.address == address).map(|t| t.blocked)
+                            && let Some((title, detail)) = self.toast_text(&address, blocked)
+                            && let Some(toast) = self.toast.as_mut()
+                        {
+                            toast.title = title;
+                            toast.detail = detail;
                         }
                         // The label was this screen's write landing: it owes
                         // nothing more, and a "done" just turned "idle".
@@ -2206,19 +2325,59 @@ impl App {
                 self.ws.unsettle(&id);
             }
         }
-        let name = terminal.display().to_string();
-        let place = self
+        let Some((title, detail)) = self.toast_text(address, blocked) else { return };
+        self.toast = Some(Toast { title, detail, address: address.into(), blocked, until: now_ms() + 8_000 });
+    }
+
+    /// Formats the title and detail line of an attention toast for `address`,
+    /// preferring manual names over `hctui.goal` and attaching `hctui.summary`
+    /// (or OSC 7501 `message`) when available.
+    pub(crate) fn toast_text(&self, address: &str, blocked: bool) -> Option<(String, String)> {
+        let terminal = self.model.terminals.get(address)?;
+        let (explicit_name, space_label, fallback_place) = self
             .ws
             .pane_of(address)
             .and_then(|pane| {
                 let space = self.ws.space_of_pane(&pane.id)?;
                 let tab = space.tab_of(&pane.id)?;
-                Some(format!("{} / {}", space.label(), tab.label(space)))
+                let single = tab.root.panes().len() == 1;
+                let explicit = (!pane.name.is_empty())
+                    .then(|| pane.name.clone())
+                    .or_else(|| (single && !tab.name.is_empty()).then(|| tab.name.clone()))
+                    .or_else(|| (!terminal.name.is_empty()).then(|| terminal.name.clone()));
+                Some((explicit, Some(space.label()), format!("{} / {}", space.label(), tab.label(space))))
             })
-            .unwrap_or_default();
-        let (title, detail) =
-            if blocked { (format!("{name} needs you"), place) } else { (format!("{name} finished"), place) };
-        self.toast = Some(Toast { title, detail, address: address.into(), blocked, until: now_ms() + 8_000 });
+            .unwrap_or_else(|| {
+                let explicit = (!terminal.name.is_empty()).then(|| terminal.name.clone());
+                (explicit, None, String::new())
+            });
+        let goal = terminal.goal();
+        let subject = explicit_name.as_deref().or(goal).unwrap_or_else(|| terminal.display());
+        let title = if blocked { format!("{subject} needs you") } else { format!("{subject} finished") };
+
+        let mut parts: Vec<&str> = Vec::new();
+        if explicit_name.is_some()
+            && let Some(g) = goal
+            && Some(g) != explicit_name.as_deref()
+        {
+            parts.push(g);
+        }
+        if let Some(summary) = terminal.context_summary() {
+            parts.push(summary);
+        }
+        let detail = if parts.is_empty() {
+            fallback_place
+        } else {
+            let mut out = parts.join(" · ");
+            if let Some(space) = space_label.as_deref()
+                && !space.is_empty()
+            {
+                out.push_str(" · ");
+                out.push_str(space);
+            }
+            out
+        };
+        Some((title, detail))
     }
 
     /// Writes `herdr.seen=<turn>` for an agent a person is looking at, raising
