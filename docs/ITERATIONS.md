@@ -3,6 +3,37 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - terminals draw on the theme's colors; graphite's tones restored
+
+- Commit: `3c3d9eb` (`fix: draw terminals on the theme's colors, and restore graphite's measured tones`)
+- Changed: the terminal grid was painted on `vt::DEFAULT_BG` (`#282c34`,
+  Ghostty's), a lighter block inside the pane card, and a program's color
+  query got the emulator's built-in white rather than the theme's text; the
+  pane looked washed out and its text dimmer than the app's. `Theme` gains
+  `terminal_foreground` (each theme's theme-file foreground: graphite
+  `#d2d4d9`, ink `#cdd6e4`, moss `#cdd7ce`, paper `#25272c`, atom-one-dark
+  `#abb2bf`); `App::apply_terminal_colors` hands every view
+  `(terminal_foreground, background)` through `View::set_theme_colors`, called
+  on attach (`view_mut`), at start, after `reload_config`, after any
+  `run_action` that changed the theme, and after the settings sheet's ↑/↓;
+  `draw_terminal` paints blank cells, padding and the cursor's background
+  with `t.background`. Graphite's palette goes back to the app's resolved
+  values (its embedded settings table and a `herdr-app shot` agree): chrome
+  `#101114`, canvas `#131518`, background/surface `#17191d`, foreground
+  `#eeeeef`, muted `#98999b`, dim `#696a6d`, accent `#96b2d7`, border
+  `#2d2f32`, input `#38393d`, hover `#242629`, selected/pill `#2c2e31`,
+  blocked `#f0705f`, done `#76a8ff` — undoing the drift `cdabc66` introduced.
+  `vt::Terminal::display_colors` exposes the defaults in force.
+- Verified: `cargo test --lib` 198 pass; the one failure
+  (`a_typed_folder_is_checked_before_a_space_starts_in_it`, `/etc/hostname`
+  on macOS) fails on `master` too. `cargo test --test window` 56 pass; its
+  one failure (`a_new_tab_starts_in_the_focused_terminals_folder`) and the
+  `panels`/`workspace` folder-and-commit failures fail identically on
+  `master`. `cargo clippy --all-targets -- -D warnings` is clean. A
+  `TestBackend` render showed the pane body's blank cells at `#17191d` and a
+  theme switch (key and reload) repainting an already-made screen.
+- Revert: `git revert 3c3d9eb`
+
 ## 2026-12-03 - FEATURES says where a stale "working" comes from
 
 - Commit: `483fc03` (`docs: note nested working rows and that status is the core's last report`)
