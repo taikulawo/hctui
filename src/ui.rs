@@ -137,7 +137,7 @@ fn follow_range(current: u16, target_start: u16, target_len: u16, visible: u16, 
 
 /// The sidebar: a title band, then two stacked sections — spaces (with each
 /// space's active working agents and terminals nested directly underneath) and
-/// the agents panel (Pinned, Needs you, Done, Working, Recently, Idle) under a
+/// the agents panel (Pinned, Needs you, Done, Recently, Working, Idle) under a
 /// hairline divider.
 fn draw_sidebar(
     f: &mut Frame,
@@ -401,7 +401,7 @@ fn draw_spaces(
     app.sidebar_rows = nav_rows;
 }
 
-/// The agents panel: Pinned, Needs you, Done, Working, Recently and Idle agents,
+/// The agents panel: Pinned, Needs you, Done, Recently, Working and Idle agents,
 /// grouped by priority or by space, with smooth scrolling when the list
 /// overflows its section.
 fn draw_agents_panel(
@@ -3944,7 +3944,7 @@ mod tests {
                 Hit::SpaceTab("tb6".into()),
             ]
         );
-        // 2. Agents panel lists Needs you, Done, Working, Recently, Idle: the
+        // 2. Agents panel lists Needs you, Done, Recently, Working, Idle: the
         //    working agents also show here even though their tabs nest under spaces.
         assert_eq!(
             app.agents_rows,
@@ -3953,12 +3953,12 @@ mod tests {
                 Hit::AgentRow("t-blk".into()),
                 Hit::FoldGroup("sec-3".into()),
                 Hit::AgentRow("t-done".into()),
+                Hit::FoldGroup("sec-recent".into()),
+                Hit::AgentRow("t-rec".into()),
                 Hit::FoldGroup("sec-2".into()),
                 Hit::AgentRow("t-gw".into()),
                 Hit::AgentRow("t-work".into()),
                 Hit::SubRow("t-sub".into()),
-                Hit::FoldGroup("sec-recent".into()),
-                Hit::AgentRow("t-rec".into()),
                 Hit::FoldGroup("sec-1".into()),
                 Hit::AgentRow("t-idle".into()),
             ]

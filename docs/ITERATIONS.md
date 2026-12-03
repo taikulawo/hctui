@@ -3,6 +3,22 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - the Agents panel puts Working below Recently
+
+- Commit: `0686b99` (`fix: list the agents panel's working section below recently`)
+- Changed: the priority order is now `Pinned`, `Needs you`, `Done`,
+  `Recently`, `Working`, `Idle`. `agents::build` groups the `Working` bucket
+  after the `Recently`/`Idle` split instead of inside the `2..=4` loop, and
+  `order` (the Alt+Up/Down walk) follows the same top-to-bottom order.
+  Doc comments, `docs/FEATURES.md`, and the section-order assertions in the
+  unit, `keys` and `ui` tests were updated to match.
+- Verified: `cargo test` — 193 lib tests pass; the one remaining lib failure
+  (`a_typed_folder_is_checked_before_a_space_starts_in_it`, `/etc/hostname`
+  missing on macOS) and the sandbox-dependent integration failures fail
+  identically on `master`. `cargo clippy --all-targets -- -D warnings` is
+  clean.
+- Revert: `git revert 0686b99`
+
 ## 2026-12-03 - the Agents panel lists Working again
 
 - Commit: `633a062` (`feat: list working agents in the agents panel again`)
