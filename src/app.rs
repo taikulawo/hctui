@@ -562,8 +562,8 @@ pub struct App {
     pub last_press: Option<((u16, u16), std::time::Instant)>,
     /// A tab picked up by a press, to reorder if released over another tab.
     pub tab_drag: Option<String>,
-    /// A space picked up by a press, to reorder within its machine.
-    pub space_drag: Option<String>,
+    /// A space picked up by a press `(space_id, moved)`, to reorder if dragged over another space.
+    pub space_drag: Option<(String, bool)>,
     /// A pane shown another terminal by `terminal.show`: the one it had, to
     /// go back to.
     pub showing: HashMap<String, String>,

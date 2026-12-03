@@ -1424,7 +1424,7 @@ impl App {
             Some(Hit::CloseTab(id)) => self.run_action(Action::new("tab.close").with("id", id)),
             Some(Hit::Space(id)) => {
                 // The press picks the space up, in case it is dragged to reorder.
-                self.space_drag = Some(id.clone());
+                self.space_drag = Some((id.clone(), false));
                 let has_working = self.agents_list().space_active.contains_key(&id);
                 self.switch_space(id.clone());
                 if has_working {
@@ -1986,7 +1986,13 @@ impl App {
             }
             return false;
         }
-        if self.tab_drag.is_some() || self.space_drag.is_some() {
+        if self.tab_drag.is_some() {
+            // The drop point is read on release.
+            self.hover = Some((x, y));
+            return true;
+        }
+        if let Some((_, dragged)) = self.space_drag.as_mut() {
+            *dragged = true;
             // The drop point is read on release.
             self.hover = Some((x, y));
             return true;
@@ -2057,7 +2063,9 @@ impl App {
                 }
             }
         }
-        if let Some(from) = self.space_drag.take() {
+        if let Some((from, dragged)) = self.space_drag.take()
+            && dragged
+        {
             let over = self.hover.and_then(|(x, y)| self.at(x, y));
             if let Some(Hit::Space(to) | Hit::FoldSpace(to)) = over
                 && to != from
@@ -3447,5 +3455,30 @@ mod tests {
         assert_eq!(app.ws.active.as_deref(), Some("sp1"));
         assert_eq!(app.focused_address().as_deref(), Some("tc1"));
         assert_eq!(app.focus, Focus::Pane);
+
+        // Clicking a space near the bottom of a scrolled list folds it without accidentally
+        // reordering spaces when the redraw shifts rows beneath the stationary cursor before Up.
+        let order_before: Vec<String> = app.ws.spaces.iter().map(|s| s.id.clone()).collect();
+        app.sidebar_scroll_follow = false;
+        app.sidebar_scroll = 99;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let sp7_rect = app.hits.iter().find(|(h, _)| *h == Hit::Space("sp7".into())).unwrap().1;
+        app.hover = Some((sp7_rect.x + 4, sp7_rect.y));
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sp7_rect.x + 4,
+            row: sp7_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.folded_spaces.contains("sp7"));
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sp7_rect.x + 4,
+            row: sp7_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let order_after: Vec<String> = app.ws.spaces.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(order_after, order_before, "plain click to fold must not reorder spaces");
     }
 }
