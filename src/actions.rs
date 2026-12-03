@@ -14,8 +14,16 @@ impl App {
     /// Carries out one action. Errors are reported in the status line, as the
     /// app's toasts report them; nothing is guessed about the core's answer.
     pub fn run_action(&mut self, action: Action) -> bool {
+        let before = self.theme.clone();
         match self.dispatch(&action) {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                // A theme change is the screen's too: the terminals draw on its
+                // colors from the next frame on.
+                if self.theme != before {
+                    self.apply_terminal_colors();
+                }
+                changed
+            }
             Err(why) => {
                 self.notice = Some(why);
                 true

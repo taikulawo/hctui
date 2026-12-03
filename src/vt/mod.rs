@@ -22,8 +22,9 @@ use alacritty_terminal::vte::ansi::{
 
 pub type Rgb = [u8; 3];
 
-/// The colors a program sees until the viewer says its own: Ghostty's
-/// defaults, so a pane looks the same as it did when this drew with Ghostty.
+/// The colors a screen starts with, before its viewer says its own: Ghostty's
+/// defaults. The window always says its theme's, so these only stand in for a
+/// screen nobody has shown yet.
 pub const DEFAULT_FG: Rgb = [0xff, 0xff, 0xff];
 pub const DEFAULT_BG: Rgb = [0x28, 0x2c, 0x34];
 
@@ -276,6 +277,16 @@ impl Terminal {
 
     pub fn size(&self) -> (u16, u16) {
         (self.term.columns() as u16, self.term.screen_lines() as u16)
+    }
+
+    /// The default colors in force: the viewer's when it gave them, else the
+    /// built-in ones.
+    pub fn display_colors(&self) -> (Rgb, Rgb) {
+        let colors = self.term.colors();
+        (
+            colors[NamedColor::Foreground].map_or(self.default_fg, to_rgb),
+            colors[NamedColor::Background].map_or(self.default_bg, to_rgb),
+        )
     }
 
     /// A DEC private mode (1000: mouse clicks, 1004: focus, 2004: bracketed paste).

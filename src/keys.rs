@@ -97,12 +97,14 @@ impl App {
                     let idx = themes.iter().position(|(n, _)| *n == self.theme).unwrap_or(0);
                     let prev = themes[(idx + themes.len() - 1) % themes.len()].0;
                     self.theme = prev.into();
+                    self.apply_terminal_colors();
                 }
                 KeyCode::Down | KeyCode::Char('j') if self.settings_section == "look" => {
                     let themes = crate::theme::THEMES;
                     let idx = themes.iter().position(|(n, _)| *n == self.theme).unwrap_or(0);
                     let next = themes[(idx + 1) % themes.len()].0;
                     self.theme = next.into();
+                    self.apply_terminal_colors();
                 }
                 KeyCode::Char(' ') if self.settings_section == "alerts" => {
                     self.sounds = !self.sounds;

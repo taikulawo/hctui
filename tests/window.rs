@@ -641,6 +641,36 @@ fn a_send_binding_types_into_the_program() {
 }
 
 #[test]
+fn a_theme_change_recolors_a_terminal_already_on_screen() {
+    let session = Session::new();
+    let address = session.run_showing(&["sh", "-c", &marker("x")], "x");
+    let mut window = Window::open(&session);
+    window.until("the pane", |w| w.app.views.contains_key(&address));
+
+    // The pane's floor is graphite's, as the app draws its terminals.
+    let bg = |w: &mut Window| {
+        w.draw();
+        w.app.views.get_mut(&address).unwrap().screen.display_colors().1
+    };
+    assert_eq!(bg(&mut window), hctui::theme::rgb(hctui::theme::GRAPHITE.background));
+
+    // A theme change made by a key (the settings sheet's ↑/↓) reaches the
+    // screen already made, not just the next one.
+    window.app.run_action(hctui::command::Action::new("app.settings"));
+    window.draw();
+    window.press(KeyCode::Down, NONE);
+    let name = window.app.theme.clone();
+    let theme = hctui::theme::by_name(&name).expect("a theme the sheet offered");
+    assert_eq!(bg(&mut window), hctui::theme::rgb(theme.background), "{name}'s floor");
+
+    // So does a theme named by settings.json on reload.
+    let config_dir = session.root.join("config").join("hctui");
+    std::fs::write(config_dir.join("settings.json"), r#"{"theme":"moss"}"#).unwrap();
+    window.app.run_action(hctui::command::Action::new("app.reload_config"));
+    assert_eq!(bg(&mut window), hctui::theme::rgb(hctui::theme::MOSS.background), "moss's floor");
+}
+
+#[test]
 fn the_escape_hatch_always_resets_the_screen() {
     let session = Session::new();
     session.run_showing(&["sh", "-c", &marker("x")], "x");

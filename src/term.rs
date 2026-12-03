@@ -33,6 +33,9 @@ pub struct View {
     pub ended: Option<String>,
     /// The terminal's title, for the tab bar.
     pub title: String,
+    /// The default colors the theme gave this screen (foreground, background),
+    /// as last handed to the emulator; `None` until a theme did.
+    pub display: Option<(crate::vt::Rgb, crate::vt::Rgb)>,
 }
 
 impl View {
@@ -49,7 +52,21 @@ impl View {
             dirty: true,
             ended: None,
             title: String::new(),
+            display: None,
         }
+    }
+
+    /// The theme's terminal colors: what a blank cell is drawn on and what a
+    /// program is told its default text is. The emulator takes them once (they
+    /// answer the program's color queries), so they are only sent when the
+    /// theme changes.
+    pub fn set_theme_colors(&mut self, fg: crate::vt::Rgb, bg: crate::vt::Rgb) {
+        if self.display == Some((fg, bg)) {
+            return;
+        }
+        self.display = Some((fg, bg));
+        self.screen.set_display(Some(fg), Some(bg), None, None);
+        self.dirty = true;
     }
 
     /// Asks the core to stream this terminal, with the pane's current size.

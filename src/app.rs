@@ -899,6 +899,7 @@ impl App {
         }
         self.prune_views();
         self.attach_all();
+        self.apply_terminal_colors();
         self.subscribe();
         // Ask once for any document not already read synchronously above; from
         // here on, the core's `doc` events drive re-reads, never a timer.
@@ -1090,11 +1091,23 @@ impl App {
             self.attach(address);
         }
         let core = self.core.as_ref();
+        let theme = self.theme_obj();
         let view = self.views.get_mut(address).expect("just attached");
+        view.set_theme_colors(crate::theme::rgb(theme.terminal_foreground), crate::theme::rgb(theme.background));
         if let Some(core) = core {
             view.resize(core, cols, rows);
         }
         view
+    }
+
+    /// Hands the theme's terminal colors to every view, so a theme change shows
+    /// on screens already made as well as on the next ones drawn.
+    pub fn apply_terminal_colors(&mut self) {
+        let theme = self.theme_obj();
+        let (fg, bg) = (crate::theme::rgb(theme.terminal_foreground), crate::theme::rgb(theme.background));
+        for view in self.views.values_mut() {
+            view.set_theme_colors(fg, bg);
+        }
     }
 
     // ---- what is on screen ------------------------------------------------
@@ -2525,6 +2538,7 @@ impl App {
             return "no config folder to read".into();
         };
         let config = self.apply_config(crate::config::Config::load_from(&dir));
+        self.apply_terminal_colors();
         match config.errors.first() {
             Some(error) => format!("{error}; what was in force stays"),
             None => "config reloaded".into(),

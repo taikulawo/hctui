@@ -1744,7 +1744,10 @@ fn draw_terminal(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, address: O
             target.set_char(ch);
         }
     });
-    let bg = Color::Rgb(meta.default_bg[0], meta.default_bg[1], meta.default_bg[2]);
+    // The pane's floor is the theme's, as the app draws its terminals on the
+    // theme's `background`: the emulator's own default (`#282c34`) would lift
+    // the grid off the card it floats on.
+    let bg = t.background;
     // Paint any padding cells beyond the emulator's grid so nothing stays Reset.
     if meta.cols < cols {
         buf.set_style(
@@ -3534,6 +3537,7 @@ fn ask_label(ask: &Ask) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::View;
 
     #[test]
     fn the_home_folder_reads_as_a_tilde() {
@@ -4527,6 +4531,46 @@ mod tests {
         assert!(last_row.contains("补齐单测覆盖 finished"), "toast title drawn: {last_row}");
         assert!(last_row.contains("新增 18 项测试全部通过"), "toast detail drawn: {last_row}");
         assert!(app.hits.iter().any(|(h, _)| *h == Hit::Toast));
+    }
+
+    /// The app draws a terminal on the theme's `background`, not on the
+    /// emulator's own default: a blank cell of the grid is the pane's floor,
+    /// so the pane reads as one plane instead of a lighter block inside it.
+    #[test]
+    fn a_terminal_draws_on_the_themes_background_and_gives_its_text_the_themes_color() {
+        let mut app = App::new();
+        app.sidebar_open = false;
+        let pane = crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() };
+        app.ws.add_space(crate::workspace::Space::new("sp1", "hctui", "/repo", None, crate::workspace::Tab::new("tb1", "", pane)));
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert("t1".into(), Terminal { address: "t1".into(), live: true, ..Default::default() });
+        let mut view = View::new("t1", 80, 24);
+        view.screen.write(b"\x1b[Hhi");
+        app.views.insert("t1".into(), view);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let t = app.theme_obj();
+        let buf = terminal.backend().buffer();
+        let grid = app.hits.iter().find(|(h, _)| *h == Hit::Pane("p1".into())).map(|(_, r)| *r).unwrap();
+
+        // A blank cell on the grid's first row, past the typed text, is the theme's floor.
+        let blank = &buf[(grid.x + 5, grid.y)];
+        assert_eq!(blank.bg, t.background, "the terminal's floor is the theme's background");
+        assert_ne!(blank.bg, Color::Rgb(0x28, 0x2c, 0x34), "not the emulator's own default");
+
+        // The screen was told the theme's default text, so the emulator answers
+        // a program's color query with the theme's, not its built-in white.
+        let (fg, bg) = app.views.get_mut("t1").unwrap().screen.display_colors();
+        assert_eq!(bg, crate::theme::rgb(t.background));
+        assert_eq!(fg, crate::theme::rgb(t.terminal_foreground));
+
+        // Changing the theme recolors a screen that is already made.
+        app.theme = "moss".into();
+        app.apply_terminal_colors();
+        let (fg, bg) = app.views.get_mut("t1").unwrap().screen.display_colors();
+        assert_eq!(bg, crate::theme::rgb(crate::theme::MOSS.background), "the next theme's floor");
+        assert_eq!(fg, crate::theme::rgb(crate::theme::MOSS.terminal_foreground), "the next theme's text");
     }
 
     #[test]
