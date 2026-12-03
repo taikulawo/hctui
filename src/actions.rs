@@ -1339,7 +1339,15 @@ impl App {
         machine: Option<String>,
         place: Place,
     ) -> Result<bool, String> {
-        let mut params = json!({"no_parent": true, "keep": true});
+        // hctui embeds `alacritty_terminal` and does not render Kitty graphics
+        // or Sixel. Overriding herdr-core's default `TERM_PROGRAM=ghostty`
+        // prevents child TUIs from reserving blank rows for Kitty image
+        // previews that cannot be drawn here.
+        let mut params = json!({
+            "no_parent": true,
+            "keep": true,
+            "env": { "TERM_PROGRAM": "alacritty" },
+        });
         // The labels tell every client (and the core's picker) where it lives
         // before this screen has written its document.
         let mut labels = serde_json::Map::new();

@@ -1504,3 +1504,22 @@ fn http_upload_server_stages_file_and_pastes_path() {
     assert!(window.app.run_action(hctui::command::Action::new("terminal.upload").with("stop", true)));
     assert!(window.app.upload.is_none());
 }
+
+#[test]
+fn spawned_terminals_advertise_alacritty_instead_of_ghostty() {
+    let session = Session::new();
+    session.run_showing(&["sh", "-c", &marker("base")], "base");
+    let mut window = Window::open(&session);
+    window.until("the initial pane", |w| w.screen().contains("base"));
+
+    // Spawn a new tab through hctui itself (`tab.new` -> `spawn_terminal`).
+    assert!(window.app.run_action(
+        hctui::command::Action::new("tab.new").with(
+            "argv",
+            serde_json::json!(["sh", "-c", "printf 'TP_%s:%s\\n' IS \"$TERM_PROGRAM\"; sleep 60"]),
+        ),
+    ));
+    window.until("spawned tab reports TERM_PROGRAM", |w| w.screen().contains("TP_IS:"));
+    let screen = window.screen();
+    assert!(screen.contains("TP_IS:alacritty"), "hctui should advertise alacritty, not ghostty:\n{screen}");
+}
