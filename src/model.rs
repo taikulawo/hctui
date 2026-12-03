@@ -658,6 +658,22 @@ pub(crate) fn home_dir() -> &'static str {
     HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default()).as_str()
 }
 
+/// This computer's hostname, for the git identity a commit falls back to.
+/// Read once: it does not change while the window runs.
+pub(crate) fn hostname() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".into())
+    })
+    .as_str()
+}
+
 /// The last part of a folder, `~` for home.
 pub fn folder_name(path: &str) -> String {
     let home = home_dir();

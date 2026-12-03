@@ -65,7 +65,13 @@ fn a_split_starts_in_the_pane_it_splits_folder() {
         .and_then(|t| t.root.panes().into_iter().find(|p| p.terminal != address))
         .map(|p| p.terminal.clone())
         .expect("the split pane's terminal");
-    common::wait_until("the split's folder", || session.json(&["get", &split])["cwd"] == *folder.to_string_lossy());
+    // Compare the real paths: on macOS `/var` is a symlink, so the core
+    // answers `/private/var/tmp/...` for a folder the test made as `/var/tmp/...`.
+    let want = std::fs::canonicalize(&folder).expect("the folder resolves");
+    common::wait_until("the split's folder", || {
+        session.json(&["get", &split])["cwd"].as_str().and_then(|cwd| std::fs::canonicalize(cwd).ok())
+            == Some(want.clone())
+    });
 }
 
 #[test]
@@ -818,7 +824,13 @@ fn a_closed_space_can_be_reopened() {
     window.app.run_action(hctui::command::Action::new("space.reopen"));
     window.until("it opened again", |w| w.app.ws.spaces.len() == 1);
     let space = window.app.ws.space().expect("a space");
-    assert_eq!(space.folder, folder.to_str().unwrap(), "in the same folder");
+    // The core reports the real path (`/private/var/...` on macOS), so compare
+    // resolved folders rather than the `/var/tmp/...` the test made.
+    assert_eq!(
+        std::fs::canonicalize(&space.folder).ok(),
+        std::fs::canonicalize(&folder).ok(),
+        "in the same folder"
+    );
     let _ = address;
 }
 

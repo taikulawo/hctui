@@ -495,7 +495,13 @@ fn a_new_tab_starts_in_the_focused_terminals_folder() {
         .and_then(|t| t.root.panes().into_iter().next())
         .map(|p| p.terminal.clone())
         .expect("the new tab's terminal");
-    common::wait_until("the new tab's folder", || session.json(&["get", &address])["cwd"] == *folder.to_string_lossy());
+    // Compare the real paths: on macOS `/var` is a symlink, so the core
+    // answers `/private/var/tmp/...` for a folder the test made as `/var/tmp/...`.
+    let want = std::fs::canonicalize(&folder).expect("the folder resolves");
+    common::wait_until("the new tab's folder", || {
+        session.json(&["get", &address])["cwd"].as_str().and_then(|cwd| std::fs::canonicalize(cwd).ok())
+            == Some(want.clone())
+    });
 }
 
 #[test]

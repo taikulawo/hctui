@@ -2547,7 +2547,13 @@ mod tests {
         assert_eq!(folder_here("/tmp"), Ok("/tmp".into()), "an absolute folder that is there");
         let err = folder_here("/no/such/folder").unwrap_err();
         assert!(err.contains("no folder"), "{err}");
-        assert!(folder_here("/etc/hostname").unwrap_err().contains("is a file"));
+        // A path that is a file, not a folder: made here, because the obvious
+        // `/etc/hostname` is Linux-only and macOS has no such file.
+        let file = std::env::temp_dir().join(format!("hctui-a-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let err = folder_here(file.to_str().unwrap()).unwrap_err();
+        std::fs::remove_file(&file).ok();
+        assert!(err.contains("is a file"), "{err}");
         let home = std::env::var("HOME").unwrap();
         assert_eq!(folder_here("~"), Ok(home.clone()));
         assert_eq!(folder_here(""), Ok(home.clone()), "empty is the home folder");

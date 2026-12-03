@@ -224,8 +224,15 @@ pub(crate) enum Pending {
         machine: Option<String>,
         message: String,
     },
-    /// The `git commit` answer: re-read the changes.
-    Commit,
+    /// The `git commit` answer: re-read the changes. `message`, `folder` and
+    /// `machine` are kept for a retry; `ident` is the identity git said it had
+    /// none of, when it did (a retry with one never asks again).
+    Commit {
+        folder: String,
+        machine: Option<String>,
+        message: String,
+        ident: Option<(String, String)>,
+    },
     /// A worktree being made: whether its branch already exists.
     WorktreeBranch {
         folder: String,
@@ -1721,14 +1728,46 @@ impl App {
                     self.notice = Some(format!("git add failed: {}", crate::files::exec_text(result).trim()));
                     return true;
                 }
-                self.exec(json!(["git", "commit", "-m", message]), &folder, machine.as_deref(), Pending::Commit);
+                self.exec(
+                    json!(["git", "commit", "-m", message]),
+                    &folder,
+                    machine.as_deref(),
+                    Pending::Commit { folder: folder.clone(), machine: machine.clone(), message: message.clone(), ident: None },
+                );
                 true
             }
-            Some(Pending::Commit) => {
+            Some(Pending::Commit { folder, machine, message, ident }) => {
                 match &result {
                     Ok(result) if result["code"].as_i64() == Some(0) => self.notice = Some("committed".into()),
                     Ok(result) => {
-                        self.notice = Some(format!("commit failed: {}", crate::files::exec_text(result).trim()))
+                        let said = crate::files::exec_stderr(result);
+                        let said = said.trim();
+                        // A machine with no git identity cannot commit at all,
+                        // and git's answer to that is a wall of text. Say which
+                        // identity was used and commit again with it, once.
+                        match (ident, crate::files::missing_identity(said)) {
+                            (None, Some((name, email))) => {
+                                self.set_notice(format!(
+                                    "committing as {name} <{email}>; set user.name and user.email to choose"
+                                ));
+                                self.exec(
+                                    json!([
+                                        "git", "-c", format!("user.name={name}"), "-c", format!("user.email={email}"),
+                                        "commit", "-m", message
+                                    ]),
+                                    &folder,
+                                    machine.as_deref(),
+                                    Pending::Commit {
+                                        folder: folder.clone(),
+                                        machine: machine.clone(),
+                                        message: message.clone(),
+                                        ident: Some((name, email)),
+                                    },
+                                );
+                                return true;
+                            }
+                            _ => self.notice = Some(format!("commit failed: {said}")),
+                        }
                     }
                     Err(e) => self.notice = Some(format!("commit failed: {}", e.message)),
                 }
