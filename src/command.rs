@@ -211,6 +211,14 @@ pub const COMMANDS: &[Command] = &[
         "Pin an agent to the top of the agent lists, or unpin it.",
         &[("terminal", true, ""), ("pinned", true, "")],
     ),
+    cmd(
+        "terminal.goal",
+        "Set or clear a terminal's task note / goal (`hctui.goal` label, synced across clients).",
+        &[
+            ("terminal", false, "Default: the focused terminal"),
+            ("goal", false, "Short task note; empty clears it; omitted opens a prompt"),
+        ],
+    ),
     cmd("agent.next", "Show the next agent, in the order the agents list shows them.", &[]),
     cmd("agent.prev", "Show the previous agent.", &[]),
     cmd("agent.select", "Show an agent by position (1 = first).", &[("index", true, "")]),

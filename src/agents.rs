@@ -250,7 +250,7 @@ fn push_tree<'a>(
 type Placed<'a> = (&'a Terminal, Option<&'a Space>);
 
 /// What an agent row is called: an explicit pane or tab name, else the
-/// terminal's name, its live title, or its address.
+/// terminal's manual name, its `hctui.goal`, its live title, or its address.
 fn row_label<'a>(t: &'a Terminal, explicit: Option<&'a str>) -> &'a str {
     if let Some(name) = explicit {
         return name;
@@ -258,17 +258,21 @@ fn row_label<'a>(t: &'a Terminal, explicit: Option<&'a str>) -> &'a str {
     if !t.name.is_empty() {
         return &t.name;
     }
-    t.live_title().unwrap_or(&t.address)
+    t.goal().or_else(|| t.live_title()).unwrap_or(&t.address)
 }
 
 /// What a working non-agent terminal tab is called when the tab itself has no name:
-/// an explicit pane name, else its terminal name, foreground command, live title, or address.
+/// an explicit pane name, else its terminal name, its `hctui.goal`, foreground
+/// command, live title, or address.
 fn terminal_row_label(t: &Terminal, explicit: Option<&str>) -> String {
     if let Some(name) = explicit {
         return name.to_string();
     }
     if !t.name.is_empty() {
         return t.name.clone();
+    }
+    if let Some(goal) = t.goal() {
+        return goal.to_string();
     }
     if let Some(cmd) = t.working_command() {
         return cmd;
@@ -902,5 +906,73 @@ mod tests {
         w.tab_mut("sp1t0").unwrap().name = "api".into();
         let named = build_list(&m, &w, Sort::Priority);
         assert_eq!(label_of(&named, "t1"), "api");
+    }
+
+    #[test]
+    fn sidebar_rows_prefer_manual_name_over_goal_over_live_title() {
+        let mut working = agent("t1", "working");
+        working.title = "raw osc title".into();
+        working.labels.insert(crate::model::LABEL_GOAL.into(), "重构侧边栏预览卡".into());
+
+        let mut done = agent("t2", "done");
+        done.title = "raw done osc".into();
+        done.labels.insert(crate::model::LABEL_GOAL.into(), "修复鼠标拖拽排序".into());
+
+        let mut busy_term = Terminal {
+            address: "t3".into(),
+            live: true,
+            pid: Some(100),
+            argv: vec!["fish".into()],
+            foreground: Some(crate::model::Foreground {
+                pid: 201,
+                name: "cargo".into(),
+                argv: vec!["cargo".into(), "test".into()],
+                cwd: "/repo".into(),
+            }),
+            ..Terminal::default()
+        };
+        busy_term.labels.insert(crate::model::LABEL_GOAL.into(), "跑全量回归测试".into());
+
+        let mut m = model(&[working, done, busy_term]);
+        let mut w = ws(&[("sp1", &["t1", "t2", "t3"])]);
+
+        let label_of = |list: &List, addr: &str| -> String {
+            list.space_active
+                .values()
+                .flat_map(|s| s.tabs.iter())
+                .find_map(|tab| (tab.terminal == addr).then(|| tab.label.clone()))
+                .or_else(|| {
+                    list.lines.iter().find_map(|l| match l {
+                        Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap()
+        };
+
+        // Unnamed working agent, done agent, and working non-agent tab all display `hctui.goal`.
+        let list = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&list, "t1"), "重构侧边栏预览卡");
+        assert_eq!(label_of(&list, "t2"), "修复鼠标拖拽排序");
+        assert_eq!(label_of(&list, "t3"), "跑全量回归测试");
+
+        // Manual terminal name beats `hctui.goal`.
+        m.terminals.get_mut("t2").unwrap().name = "手动Agent名".into();
+        assert_eq!(label_of(&build_list(&m, &w, Sort::Priority), "t2"), "手动Agent名");
+
+        // Manual tab name beats both terminal name and `hctui.goal`.
+        w.tab_mut("sp1t0").unwrap().name = "手动Tab名".into();
+        w.tab_mut("sp1t1").unwrap().name = "手动DoneTab".into();
+        let renamed = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&renamed, "t1"), "手动Tab名");
+        assert_eq!(label_of(&renamed, "t2"), "手动DoneTab");
+
+        // Clearing `hctui.goal` falls back to live_title / working command.
+        w.tab_mut("sp1t0").unwrap().name.clear();
+        m.terminals.get_mut("t1").unwrap().labels.remove(crate::model::LABEL_GOAL);
+        m.terminals.get_mut("t3").unwrap().labels.remove(crate::model::LABEL_GOAL);
+        let fallback = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&fallback, "t1"), "raw osc title");
+        assert_eq!(label_of(&fallback, "t3"), "cargo test");
     }
 }

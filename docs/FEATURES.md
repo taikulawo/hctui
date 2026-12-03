@@ -37,6 +37,7 @@ that needs the core to know something new is a core change, not one here.
 | 13 | `terminal.park` | terminal | **done** |
 | 14 | `terminal.right_click` | to, terminal | **done** |
 | 15 | `terminal.pin` | terminal, pinned | **done**, and the row's hover pin button |
+| — | `terminal.goal` | terminal, goal | **done**, sets/clears synced `hctui.goal` task note (right-click menu, sidebar `g`, palette) |
 | 16 | `terminal.kill` | terminal | **done** |
 | 17 | `space.select` | index, id | **done** |
 | 18 | `space.next` | — | **done** |

@@ -767,6 +767,32 @@ impl App {
                 );
                 Ok(true)
             }
+            "terminal.goal" => {
+                let address = action
+                    .str("terminal")
+                    .map(str::to_owned)
+                    .or_else(|| self.focused_address())
+                    .ok_or("no terminal")?;
+                match action.args.get("goal").and_then(Value::as_str) {
+                    Some(goal) => self.set_terminal_goal(&address, goal),
+                    None => {
+                        let current = self
+                            .model
+                            .terminals
+                            .get(&address)
+                            .and_then(|t| t.goal())
+                            .unwrap_or_default()
+                            .to_string();
+                        self.open_prompt(
+                            "Set note / goal",
+                            &current,
+                            "Short task note synced across clients; empty clears it",
+                            Ask::Goal { address },
+                        );
+                        Ok(true)
+                    }
+                }
+            }
 
             // ---- agents ------------------------------------------------
             "agent.next" => self.step_agent(1),
@@ -1069,6 +1095,8 @@ impl App {
                 self.sidebar_open = true;
                 self.focus = Focus::Sidebar;
                 self.sidebar_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
                 self.sidebar_cursor = self
                     .ws
                     .active
@@ -1100,6 +1128,8 @@ impl App {
                 self.sidebar_open = true;
                 self.focus = Focus::Sidebar;
                 self.sidebar_scroll_follow = true;
+                self.preview_from_cursor = true;
+                self.preview_suppressed = false;
                 self.sidebar_cursor = self
                     .ws
                     .active
@@ -1311,6 +1341,36 @@ impl App {
         tab.name = name.to_string();
         self.reconcile_dirty = true;
         self.save_document(machine);
+        Ok(true)
+    }
+
+    /// Sets or clears `hctui.goal` on `address` locally and syncs it to the core
+    /// via `terminal.label` when connected.
+    pub(crate) fn set_terminal_goal(&mut self, address: &str, goal: &str) -> Result<bool, String> {
+        let clean: String = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(t) = self.model.terminals.get_mut(address) {
+            if clean.is_empty() {
+                t.labels.remove(crate::model::LABEL_GOAL);
+            } else {
+                t.labels.insert(crate::model::LABEL_GOAL.into(), clean.clone());
+            }
+        }
+        if let Some(blocked) = self.toast.as_ref().filter(|t| t.address == address).map(|t| t.blocked)
+            && let Some((title, detail)) = self.toast_text(address, blocked)
+            && let Some(toast) = self.toast.as_mut()
+        {
+            toast.title = title;
+            toast.detail = detail;
+        }
+        if let Some(core) = self.core.as_ref() {
+            let tag = core.new_tag();
+            self.pending.insert(tag, Pending::Label { address: address.into() });
+            core.call(
+                tag,
+                "terminal.label",
+                json!({"terminal": address, "labels": {crate::model::LABEL_GOAL: clean}}),
+            );
+        }
         Ok(true)
     }
 
@@ -1931,6 +1991,11 @@ impl App {
                 String::new(),
                 format!("Local file path to send to {address} (max 8 MB)"),
             ),
+            Ask::Goal { .. } => (
+                "Set note / goal".into(),
+                String::new(),
+                "Short task note synced across clients; empty clears it".into(),
+            ),
             Ask::TerminalOpen => ("New terminal".into(), String::new(), "A command, or empty for a shell".into()),
             Ask::Command(name) => (name.to_string(), String::new(), "Arguments".into()),
         };
@@ -2056,6 +2121,7 @@ impl App {
                 }
                 self.put_local_file(address, &line)
             }
+            Ask::Goal { address } => self.set_terminal_goal(address, &line).map(|_| ()),
             Ask::TerminalOpen => {
                 let machine = self.space().and_then(|s| s.machine.clone());
                 let space = self.ws.active.clone().unwrap_or_default();
@@ -2607,5 +2673,37 @@ mod tests {
             app.prompt.as_ref().and_then(|p| p.error.as_deref()),
             Some("not connected to core")
         );
+    }
+
+    #[test]
+    fn terminal_goal_command_sets_prompts_and_clears_note() {
+        let mut app = App::new();
+        let pane = crate::layout::Pane { id: "p1".into(), terminal: "t1".into(), size: Default::default(), name: String::new() };
+        app.ws.add_space(crate::workspace::Space::new("sp1", "hctui", "/repo", None, Tab::new("tb1", "", pane)));
+        app.ws.active = Some("sp1".into());
+        app.model.terminals.insert(
+            "t1".into(),
+            crate::model::Terminal { address: "t1".into(), agent: "claude".into(), state: "done".into(), live: true, ..Default::default() },
+        );
+
+        // Setting via action args updates `hctui.goal` and normalizes whitespace.
+        app.run_action(Action::new("terminal.goal").with("terminal", "t1").with("goal", "  修复  拖拽重排 \n 误触发 "));
+        assert_eq!(app.model.terminals["t1"].goal(), Some("修复 拖拽重排 误触发"));
+
+        // Running without `goal` opens a pre-filled `Set note / goal` prompt.
+        app.run_action(Action::new("terminal.goal").with("terminal", "t1"));
+        let prompt = app.prompt.as_ref().expect("prompt opened");
+        assert_eq!(prompt.title, "Set note / goal");
+        assert_eq!(prompt.text, "修复 拖拽重排 误触发");
+        assert_eq!(prompt.kind, Ask::Goal { address: "t1".into() });
+
+        // Submitting updated text updates the label; submitting empty clears it.
+        app.prompt.as_mut().unwrap().text = "上线前回归检查".into();
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        assert_eq!(app.model.terminals["t1"].goal(), Some("上线前回归检查"));
+
+        app.run_action(Action::new("terminal.goal").with("terminal", "t1").with("goal", "   "));
+        assert_eq!(app.model.terminals["t1"].goal(), None);
     }
 }

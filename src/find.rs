@@ -116,10 +116,16 @@ pub fn choices(model: &Model, ws: &Workspace) -> Vec<Choice> {
 pub fn picker(model: &Model, ws: &Workspace, query: &str, show_earlier: bool) -> Vec<PickerRow> {
     let q = query.trim().to_lowercase();
     let has = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
-    // A tab matches by its name or by any of its agents' names.
+    // A tab matches by its name, its goal/title, or any of its agents' names/context.
     let tab_matches = |space: &crate::workspace::Space, tab: &crate::workspace::Tab| {
-        has(&tab.label(space))
-            || tab.addresses().iter().filter_map(|a| model.terminals.get(a)).any(|t| has(t.label()) || has(&t.agent))
+        has(&model.tab_display(tab, space))
+            || has(&tab.label(space))
+            || tab.addresses().iter().filter_map(|a| model.terminals.get(a)).any(|t| {
+                has(t.label())
+                    || has(&t.agent)
+                    || t.goal().is_some_and(has)
+                    || t.context_summary().is_some_and(has)
+            })
     };
     let mut busy: Vec<(usize, &crate::workspace::Space)> = Vec::new();
     let mut quiet: Vec<(usize, &crate::workspace::Space)> = Vec::new();
@@ -162,7 +168,12 @@ pub fn picker(model: &Model, ws: &Workspace, query: &str, show_earlier: bool) ->
                     "working" => 2,
                     _ => 1,
                 });
-            out.push(PickerRow::Tab { tab: tab.id.clone(), space: space.id.clone(), label: tab.label(space), status });
+            out.push(PickerRow::Tab {
+                tab: tab.id.clone(),
+                space: space.id.clone(),
+                label: model.tab_display(tab, space),
+                status,
+            });
         }
         out
     };
