@@ -710,7 +710,7 @@ impl App {
                     return Ok(true);
                 }
                 if let Some(server) = &self.upload {
-                    crate::keys::copy(&server.url);
+                    crate::keys::copy_with(&server.url, self.copy_to_clipboard);
                     self.upload_open = true;
                     self.set_notice("upload URL copied");
                     return Ok(true);
@@ -733,7 +733,7 @@ impl App {
                     self.upload_config.host.as_deref(),
                     self.upload_config.token.as_deref(),
                 )?;
-                crate::keys::copy(&server.url);
+                crate::keys::copy_with(&server.url, self.copy_to_clipboard);
                 self.upload = Some(server);
                 self.upload_open = true;
                 Ok(true)
@@ -2190,7 +2190,7 @@ impl App {
         if text.is_empty() {
             return Ok(false);
         }
-        crate::keys::copy(&text);
+        crate::keys::copy_with(&text, self.copy_to_clipboard);
         self.notice = Some(format!("copied {} characters", text.chars().count()));
         Ok(true)
     }

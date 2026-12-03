@@ -66,7 +66,7 @@ impl App {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.upload_open = false,
                 KeyCode::Char('c') if !ctrl => {
                     if let Some(server) = &self.upload {
-                        copy(&server.url);
+                        copy_with(&server.url, self.copy_to_clipboard);
                         self.set_notice("upload URL copied");
                     }
                 }
@@ -1266,7 +1266,7 @@ impl App {
             match self.at(x, y) {
                 Some(Hit::UploadCopy) => {
                     if let Some(server) = &self.upload {
-                        copy(&server.url);
+                        copy_with(&server.url, self.copy_to_clipboard);
                         self.set_notice("upload URL copied");
                     }
                 }
@@ -1497,14 +1497,14 @@ impl App {
             Some(Hit::MachineLogin(machine)) => {
                 // The app copies the login command for the person to run.
                 let command = format!("hc machine login {machine}");
-                copy(&command);
+                copy_with(&command, self.copy_to_clipboard);
                 self.notice = Some(format!("copied: {command}"));
                 true
             }
             Some(Hit::MachineLogout(machine)) => {
                 // The fix: keep the user's programs alive after logout.
                 let command = format!("sudo loginctl enable-linger {machine}");
-                copy(&command);
+                copy_with(&command, self.copy_to_clipboard);
                 self.notice = Some(format!("on {machine}, run once: {command}"));
                 true
             }
@@ -2174,7 +2174,7 @@ impl App {
             view.select(None);
         }
         if !text.is_empty() {
-            copy(&text);
+            copy_with(&text, self.copy_to_clipboard);
             self.notice = Some(format!("copied {} characters", text.chars().count()));
         }
         true
@@ -2320,9 +2320,20 @@ pub(crate) fn open_url(url: &str) {
     });
 }
 
-pub(crate) fn copy(text: &str) {
-    use std::io::Write as _;
+/// Puts text on the clipboard, unless `allow` is false: a test window never
+/// touches the machine's clipboard.
+pub(crate) fn copy_with(text: &str, allow: bool) {
     let mut out = std::io::stdout();
+    copy_with_to(&mut out, text, allow);
+}
+
+/// The clipboard write itself, to `out` for the OSC 52 half: the outer
+/// terminal's clipboard when the app runs, a buffer in tests.
+pub(crate) fn copy_with_to(out: &mut impl std::io::Write, text: &str, allow: bool) {
+    if !allow {
+        return;
+    }
+    use std::io::Write as _;
     let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
     let _ = out.flush();
     for (prog, args) in
@@ -2669,6 +2680,16 @@ mod tests {
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
         assert_eq!(base64("中文".as_bytes()), "5Lit5paH");
+    }
+
+    #[test]
+    fn a_test_app_never_writes_the_machines_clipboard() {
+        // `copy_with(_, false)` is a no-op: the upload URL a test starts must
+        // not land on the person's clipboard. The enabled path is not run
+        // here, since it would write the real clipboard.
+        let mut out = Vec::new();
+        crate::keys::copy_with_to(&mut out, "http://127.0.0.1:1/tok", false);
+        assert!(out.is_empty(), "the disabled path writes nothing, not even OSC 52");
     }
 
     #[test]
@@ -3409,6 +3430,7 @@ mod tests {
         assert!(remote.notice.is_none(), "plain text on remote pane is not treated as a file drop");
 
         // 5. Upload overlay hides on Esc while keeping the server running, and stops on `x`.
+        // A test app never touches the machine's clipboard (`copy_to_clipboard`).
         let (tx, _rx) = crate::core::channel();
         local.tx = Some(tx);
         assert!(local.run_action(Action::new("terminal.upload").with("bind", "127.0.0.1")));
