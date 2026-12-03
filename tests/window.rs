@@ -1355,6 +1355,7 @@ fn new_tab_menu_detects_claude_installed_in_login_shell_path() {
 
     let (tx, rx) = hctui::core::channel();
     let mut app = hctui::app::App::new();
+    app.open_links = false;
     app.connect_with(tx, env).expect("connect");
     let backend = ratatui::backend::TestBackend::new(120, 36);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
