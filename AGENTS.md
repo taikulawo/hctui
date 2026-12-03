@@ -60,10 +60,19 @@ HC_SESSION=scratch XDG_RUNTIME_DIR=/var/tmp/hctui/run ... cargo run
 or use a private tmux server (`TMUX_TMPDIR=/var/tmp/... tmux -f /dev/null`) so
 nothing appears on the machine's real display. Clean up scratch data.
 
-## Contributing
+## Iteration workflow
 
-Commit after completing each requirement or task (one logical change per commit)
-so the git history stays clear and traceable. Never push directly to `master`:
-work on a branch, open a pull request to `master` on GitHub, and merge the PR
-into `master`. CI must pass. Commit messages: lowercase conventional commits,
-single line, no AI co-author lines.
+Every iteration ends finished, recorded, pushed, and merged: never leave
+completed work only in the working tree or on a local branch.
+
+1. Verify the change (`cargo test`, plus `cargo clippy --all-targets -- -D warnings`).
+2. Commit one logical change on a branch off `master`.
+3. Record it in `docs/ITERATIONS.md`: the date, commit, what changed, how it
+   was verified, and the exact revert command.
+4. Push the branch, merge it back into `master`, and push `master`.
+5. Use lowercase conventional commit messages: single line, no AI co-author
+   lines.
+
+The record is part of the iteration. It must let the change be undone quickly:
+`git revert <commit>` for a normal commit, or `git revert -m 1 <merge>` for a
+merge commit.
