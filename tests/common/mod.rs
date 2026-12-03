@@ -200,6 +200,9 @@ impl Window {
     pub fn open(session: &Session) -> Window {
         let (tx, rx) = channel();
         let mut app = App::new();
+        // A test never starts a program on the machine: a ctrl-click on a path
+        // or URL is still a link, but the system's handler is not run.
+        app.open_links = false;
         app.connect_with(tx, session.env()).expect("the core connects");
         let backend = ratatui::backend::TestBackend::new(110, 34);
         let terminal = ratatui::Terminal::new(backend.clone()).expect("a test terminal");

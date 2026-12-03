@@ -516,6 +516,9 @@ pub struct App {
     pub(crate) tx: Option<std::sync::mpsc::Sender<Msg>>,
     /// Test override for reading a clipboard image; None reads the real OS clipboard.
     pub clipboard_image: Option<crate::put::ClipboardImageReader>,
+    /// Whether a ctrl-click may hand a path or URL to the system's handler.
+    /// Off in tests, which must never start a program on the machine.
+    pub open_links: bool,
     /// One line at the bottom: what just happened.
     pub notice: Option<String>,
     /// When the current notice appeared, so transient notices clear cleanly.
@@ -694,6 +697,7 @@ impl App {
             upload_config: crate::config::UploadConfig::default(),
             tx: None,
             clipboard_image: None,
+            open_links: true,
             notice: None,
             notice_at: None,
             overlay_rect: None,

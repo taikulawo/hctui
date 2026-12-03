@@ -1678,7 +1678,9 @@ impl App {
             return self.run_action(Action::new("terminal.peek").with("terminal", address));
         }
         if let Some(range) = crate::links::url(&row, at.min(row.len())) {
-            open_url(&row[range]);
+            if self.open_links {
+                open_url(&row[range]);
+            }
             return true;
         }
         // A file path opens in the system's editor, from the terminal's own
@@ -1692,7 +1694,9 @@ impl App {
                 format!("{}/{path}", cwd.trim_end_matches('/'))
             };
             self.notice = Some(format!("opening {full}"));
-            open_path(&full);
+            if self.open_links {
+                open_path(&full);
+            }
             return true;
         }
         false
@@ -2468,6 +2472,42 @@ fn encode(key: KeyEvent, ctrl: bool, alt: bool) -> Option<(vt::Key, vt::Mods, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app with one terminal whose screen shows `text`, and its view, as a
+    /// ctrl-click would find them: `open_links` is the switch under test.
+    fn app_showing(text: &str, open_links: bool) -> (App, String) {
+        let mut app = App::new();
+        app.open_links = open_links;
+        let address = "t1";
+        app.model.terminals.insert(
+            address.into(),
+            crate::model::Terminal { address: address.into(), cwd: "/repo".into(), live: true, ..Default::default() },
+        );
+        let mut view = View::new(address, 80, 24);
+        view.screen.write(text.as_bytes());
+        app.views.insert(address.into(), view);
+        (app, address.into())
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_path_with_links_off_is_still_a_link_but_starts_nothing() {
+        // The test window turns the system's handler off: the click must be
+        // taken as a link (so it doesn't select text) and say where it goes,
+        // without ever running a program on the machine.
+        let (mut app, address) = app_showing("wrote src/main.rs today", false);
+        let col = app.views.get_mut(&address).unwrap().frame().line(0).find("src/main.rs").unwrap() as u16;
+        assert!(app.follow_link(&address, (col, 0)));
+        assert_eq!(app.notice.as_deref(), Some("opening /repo/src/main.rs"));
+        assert!(app.selection.is_none(), "the click was a link, not a selection");
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_url_with_links_off_is_taken_and_starts_nothing() {
+        let (mut app, address) = app_showing("see https://example.com/a now", false);
+        let col = app.views.get_mut(&address).unwrap().frame().line(0).find("https").unwrap() as u16;
+        assert!(app.follow_link(&address, (col, 0)));
+        assert!(app.notice.is_none(), "a URL says nothing; it just opens");
+    }
 
     #[test]
     fn typing_keys_encodes_like_a_terminal() {
