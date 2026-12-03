@@ -3,6 +3,32 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - a failed machine reconnect says why, and the line is followed
+
+- Commit: `69891ad` (`fix: say why a machine reconnect failed, and follow its line`)
+- Changed: `machine.connect`'s answer is the machine's line, not a terminal
+  list. It was registered as `Pending::List`, so a dial that failed matched
+  no handler (the answer has no `terminals`) and the window said nothing:
+  clicking the sidebar's `↻` looked dead. The answer is now
+  `Pending::Connect { machine }`, which takes the machine's new state, shows
+  the core's own `why` (or its error) in the notice, and refreshes
+  `terminal.list` and `machine.list`. Separately, the core sends no event
+  when a line drops or comes back, and `machine.list` was read only at start,
+  so the sidebar kept a stale state forever; `tick()` now asks every
+  `MACHINE_REFRESH` (5 s), and `next_timeout` wakes a quiet window for it.
+- Verified: reproduced in an isolated core (`HC_SESSION`, scratch XDG paths)
+  with a `--via` machine whose script refused while a marker file existed:
+  before the fix, bringing the line up and calling `machine.connect` left
+  `state="unreachable"` and `notice=None` while `hc machine ls` already said
+  `connected`; after it, `state="connected"` and `notice="flaky connected"`.
+  Two unit tests cover a failed dial (state taken, the core's reason shown)
+  and a refused one. `cargo test --lib` passes 200 tests; the one failure
+  (`a_typed_folder_is_checked_before_a_space_starts_in_it`, which needs
+  `/etc/hostname`) fails identically on the parent commit, as does
+  `--test window a_new_tab_starts_in_the_focused_terminals_folder` (checked
+  with a stash). `cargo clippy --all-targets -- -D warnings` is clean.
+- Revert: `git revert 69891ad`
+
 ## 2026-12-03 - terminals draw on the theme's colors; graphite's tones restored
 
 - Commit: `3c3d9eb` (`fix: draw terminals on the theme's colors, and restore graphite's measured tones`)
