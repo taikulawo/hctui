@@ -96,18 +96,53 @@ pub enum Line {
     },
 }
 
+/// One currently working tab nested directly under its space in the sidebar:
+/// a non-settled tab containing at least one working agent (or an agent with
+/// a working sub-agent) or a live non-agent terminal running a foreground
+/// command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceTab {
+    pub tab_id: String,
+    /// Display name matching the tab bar: explicit tab name, else pane/agent
+    /// title, else the working terminal's command.
+    pub label: String,
+    /// Lead working agent's terminal address when this tab has a working agent,
+    /// for its program glyph and color; `None` for a non-agent working terminal.
+    pub agent: Option<String>,
+    /// Representative working terminal address (for displaying elapsed time).
+    pub terminal: String,
+    /// Whether `terminal` is an agent (`since`) or a non-agent terminal (`since_working`).
+    pub is_agent: bool,
+}
+
+/// A space's currently working tabs, for drawing both expanded rows under the
+/// space and its folded summary badge.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpaceActive {
+    /// Count of currently working tabs in this space.
+    pub count: usize,
+    /// Visible working tab rows under the space (empty when the space is folded).
+    pub tabs: Vec<SpaceTab>,
+}
+
 /// The list and the order `agent.next`, `agent.prev` and `agent.select` walk.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct List {
+    /// Rows drawn in the Agents panel (`Pinned`, `Needs you`, `Done`, `Recently`,
+    /// `Idle`, plus any loose/settled working agents not shown under a space).
     pub lines: Vec<Line>,
-    /// The top-level agents in the app's navigation order.
+    /// Currently working tabs nested directly under each space, keyed by space id.
+    pub space_active: BTreeMap<String, SpaceActive>,
+    /// Every top-level agent in the app's priority navigation order (both
+    /// working ones represented under spaces and those in the Agents panel).
     pub order: Vec<String>,
     /// Earliest ms-since-epoch at which a `Recently` entry expires into `Idle`.
     pub next_recent_expiry_ms: Option<u64>,
 }
 
 impl List {
-    /// Every agent address drawn, top-level or nested, in screen order.
+    /// Every agent address drawn in the Agents panel, top-level or nested, in
+    /// screen order.
     pub fn addresses(&self) -> Vec<String> {
         self.lines
             .iter()
@@ -173,8 +208,9 @@ fn compute_descendants<'a>(
     (count, max_prio)
 }
 
-/// A terminal's placement in the workspace: its space and any explicit pane/tab name.
-type Place<'a> = (&'a Space, Option<&'a str>);
+/// A terminal's placement in the workspace: its space, any explicit pane/tab name,
+/// and whether its tab is currently settled (hidden).
+type Place<'a> = (&'a Space, Option<&'a str>, bool);
 
 /// Pushes an agent's tree under its row, unless it is folded away.
 #[allow(clippy::too_many_arguments)]
@@ -194,7 +230,7 @@ fn push_tree<'a>(
     for (i, kid) in kids.iter().enumerate() {
         let (descendants, descendant_priority) = stats.get(kid.address.as_str()).copied().unwrap_or((0, 0));
         let place = place_of.get(kid.address.as_str()).copied();
-        let label = row_label(kid, place.and_then(|(_, name)| name)).to_string();
+        let label = row_label(kid, place.and_then(|(_, name, _)| name)).to_string();
         lines.push(Line::Agent {
             address: kid.address.clone(),
             label,
@@ -204,7 +240,7 @@ fn push_tree<'a>(
             recent: false,
             descendants,
             descendant_priority,
-            space_label: place.map(|(s, _)| s.label()),
+            space_label: place.map(|(s, _, _)| s.label()),
         });
         push_tree(lines, children, stats, place_of, kid, depth + 1, folded);
     }
@@ -225,34 +261,53 @@ fn row_label<'a>(t: &'a Terminal, explicit: Option<&'a str>) -> &'a str {
     t.live_title().unwrap_or(&t.address)
 }
 
+/// What a working non-agent terminal tab is called when the tab itself has no name:
+/// an explicit pane name, else its terminal name, foreground command, live title, or address.
+fn terminal_row_label(t: &Terminal, explicit: Option<&str>) -> String {
+    if let Some(name) = explicit {
+        return name.to_string();
+    }
+    if !t.name.is_empty() {
+        return t.name.clone();
+    }
+    if let Some(cmd) = t.working_command() {
+        return cmd;
+    }
+    t.live_title().unwrap_or(&t.address).to_string()
+}
+
 /// Most recent activity timestamp for an agent: its latest status or creation time.
 pub(crate) fn activity_ms(t: &Terminal) -> u64 {
     t.status_ms.max(t.created_ms)
 }
 
-/// The list for the window's state: the sort, the folded groups, the agents
-/// whose sub-agent trees are folded away, idle agents manually dismissed from
-/// `Recently`, and the clock used to split recent (last 2 hours) idle agents
-/// into `Recently`.
+/// Builds both the per-space working tabs (non-settled tabs containing a working
+/// agent or a live non-agent terminal running a foreground command) and the
+/// bottom Agents panel (`Pinned`, `Needs you`, `Done`, `Recently`, `Idle`, plus
+/// any loose/settled working agents not shown under a space).
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     model: &Model,
     ws: &Workspace,
     sort: Sort,
     folded: &BTreeSet<String>,
     folded_agents: &BTreeSet<String>,
+    folded_spaces: &BTreeSet<String>,
     dismissed_recent: &BTreeMap<String, u64>,
     now_ms: u64,
 ) -> List {
-    // O(S) map of terminal address -> (space, pane/tab name), with zero String allocations.
+    // O(S) map of terminal address -> (space, pane/tab name, settled), with zero String allocations.
     let mut place_of: HashMap<&str, Place> = HashMap::new();
     for space in &ws.spaces {
         for tab in &space.tabs {
+            let single_pane = tab.root.panes().len() == 1;
+            let settled = tab.settled.is_some();
             tab.root.for_each_pane(&mut |pane| {
                 if !pane.terminal.is_empty() {
                     let name = (!pane.name.is_empty())
                         .then_some(pane.name.as_str())
-                        .or_else(|| (!tab.name.is_empty()).then_some(tab.name.as_str()));
-                    place_of.entry(pane.terminal.as_str()).or_insert((space, name));
+                        .or_else(|| (single_pane && !tab.name.is_empty()).then_some(tab.name.as_str()));
+                    place_of.entry(pane.terminal.as_str()).or_insert((space, name, settled));
                 }
             });
         }
@@ -270,7 +325,7 @@ pub fn build(
             children.entry(parent).or_default().push(t);
         }
         if t.is_agent() {
-            top.push((t, place_of.get(t.address.as_str()).map(|&(s, _)| s)));
+            top.push((t, place_of.get(t.address.as_str()).map(|&(s, _, _)| s)));
         }
     }
 
@@ -295,6 +350,85 @@ pub fn build(
     let mut order: Vec<String> = base.iter().map(|(t, _)| t.address.clone()).collect();
     let (pinned, rest): (Vec<Placed>, Vec<Placed>) = base.into_iter().partition(|(t, _)| t.pinned());
 
+    // In-space `working` agents (in non-settled tabs) are represented by their
+    // working Tab directly under their space above; the Agents panel below keeps
+    // `Pinned`, `Needs you` (blocked), `Done`, `Recently`, and `Idle` (plus any
+    // loose no-space or settled working agents so none ever vanish).
+    let panel_rest: Vec<Placed> = rest
+        .iter()
+        .copied()
+        .filter(|&(t, space)| {
+            let settled = place_of.get(t.address.as_str()).is_some_and(|&(_, _, s)| s);
+            !(space.is_some() && !settled && urgency_of(t) == 2)
+        })
+        .collect();
+
+    // Build currently working Tabs for each Space (in tab order, 1 row per working Tab).
+    let mut space_active: BTreeMap<String, SpaceActive> = BTreeMap::new();
+    for space in &ws.spaces {
+        let mut working_tabs: Vec<SpaceTab> = Vec::new();
+        for tab in &space.tabs {
+            if tab.settled.is_some() {
+                continue;
+            }
+            let single_pane = tab.root.panes().len() == 1;
+            let mut single_pane_name: Option<&str> = None;
+            let mut working_agent: Option<&Terminal> = None;
+            let mut working_term: Option<&Terminal> = None;
+            tab.root.for_each_pane(&mut |pane| {
+                if single_pane && !pane.name.is_empty() {
+                    single_pane_name = Some(pane.name.as_str());
+                }
+                if pane.terminal.is_empty() {
+                    return;
+                }
+                let Some(t) = model.terminals.get(pane.terminal.as_str()) else { return };
+                if !t.live {
+                    return;
+                }
+                if t.is_agent() {
+                    if !nested.contains(pane.terminal.as_str())
+                        && (t.attention() == "working" || urgency_of(t) == 2)
+                    {
+                        let replace = working_agent.is_none_or(|prev| activity_ms(t) > activity_ms(prev));
+                        if replace {
+                            working_agent = Some(t);
+                        }
+                    }
+                } else if !nested.contains(pane.terminal.as_str()) && t.is_working_terminal() && working_term.is_none()
+                {
+                    working_term = Some(t);
+                }
+            });
+
+            let Some(rep) = working_agent.or(working_term) else { continue };
+            let label = if !tab.name.is_empty() {
+                tab.name.clone()
+            } else if let Some(name) = single_pane_name {
+                name.to_string()
+            } else if let Some(agent) = working_agent {
+                row_label(agent, None).to_string()
+            } else if let Some(term) = working_term {
+                terminal_row_label(term, None)
+            } else {
+                tab.label(space)
+            };
+            working_tabs.push(SpaceTab {
+                tab_id: tab.id.clone(),
+                label,
+                agent: working_agent.map(|a| a.address.clone()),
+                terminal: rep.address.clone(),
+                is_agent: working_agent.is_some(),
+            });
+        }
+        let count = working_tabs.len();
+        if count == 0 {
+            continue;
+        }
+        let tabs = if folded_spaces.contains(&space.id) { Vec::new() } else { working_tabs };
+        space_active.insert(space.id.clone(), SpaceActive { count, tabs });
+    }
+
     let mut lines = Vec::new();
     let group = |lines: &mut Vec<Line>,
                  key: String,
@@ -312,7 +446,7 @@ pub fn build(
         let is_recent = key == "sec-recent";
         for &(t, space) in members {
             let (descendants, descendant_priority) = stats.get(t.address.as_str()).copied().unwrap_or((0, 0));
-            let label = row_label(t, place_of.get(t.address.as_str()).and_then(|&(_, name)| name)).to_string();
+            let label = row_label(t, place_of.get(t.address.as_str()).and_then(|&(_, name, _)| name)).to_string();
             lines.push(Line::Agent {
                 address: t.address.clone(),
                 label,
@@ -332,11 +466,12 @@ pub fn build(
     group(&mut lines, "pinned".into(), "Pinned".into(), None, &pinned);
     match sort {
         Sort::Priority => {
-            // Buckets 4..1; a rank of 0 (no word) falls into idle, as the app does.
-            let mut sections: [Vec<Placed>; 5] = Default::default();
-            for &(t, space) in &rest {
+            // Buckets 4..1 for panel rows (`Needs you`, `Done`, plus loose/settled
+            // `Working`, then `Recently` and `Idle`).
+            let mut panel_sections: [Vec<Placed>; 5] = Default::default();
+            for &(t, space) in &panel_rest {
                 let rank = urgency_of(t).clamp(1, 4) as usize;
-                sections[rank].push((t, space));
+                panel_sections[rank].push((t, space));
             }
             for rank in (2..=4).rev() {
                 group(
@@ -344,17 +479,18 @@ pub fn build(
                     format!("sec-{rank}"),
                     section(rank as u8).to_string(),
                     section_status(rank as u8),
-                    &sections[rank],
+                    &panel_sections[rank],
                 );
             }
             // Idle agents active within the last 2 hours live under `Recently`
             // (already ordered newest-first by activity time); once past 2 hours
             // or manually dismissed, they move to `Idle`.
-            let (recent, idle): (Vec<Placed>, Vec<Placed>) = sections[1].iter().copied().partition(|(t, _)| {
-                let at = activity_ms(t);
-                let dismissed = dismissed_recent.get(&t.address).is_some_and(|&until| at <= until);
-                at > 0 && !dismissed && now_ms.saturating_sub(at) <= RECENT_WINDOW_MS
-            });
+            let (recent, idle): (Vec<Placed>, Vec<Placed>) =
+                panel_sections[1].iter().copied().partition(|(t, _)| {
+                    let at = activity_ms(t);
+                    let dismissed = dismissed_recent.get(&t.address).is_some_and(|&until| at <= until);
+                    at > 0 && !dismissed && now_ms.saturating_sub(at) <= RECENT_WINDOW_MS
+                });
             next_recent_expiry_ms = recent
                 .iter()
                 .map(|(t, _)| activity_ms(t).saturating_add(RECENT_WINDOW_MS).saturating_add(1))
@@ -362,11 +498,17 @@ pub fn build(
             group(&mut lines, "sec-recent".into(), "Recently".into(), Some("recent"), &recent);
             group(&mut lines, "sec-1".into(), section(1).to_string(), section_status(1), &idle);
 
-            // Keep navigation order aligned with the top-to-bottom priority sections.
+            // Keep navigation order aligned across ALL agents (blocked > done >
+            // working > recently > idle) so Alt+Up/Down visits every live agent.
+            let mut all_sections: [Vec<Placed>; 5] = Default::default();
+            for &(t, space) in &rest {
+                let rank = urgency_of(t).clamp(1, 4) as usize;
+                all_sections[rank].push((t, space));
+            }
             order.clear();
             order.extend(pinned.iter().map(|(t, _)| t.address.clone()));
             for rank in (2..=4).rev() {
-                order.extend(sections[rank].iter().map(|(t, _)| t.address.clone()));
+                order.extend(all_sections[rank].iter().map(|(t, _)| t.address.clone()));
             }
             order.extend(recent.iter().map(|(t, _)| t.address.clone()));
             order.extend(idle.iter().map(|(t, _)| t.address.clone()));
@@ -376,16 +518,16 @@ pub fn build(
             // spaces, so a pane closed by hand still shows somewhere.
             for space in &ws.spaces {
                 let members: Vec<Placed> =
-                    rest.iter().copied().filter(|(_, s)| s.is_some_and(|s| s.id == space.id)).collect();
+                    panel_rest.iter().copied().filter(|(_, s)| s.is_some_and(|s| s.id == space.id)).collect();
                 let status = members.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
                 group(&mut lines, format!("sp-{}", space.id), space.label(), status, &members);
             }
-            let loose: Vec<Placed> = rest.iter().copied().filter(|(_, s)| s.is_none()).collect();
+            let loose: Vec<Placed> = panel_rest.iter().copied().filter(|(_, s)| s.is_none()).collect();
             let status = loose.iter().map(|(t, _)| urgency_of(t)).max().and_then(section_status);
             group(&mut lines, "sp-none".into(), "No space".into(), status, &loose);
         }
     }
-    List { lines, order, next_recent_expiry_ms }
+    List { lines, space_active, order, next_recent_expiry_ms }
 }
 
 #[cfg(test)]
@@ -435,7 +577,7 @@ mod tests {
     }
 
     fn build_list(m: &Model, w: &Workspace, sort: Sort) -> List {
-        build(m, w, sort, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), 0)
+        build(m, w, sort, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), 0)
     }
 
     #[test]
@@ -484,7 +626,9 @@ mod tests {
         let mut shell = agent("t1", "");
         shell.agent = "sh".into();
         let m = model(&[shell]);
-        assert!(build_list(&m, &ws(&[("sp1", &["t1"])]), Sort::Priority).order.is_empty());
+        let list = build_list(&m, &ws(&[("sp1", &["t1"])]), Sort::Priority);
+        assert!(list.order.is_empty());
+        assert!(list.space_active.is_empty(), "idle shell is not listed under its space either");
     }
 
     #[test]
@@ -498,9 +642,9 @@ mod tests {
     fn an_agent_with_no_space_is_still_listed() {
         // The app's panel lists every agent the core reports; a pane closed by
         // hand leaves an agent with no space, and it still shows.
-        let m = model(&[agent("t1", "working"), agent("t2", "done")]);
+        let m = model(&[agent("t1", "done"), agent("t2", "done")]);
         let list = build_list(&m, &ws(&[("sp1", &["t1"])]), Sort::Priority);
-        assert_eq!(list.order, ["t2", "t1"], "both, urgency first");
+        assert_eq!(list.order, ["t1", "t2"]);
         // Grouped by space, the one with no space goes under its own group.
         let list = build_list(&m, &ws(&[("sp1", &["t1"])]), Sort::Grouped);
         let headers: Vec<&str> = list
@@ -513,6 +657,102 @@ mod tests {
             .collect();
         assert!(headers.contains(&"No space"), "a group for the loose ones: {headers:?}");
         assert!(headers.contains(&"sp1"), "and the space's own: {headers:?}");
+    }
+
+    #[test]
+    fn working_tabs_nest_under_spaces_while_agents_panel_keeps_needs_you_done_recently_idle() {
+        let now = 10 * 60 * 60 * 1000;
+        let mut blocked = agent("t-blk", "blocked");
+        blocked.title = "Approve deploy".into();
+        blocked.status_ms = now - 60_000;
+        let mut working = agent("t-work", "working");
+        working.title = "Refactor sidebar".into();
+        working.status_ms = now - 120_000;
+        let mut sub = agent("t-sub", "working");
+        sub.parent = Some("t-work".into());
+        sub.title = "explore".into();
+        let mut done = agent("t-done", "done");
+        done.status_ms = now - 30_000;
+        let mut recent = agent("t-rec", "idle");
+        recent.status_ms = now - 15 * 60 * 1000;
+        let mut old_idle = agent("t-idle", "idle");
+        old_idle.status_ms = now - RECENT_WINDOW_MS - 60_000;
+        let mut busy_term = Terminal {
+            address: "t-cmd".into(),
+            live: true,
+            pid: Some(100),
+            argv: vec!["fish".into()],
+            foreground: Some(crate::model::Foreground {
+                pid: 205,
+                name: "cargo".into(),
+                argv: vec!["cargo".into(), "test".into()],
+                cwd: "/repo".into(),
+            }),
+            ..Terminal::default()
+        };
+        busy_term.created_ms = now - 180_000;
+        let mut split_term = busy_term.clone();
+        split_term.address = "t-split-cmd".into();
+        let idle_shell = Terminal {
+            address: "t-sh".into(),
+            live: true,
+            pid: Some(101),
+            argv: vec!["fish".into()],
+            foreground: Some(crate::model::Foreground {
+                pid: 101,
+                name: "fish".into(),
+                argv: vec!["fish".into()],
+                cwd: "/repo".into(),
+            }),
+            ..Terminal::default()
+        };
+
+        let m = model(&[blocked, working, sub, done, recent, old_idle, busy_term, split_term, idle_shell]);
+        let mut w = ws(&[
+            ("sp1", &["t-blk", "t-work", "t-cmd", "t-sh", "t-done"]),
+            ("sp2", &["t-rec", "t-idle"]),
+        ]);
+        // Make tab sp1t1 a named split tab holding BOTH working agent t-work AND working terminal t-split-cmd:
+        // it must appear as ONE working tab row with its tab name "sidebar".
+        let sp1t1 = w.tab_mut("sp1t1").unwrap();
+        sp1t1.name = "sidebar".into();
+        sp1t1.root.split(
+            "sp1p1",
+            crate::layout::Axis::Row,
+            crate::layout::Node::pane("sp1p1b", "t-split-cmd"),
+            "split1",
+        );
+
+        let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now);
+
+        // Agents panel keeps Needs you, Done, Recently, Idle (omitting in-space Working).
+        let headers: Vec<&str> = list
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Header { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, ["Needs you", "Done", "Recently", "Idle"]);
+
+        // sp1 holds ONLY its working tabs: split tab "sidebar" (once, not split into 2 rows or sub-agent)
+        // and working terminal tab "cargo test" (omitting blocked, done, and idle shell tabs).
+        let sp1 = list.space_active.get("sp1").expect("sp1 working tabs");
+        assert_eq!(sp1.count, 2, "2 working tabs in sp1");
+        let tabs: Vec<(&str, &str, bool)> =
+            sp1.tabs.iter().map(|t| (t.tab_id.as_str(), t.label.as_str(), t.is_agent)).collect();
+        assert_eq!(tabs, [("sp1t1", "sidebar", true), ("sp1t2", "cargo test", false)]);
+        // sp2 has only Recently/Idle agents, so it stays compact with no working tabs.
+        assert!(!list.space_active.contains_key("sp2"));
+
+        // Folding sp1 hides its expanded tab rows while keeping its count for the badge.
+        let mut folded_spaces = BTreeSet::new();
+        folded_spaces.insert("sp1".into());
+        let folded = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &folded_spaces, &BTreeMap::new(), now);
+        let sp1_folded = folded.space_active.get("sp1").expect("sp1 summary survives fold");
+        assert_eq!(sp1_folded.count, 2);
+        assert!(sp1_folded.tabs.is_empty());
     }
 
     #[test]
@@ -537,7 +777,7 @@ mod tests {
         let m = model(&[done, working, fresher, recent_active, exact_edge, old_idle, pinned]);
         let w = ws(&[("sp1", &["t-done", "t-work", "t-fresh", "t-rec", "t-edge", "t-old", "t-pin"])]);
 
-        let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now);
+        let list = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now);
 
         let headers: Vec<&str> = list
             .lines
@@ -547,7 +787,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, ["Pinned", "Done", "Working", "Recently", "Idle"]);
+        // Working agent t-work belongs to sp1 so it sits under sp1; Agents panel keeps Pinned, Done, Recently, Idle.
+        assert_eq!(headers, ["Pinned", "Done", "Recently", "Idle"]);
+        assert_eq!(list.space_active["sp1"].count, 1);
 
         let section_rows = |list: &List, header_key: &str| -> Vec<String> {
             let Some(start) = list.lines.iter().position(|l| matches!(l, Line::Header { key, .. } if key == header_key))
@@ -567,13 +809,13 @@ mod tests {
         // Recently contains the 3 idle agents within 2h, ordered by activity time; none appear in Idle.
         assert_eq!(section_rows(&list, "sec-recent"), ["t-fresh", "t-rec", "t-edge"]);
         assert_eq!(section_rows(&list, "sec-1"), ["t-old"]);
-        // Top-to-bottom navigation order matches the sections with no duplicates.
+        // Top-to-bottom navigation order covers every agent (including t-work) with no duplicates.
         assert_eq!(list.order, ["t-pin", "t-done", "t-work", "t-fresh", "t-rec", "t-edge", "t-old"]);
         // Next expiry points to the exact millisecond t-edge ages out of Recently.
         assert_eq!(list.next_recent_expiry_ms, Some(now + 1));
 
         // 1ms later, t-edge expires and automatically moves from Recently into Idle.
-        let later = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now + 1);
+        let later = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), now + 1);
         assert_eq!(section_rows(&later, "sec-recent"), ["t-fresh", "t-rec"]);
         assert_eq!(section_rows(&later, "sec-1"), ["t-edge", "t-old"]);
         assert_eq!(later.next_recent_expiry_ms, Some((now - 30 * 60 * 1000) + RECENT_WINDOW_MS + 1));
@@ -581,7 +823,7 @@ mod tests {
         // Dismissing t-fresh moves it from Recently to Idle until it has newer activity.
         let mut dismissed = BTreeMap::new();
         dismissed.insert("t-fresh".into(), activity_ms(&m.terminals["t-fresh"]));
-        let after_dismiss = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 1);
+        let after_dismiss = build(&m, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 1);
         assert_eq!(section_rows(&after_dismiss, "sec-recent"), ["t-rec"]);
         assert_eq!(section_rows(&after_dismiss, "sec-1"), ["t-fresh", "t-edge", "t-old"]);
         assert!(after_dismiss.lines.iter().any(|l| matches!(l, Line::Agent { address, recent: true, .. } if address == "t-rec")));
@@ -590,45 +832,54 @@ mod tests {
         // Newer activity on t-fresh brings it back into Recently.
         let mut m_updated = m.clone();
         m_updated.terminals.get_mut("t-fresh").unwrap().status_ms = now + 2;
-        let restored = build(&m_updated, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 2);
+        let restored = build(&m_updated, &w, Sort::Priority, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), &dismissed, now + 2);
         assert_eq!(section_rows(&restored, "sec-recent"), ["t-fresh", "t-rec"]);
         assert_eq!(section_rows(&restored, "sec-1"), ["t-edge", "t-old"]);
     }
 
     #[test]
     fn agent_row_label_follows_tab_name_and_pane_name() {
-        let m = model(&[agent("t1", "working"), agent("t2", "working")]);
+        let m = model(&[agent("t1", "working"), agent("t2", "done")]);
         let mut w = ws(&[("sp1", &["t1", "t2"])]);
 
-        // Unnamed tab falls back to terminal label ("t1").
-        let list = build_list(&m, &w, Sort::Priority);
         let label_of = |list: &List, addr: &str| -> String {
-            list.lines
-                .iter()
-                .find_map(|l| match l {
-                    Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
-                    _ => None,
+            list.space_active
+                .values()
+                .flat_map(|s| s.tabs.iter())
+                .find_map(|tab| (tab.terminal == addr).then(|| tab.label.clone()))
+                .or_else(|| {
+                    list.lines.iter().find_map(|l| match l {
+                        Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
+                        _ => None,
+                    })
                 })
                 .unwrap()
         };
-        assert_eq!(label_of(&list, "t1"), "t1");
 
-        // Renaming the tab updates the agent's label in the Agents panel.
+        // Unnamed tab falls back to terminal label ("t1").
+        let list = build_list(&m, &w, Sort::Priority);
+        assert_eq!(label_of(&list, "t1"), "t1");
+        assert_eq!(label_of(&list, "t2"), "t2");
+
+        // Renaming the tab updates the working tab's label under its space and the done agent in Agents.
         w.tab_mut("sp1t0").unwrap().name = "简历优化".into();
         let renamed = build_list(&m, &w, Sort::Priority);
         assert_eq!(label_of(&renamed, "t1"), "简历优化");
         assert_eq!(label_of(&renamed, "t2"), "t2");
 
-        // An explicit pane name takes precedence over tab name.
-        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name = "pane-custom".into();
+        // In the Agents panel an explicit pane name takes precedence over tab name;
+        // for a working tab under a space, the explicit tab name wins (matching the tab bar).
+        w.tab_mut("sp1t1").unwrap().name = "done-tab".into();
+        w.tab_mut("sp1t1").unwrap().root.get_pane_mut("sp1p1").unwrap().name = "pane-custom".into();
         let pane_named = build_list(&m, &w, Sort::Priority);
-        assert_eq!(label_of(&pane_named, "t1"), "pane-custom");
+        assert_eq!(label_of(&pane_named, "t2"), "pane-custom");
 
-        // Clearing both falls back to terminal label again.
-        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name.clear();
+        // Clearing tab name on working tab falls back to pane name, then terminal label.
         w.tab_mut("sp1t0").unwrap().name.clear();
-        let cleared = build_list(&m, &w, Sort::Priority);
-        assert_eq!(label_of(&cleared, "t1"), "t1");
+        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name = "pane-work".into();
+        assert_eq!(label_of(&build_list(&m, &w, Sort::Priority), "t1"), "pane-work");
+        w.tab_mut("sp1t0").unwrap().root.get_pane_mut("sp1p0").unwrap().name.clear();
+        assert_eq!(label_of(&build_list(&m, &w, Sort::Priority), "t1"), "t1");
     }
 
     #[test]
@@ -638,12 +889,10 @@ mod tests {
         let m = model(&[titled]);
         let mut w = ws(&[("sp1", &["t1"])]);
         let label_of = |list: &List, addr: &str| -> String {
-            list.lines
-                .iter()
-                .find_map(|l| match l {
-                    Line::Agent { address, label, .. } if address == addr => Some(label.clone()),
-                    _ => None,
-                })
+            list.space_active
+                .values()
+                .flat_map(|s| s.tabs.iter())
+                .find_map(|tab| (tab.terminal == addr).then(|| tab.label.clone()))
                 .unwrap()
         };
         let list = build_list(&m, &w, Sort::Priority);

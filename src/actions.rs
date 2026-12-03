@@ -1068,6 +1068,7 @@ impl App {
             "layout.focus_sidebar" => {
                 self.sidebar_open = true;
                 self.focus = Focus::Sidebar;
+                self.sidebar_scroll_follow = true;
                 self.sidebar_cursor = self
                     .ws
                     .active
@@ -1098,6 +1099,7 @@ impl App {
             "__sidebar" => {
                 self.sidebar_open = true;
                 self.focus = Focus::Sidebar;
+                self.sidebar_scroll_follow = true;
                 self.sidebar_cursor = self
                     .ws
                     .active
@@ -1184,6 +1186,7 @@ impl App {
         if self.ws.focus_address(address) {
             self.peek = None;
             self.focus = Focus::Pane;
+            self.sidebar_scroll_follow = true;
         } else {
             self.peek = Some(crate::app::Peek { address: address.into() });
         }
@@ -1705,10 +1708,24 @@ impl App {
     pub fn switch_space(&mut self, id: String) {
         self.remember_panel();
         self.ws.active = Some(id);
+        self.sidebar_scroll_follow = true;
         self.open_focused();
         self.restore_panel();
         // The shown space's git branch is asked for on switch, not on a timer.
         self.poll_branch();
+    }
+
+    /// Switches to a working tab from the sidebar, opening its space and tab.
+    pub fn switch_space_tab(&mut self, tab_id: &str) {
+        self.remember_panel();
+        if self.ws.select_tab(tab_id) {
+            self.peek = None;
+            self.focus = Focus::Pane;
+            self.sidebar_scroll_follow = true;
+            self.open_focused();
+            self.restore_panel();
+            self.poll_branch();
+        }
     }
 
     /// Brings back the panel the shown space had open, if any.

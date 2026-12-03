@@ -662,6 +662,7 @@ impl App {
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.focus = Focus::Sidebar;
+                self.sidebar_scroll_follow = true;
                 self.sidebar_cursor = self
                     .ws
                     .active
@@ -682,9 +683,13 @@ impl App {
         }
         let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone());
+                self.agents_scroll_follow = true;
+            }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
+                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone());
+                self.agents_scroll_follow = true;
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                 Hit::AgentRow(address) | Hit::SubRow(address) => {
@@ -753,6 +758,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
+                    self.agents_scroll_follow = true;
                     self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Tabs;
@@ -767,14 +773,21 @@ impl App {
         }
         let at = self.sidebar_cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone()),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sidebar_cursor = Some(rows[at.saturating_sub(1)].clone());
+                self.sidebar_scroll_follow = true;
+            }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone())
+                self.sidebar_cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone());
+                self.sidebar_scroll_follow = true;
             }
             KeyCode::Enter => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
                 Hit::Space(id) => {
                     self.switch_space(id);
                     self.focus = Focus::Pane;
+                }
+                Hit::SpaceTab(tab_id) => {
+                    self.switch_space_tab(&tab_id);
                 }
                 Hit::MachineHeader(machine) => {
                     self.toggle_machine(machine);
@@ -786,6 +799,15 @@ impl App {
                 Hit::NewSpaceOn(machine) => {
                     self.focus = Focus::Pane;
                     self.run_action(Action::new("space.new").with("machine", machine.unwrap_or_default()));
+                }
+                _ => {}
+            },
+            KeyCode::Char(' ') => match self.sidebar_cursor.clone().unwrap_or_else(|| rows[0].clone()) {
+                Hit::Space(id) => {
+                    self.toggle_folded_space(&id);
+                }
+                Hit::MachineHeader(machine) => {
+                    self.toggle_machine(machine);
                 }
                 _ => {}
             },
@@ -807,9 +829,11 @@ impl App {
             {
                 if self.agents_open && !self.agents_rows.is_empty() {
                     self.focus = Focus::Agents;
+                    self.agents_scroll_follow = true;
                     self.sidebar_cursor = self.agents_entry_cursor();
                 } else {
                     self.focus = Focus::Sidebar;
+                    self.sidebar_scroll_follow = true;
                     self.sidebar_cursor = self
                         .ws
                         .active
@@ -1019,6 +1043,13 @@ impl App {
                 };
                 let changed = self.agents_hover.as_deref() != over;
                 let header_hover = matches!(hit, Some(Hit::FoldGroup(_))) != matches!(prev_hit, Some(Hit::FoldGroup(_)));
+                let space_hover = (matches!(
+                    hit,
+                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpace)
+                ) || matches!(
+                    prev_hit,
+                    Some(Hit::Space(_) | Hit::SpaceTab(_) | Hit::FoldSpace(_) | Hit::NewSpace)
+                )) && hit != prev_hit;
                 let dismiss_hover =
                     matches!(hit, Some(Hit::DismissRecent(_))) != matches!(prev_hit, Some(Hit::DismissRecent(_)));
                 let plus_hover = matches!(hit, Some(Hit::NewTab)) != matches!(prev_hit, Some(Hit::NewTab));
@@ -1052,7 +1083,7 @@ impl App {
                 {
                     self.send_program_mouse(&pane, vt::Action::Motion, vt::Button::None, ev.column, ev.row, mods);
                 }
-                changed || header_hover || dismiss_hover || plus_hover || peek_hover || divider_hover
+                changed || header_hover || space_hover || dismiss_hover || plus_hover || peek_hover || divider_hover
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row, mods),
             MouseEventKind::Drag(button) => self.drag_to(ev.column, ev.row, button, mods),
@@ -1110,6 +1141,26 @@ impl App {
             return self.palette_key(key);
         }
         if self.help || self.settings_open || self.upload_open || self.prompt.is_some() || self.confirm.is_some() {
+            return true;
+        }
+        // Over the sidebar's spaces or agents section, wheel scrolls that section.
+        let pos = (ev.column, ev.row).into();
+        if self.spaces_rect.is_some_and(|r| r.contains(pos)) {
+            self.sidebar_scroll_follow = false;
+            self.sidebar_scroll = if up {
+                self.sidebar_scroll.saturating_sub(3)
+            } else {
+                self.sidebar_scroll.saturating_add(3)
+            };
+            return true;
+        }
+        if self.agents_rect.is_some_and(|r| r.contains(pos)) {
+            self.agents_scroll_follow = false;
+            self.agents_scroll = if up {
+                self.agents_scroll.saturating_sub(3)
+            } else {
+                self.agents_scroll.saturating_add(3)
+            };
             return true;
         }
         // Over the tab bar, the wheel switches tabs, as the app's tab bar does.
@@ -1377,6 +1428,11 @@ impl App {
                 self.switch_space(id);
                 true
             }
+            Some(Hit::FoldSpace(id)) => self.toggle_folded_space(&id),
+            Some(Hit::SpaceTab(tab_id)) => {
+                self.switch_space_tab(&tab_id);
+                true
+            }
             Some(Hit::NewSpace) => {
                 self.run_action(Action::new("space.new"));
                 true
@@ -1598,6 +1654,14 @@ impl App {
         false
     }
 
+    /// Folds a space's active working rows away, or back.
+    pub(crate) fn toggle_folded_space(&mut self, id: &str) -> bool {
+        if !self.folded_spaces.remove(id) {
+            self.folded_spaces.insert(id.into());
+        }
+        true
+    }
+
     /// Folds an agent's sub-agents away, or back.
     pub(crate) fn toggle_folded_agent(&mut self, address: &str) -> bool {
         if !self.folded_agents.remove(address) {
@@ -1711,8 +1775,8 @@ impl App {
             self.open_pane_menu(&pane, x, y);
             return true;
         }
-        // A tab: rename, a new tab beside it, or close.
-        if let Some(Hit::Tab(id)) = self.at(x, y) {
+        // A tab (in the tab bar or nested under its space): rename, new tab, or close.
+        if let Some(Hit::Tab(id) | Hit::SpaceTab(id)) = self.at(x, y) {
             let space = self.ws.space_of_tab(&id).map(|s| s.id.clone());
             let items = vec![
                 ("Rename".to_string(), Action::new("tab.rename").with("id", id.clone())),
@@ -1724,7 +1788,7 @@ impl App {
             return true;
         }
         // A space: rename, worktrees, or close.
-        if let Some(Hit::Space(id)) = self.at(x, y) {
+        if let Some(Hit::Space(id) | Hit::FoldSpace(id)) = self.at(x, y) {
             let space_folder = self.ws.space_by_id(&id).map(|s| s.folder.clone()).unwrap_or_default();
             let space_machine = self.ws.space_by_id(&id).and_then(|s| s.machine.clone());
             let mut wt_new = Action::new("worktree.new").with("folder", space_folder.clone());
@@ -2423,7 +2487,9 @@ mod tests {
         assert_eq!(app.focus, Focus::Sidebar);
         assert_eq!(app.sidebar_cursor, Some(Hit::Space("sp1".into())));
 
-        // Down picks sp2, Enter switches to sp2 and returns to Pane.
+        // Down walks through sp1's working tab (tb1), then sp2; Enter switches to sp2 and returns to Pane.
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(app.sidebar_cursor, Some(Hit::SpaceTab("tb1".into())));
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(app.sidebar_cursor, Some(Hit::Space("sp2".into())));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
@@ -3031,11 +3097,15 @@ mod tests {
         assert!(app.agents_hover.is_none(), "clears hover so the moved row in Idle does not keep ghost hover");
 
         terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after dismiss");
+        // Working tab tb1 sits under sp1 in the Spaces section, not in the Agents panel.
+        assert!(
+            app.sidebar_rows.windows(2).any(|w| w == [Hit::Space("sp1".into()), Hit::SpaceTab("tb1".into())]),
+            "working tab nests directly under its space: {:?}",
+            app.sidebar_rows
+        );
         assert_eq!(
             app.agents_rows,
             vec![
-                Hit::FoldGroup("sec-2".into()),
-                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-recent".into()),
                 Hit::AgentRow("t1".into()),
                 Hit::SubRow("t1-sub".into()),
@@ -3052,9 +3122,9 @@ mod tests {
         // Keyboard `x` in Focus::Agents dismisses a Recently row (t1) to Idle,
         // removing the now-empty Recently section, and is a no-op on non-Recently rows.
         app.focus = Focus::Agents;
-        app.sidebar_cursor = Some(Hit::AgentRow("t-work".into()));
+        app.sidebar_cursor = Some(Hit::AgentRow("t3".into()));
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
-        assert!(!app.recent_dismissed.contains_key("t-work"));
+        assert!(!app.recent_dismissed.contains_key("t3"));
 
         app.sidebar_cursor = Some(Hit::AgentRow("t1".into()));
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
@@ -3062,8 +3132,6 @@ mod tests {
         assert_eq!(
             app.agents_rows,
             vec![
-                Hit::FoldGroup("sec-2".into()),
-                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-1".into()),
                 Hit::AgentRow("t1".into()),
                 Hit::SubRow("t1-sub".into()),
@@ -3242,5 +3310,138 @@ mod tests {
         assert!(!local.upload_open && local.upload.is_none(), "`x` stops the upload server");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_wheel_scroll_context_menus_and_space_nested_keyboard_jump_work() {
+        let mut app = App::new();
+        let now = crate::app::now_ms();
+        let make_tab = |id: &str, name: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                name,
+                crate::layout::Pane {
+                    id: format!("p-{id}"),
+                    terminal: term.into(),
+                    size: Default::default(),
+                    name: String::new(),
+                },
+            )
+        };
+        // 8 spaces, each with a working agent and a running non-agent terminal, plus 12 idle agents.
+        for i in 0..8 {
+            let sp_id = format!("sp{i}");
+            let work_addr = format!("tw{i}");
+            let cmd_addr = format!("tc{i}");
+            let idle_addr = format!("ti{i}");
+            let mut sp = crate::workspace::Space::new(
+                &sp_id,
+                &format!("proj-{i}"),
+                &format!("/code/proj-{i}"),
+                None,
+                make_tab(&format!("tb-w-{i}"), &format!("Task {i}"), &work_addr),
+            );
+            sp.tabs.push(make_tab(&format!("tb-c-{i}"), "", &cmd_addr));
+            sp.tabs.push(make_tab(&format!("tb-i-{i}"), &format!("Old {i}"), &idle_addr));
+            app.ws.add_space(sp);
+            app.model.terminals.insert(
+                work_addr.clone(),
+                crate::model::Terminal {
+                    address: work_addr,
+                    agent: "claude".into(),
+                    state: "working".into(),
+                    live: true,
+                    status_ms: now.saturating_sub(60_000),
+                    ..Default::default()
+                },
+            );
+            app.model.terminals.insert(
+                cmd_addr.clone(),
+                crate::model::Terminal {
+                    address: cmd_addr,
+                    live: true,
+                    pid: Some(100 + i as u32),
+                    argv: vec!["fish".into()],
+                    foreground: Some(crate::model::Foreground {
+                        pid: 500 + i,
+                        name: "cargo".into(),
+                        argv: vec!["cargo".into(), "test".into()],
+                        cwd: format!("/code/proj-{i}"),
+                    }),
+                    foreground_ms: now.saturating_sub(30_000),
+                    ..Default::default()
+                },
+            );
+            app.model.terminals.insert(
+                idle_addr.clone(),
+                crate::model::Terminal {
+                    address: idle_addr,
+                    agent: "codex".into(),
+                    state: "idle".into(),
+                    live: true,
+                    status_ms: now.saturating_sub(5 * 60 * 60 * 1000),
+                    ..Default::default()
+                },
+            );
+        }
+        app.ws.active = Some("sp0".into());
+
+        let backend = ratatui::backend::TestBackend::new(110, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        // Wheel over Spaces scrolls spaces and disables follow; wheel over Agents scrolls agents.
+        let sp_rect = app.spaces_rect.expect("spaces_rect recorded");
+        let ag_rect = app.agents_rect.expect("agents_rect recorded");
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: sp_rect.x + 3,
+            row: sp_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.sidebar_scroll_follow);
+        assert_eq!(app.sidebar_scroll, 3);
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: ag_rect.x + 3,
+            row: ag_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.agents_scroll_follow);
+        assert_eq!(app.agents_scroll, 3);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.sidebar_scroll > 0 && app.agents_scroll > 0);
+
+        // Keyboard ↓ in Focus::Agents re-enables agents_scroll_follow and reaches bottom offscreen rows.
+        app.focus = Focus::Agents;
+        app.sidebar_cursor = app.agents_rows.last().cloned();
+        app.agents_scroll = 0;
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
+        assert!(app.agents_scroll_follow);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.agents_scroll > 0, "agents viewport scrolled down to cursor");
+
+        // Right-clicking a nested working tab opens its Tab context menu; Enter jumps to it across spaces.
+        app.sidebar_scroll = 0;
+        app.sidebar_scroll_follow = false;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let tab_rect = app.hits.iter().find(|(h, _)| *h == Hit::SpaceTab("tb-c-1".into())).unwrap().1;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: tab_rect.x + 4,
+            row: tab_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let menu = app.menu.as_ref().expect("tab menu for SpaceTab");
+        assert_eq!(menu.title, "Tab");
+        app.menu = None;
+
+        // Keyboard Enter on nested SpaceTab tb-c-1 switches to sp1 and focuses tc1.
+        app.focus = Focus::Sidebar;
+        app.sidebar_cursor = Some(Hit::SpaceTab("tb-c-1".into()));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.ws.active.as_deref(), Some("sp1"));
+        assert_eq!(app.focused_address().as_deref(), Some("tc1"));
+        assert_eq!(app.focus, Focus::Pane);
     }
 }

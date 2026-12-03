@@ -320,8 +320,12 @@ fn a_sub_agent_without_a_pane_peeks_over_the_tab() {
 #[test]
 fn a_sub_agent_shows_under_its_parent_and_folds_away() {
     let session = Session::new();
-    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
-    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    let parent = session.run(&[
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=blocked:app=claude\\033\\\\'; cat",
+    ]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "blocked");
     // A child started from that terminal: the core records its parent.
     let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");

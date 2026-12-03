@@ -10,6 +10,32 @@ use std::collections::BTreeMap;
 
 use crate::workspace::Workspace;
 
+/// The foreground process group running inside a terminal, as reported by the core.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Foreground {
+    pub pid: i32,
+    pub name: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+}
+
+impl Foreground {
+    pub fn from_value(v: &Value) -> Option<Foreground> {
+        let obj = v.as_object()?;
+        let pid = obj.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        let argv = obj
+            .get("argv")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        let cwd = obj.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(Foreground { pid, name, argv, cwd })
+    }
+}
+
 /// One terminal as the core describes it (the fields this client draws).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Terminal {
@@ -28,6 +54,14 @@ pub struct Terminal {
     pub agent: String,
     pub title: String,
     pub cwd: String,
+    /// The terminal's root process id, when the core reports one.
+    pub pid: Option<u32>,
+    /// The command that started the terminal.
+    pub argv: Vec<String>,
+    /// The foreground process currently running in the terminal.
+    pub foreground: Option<Foreground>,
+    /// When the foreground process last changed, ms since the epoch.
+    pub foreground_ms: u64,
     /// When the status last changed, ms since the epoch.
     pub status_ms: u64,
     pub created_ms: u64,
@@ -56,10 +90,18 @@ impl Terminal {
         let agent = v["status"]["app"]
             .as_str()
             .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| program.rsplit('/').next().unwrap_or_default());
+            .unwrap_or_else(|| program.rsplit('/').next().unwrap_or_default())
+            .to_string();
         let labels = v["labels"]
             .as_object()
             .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
+            .unwrap_or_default();
+        let foreground = Foreground::from_value(&v["foreground"]);
+        let cwd = foreground
+            .as_ref()
+            .filter(|fg| !fg.cwd.is_empty())
+            .map(|fg| fg.cwd.clone())
+            .or_else(|| v["cwd"].as_str().map(str::to_owned))
             .unwrap_or_default();
         Terminal {
             address: v["address"].as_str().unwrap_or_default().into(),
@@ -69,9 +111,13 @@ impl Terminal {
             blocked_for: v["status"]["kind"].as_str().filter(|s| !s.is_empty()).map(Into::into),
             progress: v["status"]["progress"].as_u64().map(|p| p.min(255) as u8),
             live: v["state"] == "live",
-            agent: agent.into(),
+            agent,
             title: v["title"].as_str().unwrap_or_default().into(),
-            cwd: v["foreground"]["cwd"].as_str().or(v["cwd"].as_str()).unwrap_or_default().into(),
+            cwd,
+            pid: v["pid"].as_u64().map(|p| p as u32),
+            argv,
+            foreground,
+            foreground_ms: 0,
             status_ms: v["status_ms"].as_u64().unwrap_or(0),
             created_ms: v["created_ms"].as_u64().unwrap_or(0),
             turn: v["turn"].as_u64().unwrap_or(0),
@@ -162,6 +208,51 @@ impl Terminal {
         !self.agent.is_empty() && !self.state.is_empty()
     }
 
+    /// Whether a live non-agent terminal is actively running a command (not
+    /// sitting idle at an interactive shell prompt).
+    pub fn is_working_terminal(&self) -> bool {
+        if !self.live || self.is_agent() {
+            return false;
+        }
+        if let Some(fg) = &self.foreground {
+            let same_root = self.pid.is_none_or(|p| fg.pid > 0 && fg.pid as u32 == p);
+            if same_root && is_interactive_shell(&fg.name, &fg.argv) {
+                return false;
+            }
+            return !fg.name.is_empty() || !fg.argv.is_empty();
+        }
+        if !self.argv.is_empty() {
+            return !is_interactive_shell("", &self.argv);
+        }
+        !self.agent.is_empty() && !is_interactive_shell(&self.agent, &[])
+    }
+
+    /// Human-readable command label for a working non-agent terminal, from its
+    /// foreground process or launch argv (e.g. `cargo test`, `nvim src/ui.rs`).
+    pub fn working_command(&self) -> Option<String> {
+        let format_cmd = |name: &str, argv: &[String]| -> Option<String> {
+            if !argv.is_empty() {
+                let head = argv[0].rsplit('/').next().unwrap_or(&argv[0]);
+                let head = head.strip_prefix('-').unwrap_or(head);
+                if argv.len() == 1 {
+                    return (!head.is_empty()).then(|| head.to_string());
+                }
+                let rest = argv[1..].join(" ");
+                return Some(format!("{head} {rest}"));
+            }
+            (!name.is_empty()).then(|| name.to_string())
+        };
+        if let Some(fg) = &self.foreground
+            && let Some(cmd) = format_cmd(&fg.name, &fg.argv)
+        {
+            return Some(cmd);
+        }
+        if let Some(unwrapped) = crate::programs::unwrap_launch_argv(&self.argv) {
+            return Some(unwrapped.to_string());
+        }
+        format_cmd(&self.agent, &self.argv)
+    }
+
     /// The machine it runs on: `vps` in `vps/t7`, None here.
     pub fn machine(&self) -> Option<&str> {
         machine_of(&self.address)
@@ -169,15 +260,12 @@ impl Terminal {
 
     /// How long since it last changed: `now`, `5m`, `2h`, `1d`.
     pub fn since(&self, now_ms: u64) -> String {
-        let at = self.status_ms.max(self.created_ms);
-        let ms = now_ms.saturating_sub(at);
-        let minutes = ms / 60_000;
-        match minutes {
-            0 => "now".into(),
-            1..=59 => format!("{minutes}m"),
-            60..=1439 => format!("{}h", minutes / 60),
-            _ => format!("{}d", minutes / 1440),
-        }
+        format_since(self.status_ms.max(self.created_ms), now_ms)
+    }
+
+    /// How long a non-agent terminal's foreground command has been running.
+    pub fn since_working(&self, now_ms: u64) -> String {
+        format_since(self.foreground_ms.max(self.created_ms), now_ms)
     }
 
     /// What to call it: its name, else its address.
@@ -277,6 +365,32 @@ pub fn alert(prev: Option<&str>, new: Option<&str>, looking: bool) -> Option<Ale
         Some(Alert::Done)
     } else {
         None
+    }
+}
+
+/// Whether a process is an interactive shell sitting at its prompt (not `-c` / script).
+fn is_interactive_shell(program: &str, argv: &[String]) -> bool {
+    if argv.iter().skip(1).any(|arg| {
+        (!arg.starts_with('-') && !arg.starts_with('+'))
+            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+    }) {
+        return false;
+    }
+    let name = if program.is_empty() { argv.first().map(String::as_str).unwrap_or_default() } else { program };
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let base = base.strip_prefix('-').unwrap_or(base);
+    matches!(base, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh" | "csh" | "pwsh" | "cmd.exe")
+}
+
+fn format_since(at: u64, now_ms: u64) -> String {
+    let ms = now_ms.saturating_sub(at);
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "now".into(),
+        1..=59 => format!("{minutes}m"),
+        60..=1439 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
     }
 }
 
@@ -814,6 +928,44 @@ mod tests {
         assert!(!m.is_sub_agent(&ws, &kid), "it has a pane of its own");
         ws = ws_with(&["t1"]);
         assert!(m.is_sub_agent(&ws, &kid), "with no pane, it shows under its parent");
+    }
+
+    #[test]
+    fn a_working_terminal_distinguishes_active_commands_from_idle_shells() {
+        // Idle interactive shell at prompt is not a working terminal.
+        let idle_shell = Terminal::from_record(&serde_json::json!({
+            "address": "t1",
+            "state": "live",
+            "pid": 100,
+            "argv": ["/usr/bin/fish", "-li"],
+            "foreground": {"pid": 100, "name": "fish", "argv": ["-fish", "-li"], "cwd": "/repo"}
+        }));
+        assert!(!idle_shell.is_agent());
+        assert!(!idle_shell.is_working_terminal());
+
+        // Running a foreground command inside the shell makes it a working terminal.
+        let mut busy_shell = idle_shell.clone();
+        busy_shell.foreground = Some(Foreground {
+            pid: 205,
+            name: "cargo".into(),
+            argv: vec!["/usr/bin/cargo".into(), "test".into(), "--lib".into()],
+            cwd: "/repo".into(),
+        });
+        assert!(busy_shell.is_working_terminal());
+        assert_eq!(busy_shell.working_command().as_deref(), Some("cargo test --lib"));
+
+        // A shell started with `-c` is running a command, not sitting idle.
+        let sh_cmd = Terminal::from_record(&serde_json::json!({
+            "address": "t2",
+            "state": "live",
+            "pid": 300,
+            "argv": ["sh", "-c", "sleep 60"]
+        }));
+        assert!(sh_cmd.is_working_terminal());
+
+        // An agent is handled as an agent, not a plain working terminal.
+        let agent = terminal("t3", "working", 1);
+        assert!(!agent.is_working_terminal());
     }
 
     #[test]
