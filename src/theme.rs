@@ -10,8 +10,21 @@
 //! `input` tokens carry an alpha channel, which a terminal cell cannot paint,
 //! so they are composited here over the theme's `background`. `pill` (a
 //! selected switch or tab) sits on the app's `raised` surface.
+//!
+//! `background` and `terminal_foreground` are also the terminal's own colors:
+//! the app draws a terminal on the theme's `background` and gives a program
+//! its `terminal_foreground` as the default, so the pane and the text on it
+//! are the theme's, not the emulator's built-in ones.
 
 use ratatui::style::Color;
+
+/// A color's channels, as `vt` wants them for a terminal's default colors.
+pub fn rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [0, 0, 0],
+    }
+}
 
 /// Every color the window draws with, by role, as `theme()` names them in the
 /// app's mod API.
@@ -38,6 +51,10 @@ pub struct Theme {
     pub input: Color,
     /// What the person wrote.
     pub foreground: Color,
+    /// The terminal's own text: the theme file's foreground, which the app
+    /// gives a program as its default. Dimmer than `foreground`, which the
+    /// app derives for its own UI.
+    pub terminal_foreground: Color,
     /// Secondary text.
     pub muted: Color,
     /// Tertiary: a glyph or a chevron.
@@ -63,33 +80,33 @@ pub struct Theme {
 ///
 /// The window is three tones, each a step lighter than the one behind it: the
 /// sidebar and tab bar (`chrome`), the canvas the panes float on (`canvas`),
-/// and a pane's own surface (`background`). A machine's header band and the
-/// status line sit on `surface`, one step above the sidebar, so each region
-/// reads as its own plane without a drawn line.
+/// and a pane's own surface (`background`). The terminal draws on
+/// `background` too, as the app's does, so the pane reads as one plane.
 pub const GRAPHITE: Theme = Theme {
     name: "graphite",
-    background: Color::Rgb(0x1e, 0x21, 0x27),
-    canvas: Color::Rgb(0x18, 0x1b, 0x20),
-    chrome: Color::Rgb(0x14, 0x15, 0x1b),
-    surface: Color::Rgb(0x1e, 0x21, 0x27),
-    popover: Color::Rgb(0x27, 0x28, 0x2c),
-    hover: Color::Rgb(0x27, 0x28, 0x2c),
-    selected: Color::Rgb(0x33, 0x33, 0x36),
-    border: Color::Rgb(0x3a, 0x3d, 0x40),
-    input: Color::Rgb(0x51, 0x54, 0x56),
-    foreground: Color::Rgb(0xf1, 0xf1, 0xf2),
-    muted: Color::Rgb(0xa8, 0xa9, 0xab),
-    dim: Color::Rgb(0x7c, 0x7d, 0x80),
-    accent: Color::Rgb(0xa7, 0xc0, 0xdf),
-    accent_foreground: Color::Rgb(0x14, 0x15, 0x1b),
-    solid: Color::Rgb(0xf1, 0xf1, 0xf2),
-    solid_foreground: Color::Rgb(0x14, 0x15, 0x1b),
+    background: Color::Rgb(0x17, 0x19, 0x1d),
+    canvas: Color::Rgb(0x13, 0x15, 0x18),
+    chrome: Color::Rgb(0x10, 0x11, 0x14),
+    surface: Color::Rgb(0x17, 0x19, 0x1d),
+    popover: Color::Rgb(0x25, 0x27, 0x2b),
+    hover: Color::Rgb(0x24, 0x26, 0x29),
+    selected: Color::Rgb(0x2c, 0x2e, 0x31),
+    border: Color::Rgb(0x2d, 0x2f, 0x32),
+    input: Color::Rgb(0x38, 0x39, 0x3d),
+    foreground: Color::Rgb(0xee, 0xee, 0xef),
+    terminal_foreground: Color::Rgb(0xd2, 0xd4, 0xd9),
+    muted: Color::Rgb(0x98, 0x99, 0x9b),
+    dim: Color::Rgb(0x69, 0x6a, 0x6d),
+    accent: Color::Rgb(0x96, 0xb2, 0xd7),
+    accent_foreground: Color::Rgb(0x17, 0x19, 0x1d),
+    solid: Color::Rgb(0xee, 0xee, 0xef),
+    solid_foreground: Color::Rgb(0x11, 0x12, 0x15),
     working: Color::Rgb(0xe5, 0xc0, 0x7b),
-    blocked: Color::Rgb(0xf1, 0x7c, 0x8a),
-    done: Color::Rgb(0x6d, 0xa1, 0xf2),
-    idle: Color::Rgb(0x7c, 0x7d, 0x80),
-    pill: Color::Rgb(0x3a, 0x3d, 0x40),
-    shadow: Color::Rgb(0x0b, 0x0c, 0x0e),
+    blocked: Color::Rgb(0xf0, 0x70, 0x5f),
+    done: Color::Rgb(0x76, 0xa8, 0xff),
+    idle: Color::Rgb(0x69, 0x6a, 0x6d),
+    pill: Color::Rgb(0x2c, 0x2e, 0x31),
+    shadow: Color::Rgb(0x08, 0x09, 0x0a),
 };
 
 /// The app's ink theme: near-black, cool.
@@ -105,6 +122,7 @@ pub const INK: Theme = Theme {
     border: Color::Rgb(0x27, 0x2d, 0x35),
     input: Color::Rgb(0x33, 0x38, 0x3f),
     foreground: Color::Rgb(0xee, 0xee, 0xef),
+    terminal_foreground: Color::Rgb(0xcd, 0xd6, 0xe4),
     muted: Color::Rgb(0x96, 0x98, 0x9c),
     dim: Color::Rgb(0x65, 0x69, 0x6f),
     accent: Color::Rgb(0x91, 0xb6, 0xee),
@@ -132,6 +150,7 @@ pub const MOSS: Theme = Theme {
     border: Color::Rgb(0x2b, 0x31, 0x2f),
     input: Color::Rgb(0x36, 0x3c, 0x39),
     foreground: Color::Rgb(0xee, 0xee, 0xef),
+    terminal_foreground: Color::Rgb(0xcd, 0xd7, 0xce),
     muted: Color::Rgb(0x97, 0x9a, 0x99),
     dim: Color::Rgb(0x67, 0x6c, 0x6a),
     accent: Color::Rgb(0x99, 0xb9, 0xcd),
@@ -159,6 +178,7 @@ pub const PAPER: Theme = Theme {
     border: Color::Rgb(0xe8, 0xe8, 0xe8),
     input: Color::Rgb(0xd9, 0xd9, 0xd9),
     foreground: Color::Rgb(0x1b, 0x1b, 0x1e),
+    terminal_foreground: Color::Rgb(0x25, 0x27, 0x2c),
     muted: Color::Rgb(0x69, 0x69, 0x6a),
     dim: Color::Rgb(0x96, 0x96, 0x98),
     accent: Color::Rgb(0x1f, 0x62, 0xd0),
@@ -186,6 +206,7 @@ pub const ATOM_ONE_DARK: Theme = Theme {
     border: Color::Rgb(0x36, 0x3a, 0x3f),
     input: Color::Rgb(0x40, 0x44, 0x49),
     foreground: Color::Rgb(0xee, 0xee, 0xef),
+    terminal_foreground: Color::Rgb(0xab, 0xb2, 0xbf),
     muted: Color::Rgb(0x9c, 0x9e, 0xa1),
     dim: Color::Rgb(0x6f, 0x71, 0x75),
     accent: Color::Rgb(0x61, 0xaf, 0xef),
@@ -233,5 +254,20 @@ mod tests {
             assert_eq!(theme.name, *name);
         }
         assert!(by_name("nope").is_none());
+    }
+
+    /// The app draws a terminal on the theme's `background` and gives it the
+    /// theme's `terminal_foreground` as its default text, so a theme must name
+    /// both as real colors, not leave them to the emulator's built-in ones.
+    #[test]
+    fn every_theme_names_the_terminal_colors_it_draws() {
+        for (name, theme) in THEMES {
+            let (fg, bg) = (rgb(theme.terminal_foreground), rgb(theme.background));
+            assert_ne!(fg, crate::vt::DEFAULT_FG, "{name} names its terminal text");
+            assert_ne!(bg, crate::vt::DEFAULT_BG, "{name} names its terminal floor");
+        }
+        // Graphite's, as the app resolves them (its settings table and a shot agree).
+        assert_eq!(rgb(GRAPHITE.background), [0x17, 0x19, 0x1d], "graphite's terminal floor, as the app draws it");
+        assert_eq!(rgb(GRAPHITE.terminal_foreground), [0xd2, 0xd4, 0xd9], "graphite's terminal text, as the app gives it");
     }
 }
