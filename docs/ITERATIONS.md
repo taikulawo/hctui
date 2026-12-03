@@ -3,6 +3,31 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - a commit on a machine with no git identity, and tests that compare real folders
+
+- Commit: `cfd8d35` (`fix: commit on a machine with no git identity, and compare real folders in tests`)
+- Changed: the Changes panel's commit read the failure from `stdout`, but git
+  writes the reason to `stderr`, so a refused commit showed
+  `commit failed: ` with nothing after it. `files::exec_stderr` reads the
+  error stream; `files::missing_identity` recognises git's
+  `Author identity unknown` and the fallback address it suggests. The reply
+  names that identity in the notice and runs the commit once more with
+  `-c user.name=... -c user.email=...`, so a fresh machine (a container, a new
+  remote with no `~/.gitconfig`) commits instead of failing. Four tests
+  compared a folder the test made as `/var/tmp/...` against the core's answer
+  `/private/var/tmp/...` (macOS symlinks `/var`) and never passed; they
+  compare `std::fs::canonicalize`d paths now. The two commit tests give their
+  repository its own identity rather than relying on the machine having one,
+  and `a_typed_folder_...` makes its own file instead of using `/etc/hostname`,
+  which macOS lacks.
+- Verified: `cargo test` passes every suite (202 lib, 7 cli, 9 panels, 1
+  smoke, 8 terminal, 57 window, 48 workspace, 3 other); before this, two
+  lib/window and two panels/workspace tests failed, all reproduced on the
+  parent commit. `cargo clippy --all-targets -- -D warnings` is clean. A new
+  unit test covers `missing_identity` (git's own words in, an identity out,
+  and any other failure left alone).
+- Revert: `git revert cfd8d35`
+
 ## 2026-12-03 - a failed machine reconnect says why, and the line is followed
 
 - Commit: `69891ad` (`fix: say why a machine reconnect failed, and follow its line`)
