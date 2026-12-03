@@ -1425,7 +1425,11 @@ impl App {
             Some(Hit::Space(id)) => {
                 // The press picks the space up, in case it is dragged to reorder.
                 self.space_drag = Some(id.clone());
-                self.switch_space(id);
+                let has_working = self.agents_list().space_active.contains_key(&id);
+                self.switch_space(id.clone());
+                if has_working {
+                    self.toggle_folded_space(&id);
+                }
                 true
             }
             Some(Hit::FoldSpace(id)) => self.toggle_folded_space(&id),
@@ -2055,7 +2059,7 @@ impl App {
         }
         if let Some(from) = self.space_drag.take() {
             let over = self.hover.and_then(|(x, y)| self.at(x, y));
-            if let Some(Hit::Space(to)) = over
+            if let Some(Hit::Space(to) | Hit::FoldSpace(to)) = over
                 && to != from
             {
                 let machine = self.ws.space_by_id(&from).and_then(|s| s.machine.clone());
