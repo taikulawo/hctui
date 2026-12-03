@@ -91,6 +91,35 @@ impl App {
 
 // ---- sidebar -----------------------------------------------------------
 
+/// Paints a rounded frame around `area` in `fg` over `bg`, as the app's pane
+/// card has one, and fills the inside with `bg` so the card reads as its own
+/// surface lifted off the canvas.
+fn draw_card(f: &mut Frame, area: Rect, fg: Color, bg: Color) {
+    if area.width < 2 || area.height < 2 {
+        return;
+    }
+    let buf = f.buffer_mut();
+    let right = area.right() - 1;
+    let bottom = area.bottom() - 1;
+    let edge = Style::default().fg(fg).bg(bg);
+    for y in area.y..=bottom {
+        buf[(area.x, y)].set_symbol(if y == area.y { "╭" } else if y == bottom { "╰" } else { "│" });
+        buf[(area.x, y)].set_style(edge);
+        buf[(right, y)].set_symbol(if y == area.y { "╮" } else if y == bottom { "╯" } else { "│" });
+        buf[(right, y)].set_style(edge);
+    }
+    for x in area.x + 1..right {
+        buf[(x, area.y)].set_symbol("─");
+        buf[(x, area.y)].set_style(edge);
+        buf[(x, bottom)].set_symbol("─");
+        buf[(x, bottom)].set_style(edge);
+    }
+    buf.set_style(
+        Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) },
+        Style::default().bg(bg),
+    );
+}
+
 /// Paints a 1-row thin horizontal rule `─` in `fg` over `bg`.
 fn draw_hline(f: &mut Frame, x: u16, y: u16, width: u16, fg: Color, bg: Color) {
     let style = Style::default().fg(fg).bg(bg);
@@ -151,9 +180,11 @@ fn draw_sidebar(
     if area.width < 8 || area.height < 4 {
         return;
     }
-    let mut y = area.y;
     // The title band, as the app's brand row: the wordmark in semibold, the
-    // agent count at the band's right.
+    // agent count at the band's right. It starts one row down, as the app
+    // leaves before its wordmark, so the brand is not crowded by the window's
+    // top edge.
+    let mut y = area.y + 1;
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
     f.buffer_mut().set_style(row, Style::default().bg(t.chrome));
     f.buffer_mut().set_string(
@@ -183,9 +214,19 @@ fn draw_sidebar(
         );
     }
     y += 1;
-    // A hairline under the band.
+    // A hairline under the band, then the section's title, as the app labels
+    // "Spaces" over its machine groups.
     if y < area.bottom() {
         draw_hline(f, area.x, y, area.width, t.border, t.chrome);
+        y += 1;
+    }
+    if y < area.bottom() {
+        f.buffer_mut().set_string(
+            area.x + 1,
+            y,
+            "Spaces",
+            Style::default().fg(t.dim).bg(t.chrome).add_modifier(Modifier::BOLD),
+        );
         y += 1;
     }
     let visible = area.bottom().saturating_sub(y);
@@ -197,7 +238,8 @@ fn draw_sidebar(
     // agents panel (Done / Recently / Idle) below. Each section shrinks to fit
     // its content so neither wastes blank rows when the other needs room.
     let spaces_needed = spaces_rows(app, agents_list);
-    let agents_needed = 2u16.saturating_add(agents_list.lines.len().max(1) as u16);
+    // A blank row, the title, then the rows.
+    let agents_needed = 3u16.saturating_add(agents_list.lines.len().max(1) as u16);
     let (spaces_h, agents_h) = sidebar_split(visible, spaces_needed, agents_needed, app.agents_open);
     let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
     let divider_y = y + spaces_h;
@@ -258,6 +300,7 @@ fn draw_sidebar_divider(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &
         || app.new_menu.is_some()
         || app.menu.is_some();
     let active = app.sidebar_drag || (!overlay && app.hover.is_some_and(|(hx, hy)| area.contains((hx, hy).into())));
+    // At rest the edge is a hairline; grabbed, it lights up as a resize handle.
     let (glyph, style) = if active {
         ("┃", Style::default().fg(t.accent).bg(t.chrome))
     } else {
@@ -420,7 +463,9 @@ fn draw_agents_panel(
     // earlier content through the window).
     f.buffer_mut().set_style(area, Style::default().bg(t.chrome));
     // The header: the word "Agents" and a sort button saying how it is sorted.
-    let header_y = area.y;
+    // A blank row under the section divider, as the app leaves before a
+    // section's title.
+    let header_y = area.y + 1;
     let sort = app.agents_sort.name();
     let header = Rect { x: area.x, y: header_y, width: area.width, height: 1 };
     f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
@@ -447,9 +492,9 @@ fn draw_agents_panel(
     }
     let body = Rect {
         x: area.x,
-        y: area.y.saturating_add(1),
+        y: header_y.saturating_add(1),
         width: area.width,
-        height: area.height.saturating_sub(1),
+        height: area.bottom().saturating_sub(header_y.saturating_add(1)),
     };
     app.recent_expiry_ms = list.next_recent_expiry_ms;
     if list.order.is_empty() {
@@ -526,7 +571,7 @@ fn draw_agents_panel(
                     area.x + 3,
                     y,
                     truncate(label, label_room),
-                    Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.muted).bg(bg),
                 );
                 if at > area.x + 3 {
                     f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(bg));
@@ -849,10 +894,10 @@ fn draw_machine(
     let row = Rect { x: area.x, y, width: area.width, height: 1 };
     let picked = app.focus == Focus::Sidebar
         && app.sidebar_cursor.as_ref() == Some(&Hit::MachineHeader(machine.map(Into::into)));
-    let row_bg = if picked { t.selected } else { t.chrome };
-    if row_bg != t.chrome {
-        f.set_style(row, Style::default().bg(row_bg));
-    }
+    // The machine header is a band one step above the sidebar, as the app's
+    // grouped headers are: the group reads as its own plane without a line.
+    let row_bg = if picked { t.selected } else { t.hover };
+    f.set_style(row, Style::default().bg(row_bg));
     // Register the whole-row fold hit first so inline controls (`+`, `↻`, `⚠`)
     // pushed after it win reverse hit-testing in `App::at_ref`.
     hits.push((Hit::MachineHeader(machine.map(Into::into)), row));
@@ -863,7 +908,7 @@ fn draw_machine(
         Some(name) => ("⛁", truncate(name, (area.width as usize).saturating_sub(16).max(8).min(name_room))),
     };
     f.set_string(area.x + 1, y, icon, Style::default().fg(t.dim).bg(row_bg));
-    f.set_string(area.x + 3, y, &name, Style::default().fg(t.dim).bg(row_bg));
+    f.set_string(area.x + 3, y, &name, Style::default().fg(t.muted).bg(row_bg));
     let x = area.x + 4 + name.width() as u16;
     let record = machine.and_then(|m| app.model.machines.get(m));
     let (dot, note) = match record {
@@ -1219,8 +1264,13 @@ fn word_color(t: &Terminal, theme: &Theme) -> Color {
 /// the tab bar, the status line or the window's edge.
 const PANE_MARGIN: u16 = 1;
 
-/// The padding inside a pane around the terminal grid, in cells: the app's
-/// `terminal_padding` keeps the text off the pane's frame.
+/// The canvas between two pane cards, in cells: the app floats each pane on
+/// the canvas, so two panes are separated by the canvas rather than by one
+/// shared line.
+const PANE_GUTTER: u16 = 1;
+
+/// The padding inside a pane's frame around the terminal grid, in cells: the
+/// app's `terminal_padding` keeps the text off the pane's frame.
 const TERM_PAD: u16 = 1;
 
 /// `area` shrunk by `m` on every side, without underflowing.
@@ -1232,11 +1282,16 @@ fn draw_main(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec
     if area.width == 0 || area.height == 0 {
         return;
     }
+    // The tab bar is a band with a blank row above and below its tabs, as the
+    // app's is: the bar reads as a region of its own rather than as a line the
+    // panes start under.
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
         .split(area);
-    draw_tabs(f, app, t, rows[0], hits);
+    f.render_widget(Block::default().style(Style::default().bg(t.chrome)), rows[0]);
+    let bar = Rect { x: rows[0].x, y: rows[0].y + 1, width: rows[0].width, height: 1 };
+    draw_tabs(f, app, t, bar, hits);
     draw_panes(f, app, t, rows[1], hits);
 }
 
@@ -1288,11 +1343,6 @@ fn draw_tabs(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(Hi
             let cell = Rect { x, y: area.y, width, height: 1 };
             let bg = if open || picked { t.pill } else { t.chrome };
             f.buffer_mut().set_style(cell, Style::default().bg(bg));
-            if open {
-                f.buffer_mut().set_style(Rect { x, y: area.y, width: 1, height: 1 }, Style::default().bg(t.border));
-                f.buffer_mut()
-                    .set_style(Rect { x: x + width - 1, y: area.y, width: 1, height: 1 }, Style::default().bg(t.border));
-            }
             f.buffer_mut().set_string(
                 x + 2,
                 area.y,
@@ -1381,10 +1431,27 @@ fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Ve
     if zoomed.is_none() {
         collect_dividers(&root, inner, &mut dividers);
     }
-    app.pane_rects = rects.clone();
+    // Each pane is a card floating on the canvas: the card before a divider
+    // gives up the gutter column (or row), so the divider's line is the canvas
+    // between two cards and nothing is drawn over either pane.
+    let mut cards = rects;
+    for (_, axis, line) in &dividers {
+        for (_, card) in cards.iter_mut() {
+            match axis {
+                Axis::Row if card.x + card.width == line.x => {
+                    card.width = card.width.saturating_sub(PANE_GUTTER);
+                }
+                Axis::Column if card.y + card.height == line.y => {
+                    card.height = card.height.saturating_sub(PANE_GUTTER);
+                }
+                _ => {}
+            }
+        }
+    }
+    app.pane_rects = cards.clone();
     let shown: Vec<(String, Rect)> = match &zoomed {
-        Some(z) => rects.iter().filter(|(id, _)| id == z).map(|(id, _)| (id.clone(), inner)).collect(),
-        None => rects,
+        Some(z) => cards.iter().filter(|(id, _)| id == z).map(|(id, _)| (id.clone(), inner)).collect(),
+        None => cards,
     };
     for (id, rect) in &shown {
         if rect.width == 0 || rect.height == 0 {
@@ -1393,20 +1460,15 @@ fn draw_panes(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Ve
         draw_pane(f, app, t, &root, id, *rect, focused.as_deref() == Some(id.as_str()), hits);
     }
     for (pane_id, axis, rect) in &dividers {
-        match axis {
-            Axis::Row => {
-                let style = Style::default().fg(t.border).bg(t.background);
-                let buf = f.buffer_mut();
-                for y in rect.y..rect.bottom() {
-                    let cell = &mut buf[(rect.x, y)];
-                    cell.set_symbol("│");
-                    cell.set_style(style);
-                }
+        // The gutter is draggable: its hit area is the canvas column (or row)
+        // the card before the divider gave up, not the next card's frame.
+        let gap = match axis {
+            Axis::Row => Rect { x: rect.x.saturating_sub(PANE_GUTTER), y: rect.y, width: PANE_GUTTER, height: rect.height },
+            Axis::Column => {
+                Rect { x: rect.x, y: rect.y.saturating_sub(PANE_GUTTER), width: rect.width, height: PANE_GUTTER }
             }
-            Axis::Column => draw_hline(f, rect.x, rect.y, rect.width, t.border, t.background),
-        }
-        // A divider is draggable: its hit area is the line.
-        hits.push((Hit::Divider(tab_id.clone(), pane_id.clone(), *axis), *rect));
+        };
+        hits.push((Hit::Divider(tab_id.clone(), pane_id.clone(), *axis), gap));
     }
     // A zoomed pane leaves a hint how to unzoom.
     if zoomed.is_some() {
@@ -1502,13 +1564,21 @@ fn draw_pane(
         .get_pane(pane)
         .map(|p| (p.terminal.clone(), p.name.clone()));
     let (address, pane_name) = found.unwrap_or_default();
-    let header = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
-    let border = if focused { t.input } else { t.border };
-    // The pane header sits on the pane's own surface, as the app's header does
-    // (its frame `background`), with a thin `─` hairline under it.
-    f.buffer_mut().set_style(header, Style::default().bg(t.background));
-    draw_hline(f, area.x, area.y + 1, area.width, border, t.background);
-    let body = Rect { x: area.x, y: area.y + 2, width: area.width, height: area.height.saturating_sub(2) };
+    // The card: a rounded frame on the canvas, the header inside its top edge,
+    // and the terminal padded off the frame. The focused card's frame takes the
+    // accent (the app's ring); the others keep the hairline.
+    let frame = if focused { t.accent } else { t.border };
+    draw_card(f, area, frame, t.background);
+    // The header sits one row inside the frame, as the app's does: the card's
+    // top edge, then the header band, then its hairline, then the terminal.
+    let header = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: 1 };
+    draw_hline(f, header.x, header.y + 1, header.width, frame, t.background);
+    let body = Rect {
+        x: area.x + 1,
+        y: header.y + 2,
+        width: area.width.saturating_sub(2),
+        height: area.bottom().saturating_sub(header.y + 2).saturating_sub(1),
+    };
     let grid = inset(body, TERM_PAD);
     // Paint only the 1-cell padding frame around `grid` (when `grid` is drawn
     // below, it paints every cell inside `grid` directly without double-painting).
@@ -1530,14 +1600,14 @@ fn draw_pane(
     }
     // The pane header buttons at the right: split right, split down, zoom, close.
     let buttons = "⊟ ⊞ ⤢ ×";
-    let buttons_at = area.right().saturating_sub(buttons.width() as u16 + 1);
+    let buttons_at = area.right().saturating_sub(buttons.width() as u16 + 2);
     let show_buttons = buttons_at > area.x + 12;
-    let mut right_edge = if show_buttons { buttons_at } else { area.right().saturating_sub(1) };
+    let mut right_edge = if show_buttons { buttons_at } else { area.right().saturating_sub(2) };
 
     // The header: a glyph, the program/pane name, soft task short title, folder, status.
     if let Some(term) = app.model.terminals.get(&address) {
         let glyph_fg = if term.is_agent() { program_color(term) } else { t.dim };
-        f.buffer_mut().set_string(area.x + 1, area.y, agent_glyph(term), Style::default().fg(glyph_fg).bg(t.background));
+        f.buffer_mut().set_string(area.x + 2, header.y, agent_glyph(term), Style::default().fg(glyph_fg).bg(t.background));
         // The status word at the right of the header, left of the pane buttons
         // so neither overwrites the other.
         let word = match term.attention() {
@@ -1549,7 +1619,7 @@ fn draw_pane(
         if let Some((word, color)) = word {
             let at = area.right().saturating_sub(word.width() as u16 + 10);
             if at > area.x + 20 && at < right_edge {
-                f.buffer_mut().set_string(at, area.y, word, Style::default().fg(color).bg(t.background));
+                f.buffer_mut().set_string(at, header.y, word, Style::default().fg(color).bg(t.background));
                 right_edge = at.saturating_sub(1);
             }
         }
@@ -1564,13 +1634,13 @@ fn draw_pane(
         } else {
             term.display()
         };
-        let left_start = area.x + 3;
+        let left_start = area.x + 4;
         let left_room = right_edge.saturating_sub(left_start + 1) as usize;
         let name = truncate(primary_raw, left_room.min(30));
         if !name.is_empty() {
             f.buffer_mut().set_string(
                 left_start,
-                area.y,
+                header.y,
                 &name,
                 Style::default().fg(t.foreground).bg(t.background).add_modifier(Modifier::BOLD),
             );
@@ -1590,11 +1660,11 @@ fn draw_pane(
                     rem.min(goal.width())
                 };
                 if goal_cap >= 4 {
-                    f.buffer_mut().set_string(cursor + 1, area.y, "·", Style::default().fg(t.dim).bg(t.background));
+                    f.buffer_mut().set_string(cursor + 1, header.y, "·", Style::default().fg(t.dim).bg(t.background));
                     let shown_goal = truncate(goal, goal_cap);
                     f.buffer_mut().set_string(
                         cursor + 3,
-                        area.y,
+                        header.y,
                         &shown_goal,
                         Style::default().fg(t.muted).bg(t.background),
                     );
@@ -1607,18 +1677,18 @@ fn draw_pane(
         if !where_.is_empty() && where_room >= 8 {
             f.buffer_mut().set_string(
                 where_at,
-                area.y,
+                header.y,
                 truncate(&where_, where_room),
                 Style::default().fg(t.dim).bg(t.background),
             );
         }
     } else {
-        f.buffer_mut().set_string(area.x + 1, area.y, "▸ starting…", Style::default().fg(t.dim).bg(t.background));
+        f.buffer_mut().set_string(area.x + 2, header.y, "▸ starting…", Style::default().fg(t.dim).bg(t.background));
     }
     hits.push((Hit::PaneHeader(pane.to_string()), header));
     if show_buttons {
-        f.buffer_mut().set_string(buttons_at, area.y, buttons, Style::default().fg(t.dim).bg(t.background));
-        let one = |i: u16| Rect { x: buttons_at + i * 2, y: area.y, width: 1, height: 1 };
+        f.buffer_mut().set_string(buttons_at, header.y, buttons, Style::default().fg(t.dim).bg(t.background));
+        let one = |i: u16| Rect { x: buttons_at + i * 2, y: header.y, width: 1, height: 1 };
         hits.push((Hit::SplitRight, one(0)));
         hits.push((Hit::SplitDown, one(1)));
         hits.push((Hit::Zoom, one(2)));
@@ -3682,39 +3752,56 @@ mod tests {
         let p2_hdr = app.hits.iter().find(|(h, _)| *h == Hit::PaneHeader("p2".into())).map(|(_, r)| *r).unwrap();
         let buf = terminal.backend().buffer();
 
+        // Each pane is a card: the focused one's frame is the accent ring, the
+        // other's the hairline, and the rule under each header matches its
+        // frame so the header reads as a band inside the card.
+        assert_eq!(buf[(p1_hdr.x - 1, p1_hdr.y - 1)].symbol(), "╭");
+        assert_eq!(buf[(p1_hdr.x - 1, p1_hdr.y - 1)].fg, t.accent);
+        assert_eq!(buf[(p2_hdr.x - 1, p2_hdr.y - 1)].symbol(), "╭");
+        assert_eq!(buf[(p2_hdr.x - 1, p2_hdr.y - 1)].fg, t.border);
+
         for x in p1_hdr.x..p1_hdr.right() {
             let cell = &buf[(x, p1_hdr.y + 1)];
             assert_eq!(cell.symbol(), "─");
-            assert_eq!(cell.fg, t.input);
+            assert_eq!(cell.fg, t.accent);
             assert_eq!(cell.bg, t.background);
         }
-        // `p2_hdr.x` is overlapped by the 1-col split divider painted by `draw_panes`.
-        let split_div = &buf[(p2_hdr.x, p2_hdr.y + 1)];
-        assert_eq!(split_div.symbol(), "│");
-        assert_eq!(split_div.fg, t.border);
-        assert_eq!(split_div.bg, t.background);
+        // The canvas between the two cards is the split divider's hit area,
+        // and nothing is painted over either pane on it.
+        let gap = p2_hdr.x - 2;
+        assert_eq!(buf[(gap, p2_hdr.y)].bg, t.canvas, "the gutter is canvas, not a drawn line");
+        assert!(app.hits.iter().any(|(h, r)| matches!(h, Hit::Divider(..)) && r.x == gap && r.width == 1));
 
-        for x in (p2_hdr.x + 1)..p2_hdr.right() {
+        for x in p2_hdr.x..p2_hdr.right() {
             let cell = &buf[(x, p2_hdr.y + 1)];
             assert_eq!(cell.symbol(), "─");
             assert_eq!(cell.fg, t.border);
             assert_eq!(cell.bg, t.background);
         }
 
-        // Sidebar title hairline (row 1) and section divider both draw thin `─` on `chrome`.
+        // The sidebar's brand row starts one row down, with a hairline under
+        // it, and the section divider draws the same thin `─` on `chrome`.
         for x in 0..app.sidebar_width {
-            let top_rule = &buf[(x, 1)];
+            let top_rule = &buf[(x, 2)];
             assert_eq!(top_rule.symbol(), "─");
             assert_eq!(top_rule.fg, t.border);
             assert_eq!(top_rule.bg, t.chrome);
         }
-        let section_rules = (2..28u16)
+        let section_rules = (3..28u16)
             .filter(|&y| (0..app.sidebar_width).all(|x| {
                 let c = &buf[(x, y)];
                 c.symbol() == "─" && c.fg == t.border && c.bg == t.chrome
             }))
             .count();
         assert_eq!(section_rules, 1, "sidebar spaces/agents divider should draw a thin `─` rule");
+        // The two sections are named, as the app labels them.
+        assert_eq!(buf[(1, 3)].symbol(), "S", "the spaces section is titled");
+        assert_eq!(buf[(1, 3)].fg, t.dim);
+        let agents_title = (3..28u16).find(|&y| (1..8u16).any(|x| buf[(x, y)].symbol() == "A")).unwrap();
+        assert_eq!(
+            (0..6).map(|x| buf[(1 + x, agents_title)].symbol().to_string()).collect::<String>(),
+            "Agents"
+        );
     }
 
     #[test]
@@ -3760,10 +3847,10 @@ mod tests {
             (agents_y, drawn_agents)
         };
 
-        // 1 machine ("This computer") + 1 space = rows 2, 3;
-        // divider at row 4, Agents header at row 5, all 18 agents fit.
+        // The brand row is at 1, its rule at 2; 1 machine ("This computer") +
+        // 1 space = rows 3, 4; divider at 5, Agents header at 6, all 18 fit.
         let (ag1, count1) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ag1, Some(5), "agents panel should start right under the divider below the last space");
+        assert_eq!(ag1, Some(8), "agents panel should start right under the divider below the last space");
         assert_eq!(count1, 18, "all 18 agents should fit with reclaimed space");
 
         // Adding an empty connected machine adds 2 rows (machine header + "+ New space there").
@@ -3782,7 +3869,7 @@ mod tests {
             },
         );
         let (ag2, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ag2, Some(7), "adding an empty machine shifts Agents down by 2 rows (header + New space there)");
+        assert_eq!(ag2, Some(10), "adding an empty machine shifts Agents down by 2 rows (header + New space there)");
 
         // Adding a space on "vps" replaces its "+ New space there" row (+0 net rows),
         // and adding a machine needing login adds 2 rows (header + login hint).
@@ -3802,12 +3889,12 @@ mod tests {
             },
         );
         let (ag3, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ag3, Some(9), "replacing empty row with a space and adding needs_login machine shifts Agents down by 2 rows");
+        assert_eq!(ag3, Some(12), "replacing empty row with a space and adding needs_login machine shifts Agents down by 2 rows");
 
         // Folding "box" hides its login hint and moves Agents back up by 1 row.
         app.folded.insert("box".into());
         let (ag4, _) = render_positions(&mut terminal, &mut app);
-        assert_eq!(ag4, Some(8), "folding a machine reclaims its rows for Agents");
+        assert_eq!(ag4, Some(11), "folding a machine reclaims its rows for Agents");
 
         // Many spaces cap the top section at ~60% of the sidebar when both sections
         // overflow so Agents retains its ~40% floor.
@@ -3817,15 +3904,17 @@ mod tests {
         }
         let (ag5, count5) = render_positions(&mut terminal, &mut app);
         // Window height 34 -> 33 above status -> 31 visible rows -> agents floor = 12 -> max spaces = 19 -> divider at 21 -> Agents at 22.
-        assert_eq!(ag5, Some(22), "spaces section caps at ~60% of the sidebar when both overflow");
-        assert!(count5 >= 9, "agents panel retains its ~40% floor when spaces overflow: {count5}");
+        assert_eq!(ag5, Some(23), "spaces section caps at ~60% of the sidebar when both overflow");
+        assert!(count5 >= 8, "agents panel retains its ~40% floor when spaces overflow: {count5}");
 
         // Hiding the agents panel lets spaces use the full sidebar with no section divider.
         app.agents_open = false;
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let t = app.theme_obj();
         let buf = terminal.backend().buffer();
-        let section_rules = (2..33u16)
+        // The brand rule at row 2 is the only `─` rule; the section divider
+        // below the spaces is gone with the agents panel.
+        let section_rules = (3..33u16)
             .filter(|&y| {
                 (0..app.sidebar_width).all(|x| {
                     let c = &buf[(x, y)];
@@ -4459,7 +4548,7 @@ mod tests {
         // Wide pane: program name, soft task goal, folder, status and buttons all fit cleanly.
         let wide = header_line(&mut app, 100);
         assert!(wide.contains("claude"), "preserves program name: {wide}");
-        assert!(wide.contains("· 重构侧边栏预览卡与提示"), "softly displays task goal: {wide}");
+        assert!(wide.contains("重构侧边栏预览卡与提示"), "softly displays task goal: {wide}");
         assert!(wide.contains("/data00/codes/hctui"), "keeps folder when wide: {wide}");
         assert!(wide.contains("◐ working") && wide.contains("⊟ ⊞ ⤢ ×"), "status and buttons intact: {wide}");
 
@@ -4467,7 +4556,7 @@ mod tests {
         let narrow = header_line(&mut app, 36);
         assert!(narrow.contains("claude"), "keeps program name on narrow pane: {narrow}");
         assert!(narrow.contains("⊟ ⊞ ⤢ ×"), "buttons never overwritten on narrow pane: {narrow}");
-        assert!(narrow.contains("· 重构"), "shows truncated goal when medium-narrow: {narrow}");
+        assert!(narrow.contains("重构"), "shows truncated goal when medium-narrow: {narrow}");
 
         // Very narrow pane (24 cols total -> 22 pane cols): omits goal cleanly while preserving program name and buttons.
         let tiny = header_line(&mut app, 24);
