@@ -3163,7 +3163,8 @@ mod tests {
         assert!(app.agents_hover.is_none(), "clears hover so the moved row in Idle does not keep ghost hover");
 
         terminal.draw(|f| crate::ui::draw(f, &mut app)).expect("redraws after dismiss");
-        // Working tab tb1 sits under sp1 in the Spaces section, not in the Agents panel.
+        // Working tab tb1 sits under sp1 in the Spaces section; its agent t-work
+        // also shows in the Agents panel's Working section.
         assert!(
             app.sidebar_rows.windows(2).any(|w| w == [Hit::Space("sp1".into()), Hit::SpaceTab("tb1".into())]),
             "working tab nests directly under its space: {:?}",
@@ -3172,6 +3173,8 @@ mod tests {
         assert_eq!(
             app.agents_rows,
             vec![
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-recent".into()),
                 Hit::AgentRow("t1".into()),
                 Hit::SubRow("t1-sub".into()),
@@ -3198,6 +3201,8 @@ mod tests {
         assert_eq!(
             app.agents_rows,
             vec![
+                Hit::FoldGroup("sec-2".into()),
+                Hit::AgentRow("t-work".into()),
                 Hit::FoldGroup("sec-1".into()),
                 Hit::AgentRow("t1".into()),
                 Hit::SubRow("t1-sub".into()),

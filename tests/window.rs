@@ -364,20 +364,20 @@ fn the_agents_panel_lists_every_agent_by_priority() {
     window.until("all three agents", |w| w.app.agent_order().len() == 3);
     window.resize(110, 40);
     let screen = window.screen();
-    // Title band counts all agents; Agents panel keeps Needs you + Done (omitting in-space Working,
-    // which is shown as a working tab directly under its space above).
+    // Title band counts all agents; the Agents panel lists Needs you, Done and
+    // Working, and the working agent's tab also nests under its space above.
     assert!(screen.contains("agents"), "the band counts them: {screen}");
     assert!(screen.contains("Agents"), "the panel's header: {screen}");
     assert!(screen.contains("Needs you"), "the blocked agent's section in Agents: {screen}");
     assert!(screen.contains("Done"), "the done agent's section in Agents: {screen}");
-    assert!(!screen.contains("Working"), "in-space working agent lives as a tab under its space: {screen}");
+    assert!(screen.contains("Working"), "the working agent's section in Agents: {screen}");
     let order = window.app.agent_order();
     assert_eq!(order.first().map(String::as_str), Some(blocked.as_str()), "blocked first");
-    // 2 agent rows in Agents panel (blocked + done) + 1 working tab row under space `one`.
+    // 3 agent rows in Agents panel (blocked + done + working) + 1 working tab row under space `one`.
     let agent_rows = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::AgentRow(_))).count();
     let space_tabs = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_))).count();
-    assert_eq!(agent_rows, 2, "blocked and done live in Agents panel: {screen}");
-    assert_eq!(space_tabs, 1, "working agent lives as a working tab under its space: {screen}");
+    assert_eq!(agent_rows, 3, "blocked, done and working live in Agents panel: {screen}");
+    assert_eq!(space_tabs, 1, "working agent also lives as a working tab under its space: {screen}");
 }
 
 #[test]
