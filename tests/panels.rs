@@ -110,7 +110,11 @@ fn the_changes_panel_commits_its_folder() {
     };
     git(&["init", "-q"]);
     git(&["add", "a.txt"]);
-    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+    // This session's home is the scratch one, so a repository identity set
+    // here is what the window's `git commit` (a child of the same core) finds.
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["commit", "-qm", "first"]);
     std::fs::write(folder.join("a.txt"), "one\ntwo\n").unwrap();
     let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
     session.wait_text(&address, "ready");
@@ -174,7 +178,11 @@ fn the_changes_commit_button_and_the_files_back_work() {
     };
     git(&["init", "-q"]);
     git(&["add", "a.txt"]);
-    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+    // The repository carries its own identity, so the commit needs none from
+    // the machine (which has none).
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["commit", "-qm", "first"]);
     std::fs::write(folder.join("a.txt"), "one\ntwo\n").unwrap();
     let address = session.run(&["--cwd", folder.to_str().unwrap(), "sh", "-c", &marker("ready")]);
     session.wait_text(&address, "ready");

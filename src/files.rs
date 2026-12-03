@@ -316,6 +316,34 @@ pub fn exec_text(result: &Value) -> String {
     base64_decode(encoded).unwrap_or_default()
 }
 
+/// What a command wrote to its error stream: a `machine.exec`'s base64
+/// `stderr`. git puts the reason a command failed here, not in stdout.
+pub fn exec_stderr(result: &Value) -> String {
+    let Some(encoded) = result["stderr"].as_str() else { return String::new() };
+    base64_decode(encoded).unwrap_or_default()
+}
+
+/// The identity git says it has none of, from its own words: `Author identity
+/// unknown` with the `user.name`/`user.email` it suggests. A machine that
+/// never set one (a fresh remote, a container) cannot commit until one is
+/// given, and git answers with a paragraph, not a line.
+pub fn missing_identity(said: &str) -> Option<(String, String)> {
+    if !said.contains("Author identity unknown") && !said.contains("unable to auto-detect email address") {
+        return None;
+    }
+    // `fatal: unable to auto-detect email address (got 'name@host.(none)')`:
+    // git's own guess. `.(none)` is where it gave up on the host, so take the
+    // name from it and this computer's host instead of that.
+    let got = said.split("(got '").nth(1).and_then(|rest| rest.split('\'').next()).unwrap_or("");
+    let name = got.split('@').next().filter(|n| !n.is_empty()).unwrap_or("herdr");
+    let email = if got.contains(".(none)") || got.is_empty() {
+        format!("{name}@{}", crate::model::hostname())
+    } else {
+        got.to_string()
+    };
+    Some((name.to_string(), email))
+}
+
 /// Whether the command it ran succeeded. A `file.read` has no code and is
 /// successful when it answered.
 pub fn exec_ok(result: &Value) -> bool {
@@ -437,6 +465,21 @@ mod tests {
         let read = json!({"text": "line one\n", "first": 1, "last": 1, "lines": 1});
         assert_eq!(exec_text(&read), "line one\n");
         assert!(exec_ok(&read));
+    }
+
+    #[test]
+    fn git_saying_it_has_no_identity_names_the_one_to_use() {
+        // A fresh machine (a container, a new remote) has no `user.email`, and
+        // git refuses to commit with a paragraph instead of a line.
+        let said = "Author identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nfatal: unable to auto-detect email address (got 'can@box.(none)')\n";
+        let (name, email) = missing_identity(said).expect("an identity to use");
+        assert_eq!(name, "can");
+        assert!(email.starts_with("can@"), "{email}");
+        assert!(!email.contains(".(none)"), "git's given-up host is not used: {email}");
+        assert_eq!(email.matches('@').count(), 1, "one @ only: {email}");
+        // Any other failure is not an identity problem.
+        assert!(missing_identity("fatal: not a git repository").is_none());
+        assert!(missing_identity("nothing to commit, working tree clean").is_none());
     }
 
     #[test]
