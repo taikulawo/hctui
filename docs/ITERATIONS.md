@@ -3,6 +3,27 @@
 One entry per completed iteration on `master`. Keep the commit and revert
 command exact, so a change can be undone without reconstructing it.
 
+## 2026-12-03 - tests never open a path in the system's handler
+
+- Commit: `d30ad7c` (`fix: keep tests from opening paths in the system's handler`)
+- Changed: `App` gains `open_links` (default on). A ctrl-click on a path or
+  URL still counts as a link and still sets its notice, but only runs
+  `open_path`/`open_url` when the switch is on. The test window
+  (`tests/common/mod.rs`) and the one test that builds its own `App` turn it
+  off, so `cargo test` never starts a program on the machine. Before this,
+  `a_ctrl_click_on_a_file_path_opens_it` ran `open src/main.rs`, which on
+  macOS launched Zed. Two unit tests cover the off case (a path is a link and
+  says where it goes; a URL is taken silently).
+- Verified: `cargo test --lib keys::tests::a_ctrl_click` passes;
+  `cargo test --test window a_ctrl_click_on_a_file_path_opens_it` passes with
+  a shimmed `open` on `PATH` that records nothing, where it previously
+  recorded `open /Users/bytedance/codes/hctui/src/main.rs`. `cargo clippy
+  --lib --tests -- -D warnings` is clean. The remaining failures
+  (`/etc/hostname` on macOS, the sandbox folder/commit tests, and the two
+  `ui` layout tests from an in-flight change) fail identically without this
+  commit.
+- Revert: `git revert d30ad7c`
+
 ## 2026-12-03 - the Agents panel puts Working below Recently
 
 - Commit: `0686b99` (`fix: list the agents panel's working section below recently`)
