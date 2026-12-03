@@ -36,6 +36,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(rows[0]);
     let mut hits = Vec::new();
+    app.spaces_rect = None;
+    app.agents_rect = None;
     if app.sidebar_open {
         draw_sidebar(f, app, &t, cols[0], &mut hits);
         draw_sidebar_divider(f, app, &t, cols[1], &mut hits);
@@ -96,13 +98,42 @@ fn draw_hline(f: &mut Frame, x: u16, y: u16, width: u16, fg: Color, bg: Color) {
     }
 }
 
-/// The sidebar: a title band, the two tabs, then one block per machine — its
-/// spaces, each with its agents numbered under it.
-///
-/// The list below the band is drawn into its own buffer, as tall as it needs
-/// to be, and the rows around the open space are copied into the window, so a
-/// short window still shows the space that is open (the app scrolls it into
-/// view the same way).
+/// Paints a subtle 1-column scrollbar thumb along `area.right() - 1` when
+/// `total > area.height`. Leaves every other cell untouched.
+fn draw_sidebar_scrollbar(buf: &mut Buffer, area: Rect, total: u16, scroll: u16, t: &Theme) {
+    if area.width < 4 || area.height == 0 || total <= area.height {
+        return;
+    }
+    let track = area.height;
+    let thumb = ((track as u32 * track as u32) / total as u32).max(1).min(track as u32) as u16;
+    let max_scroll = total.saturating_sub(track).max(1);
+    let offset = scroll.min(max_scroll);
+    let top = area.y + (((track - thumb) as u32 * offset as u32) / max_scroll as u32) as u16;
+    let col = area.right().saturating_sub(1);
+    for y in area.y..area.bottom() {
+        if y >= top && y < top + thumb {
+            let cell = &mut buf[(col, y)];
+            cell.set_symbol("▐");
+            cell.set_style(Style::default().fg(t.input).bg(cell.bg));
+        }
+    }
+}
+
+/// Minimal scroll adjustment keeping `[target_start, target_start + target_len)`
+/// inside `[scroll, scroll + visible)`.
+fn follow_range(current: u16, target_start: u16, target_len: u16, visible: u16, max_scroll: u16) -> u16 {
+    let mut scroll = current.min(max_scroll);
+    if target_start < scroll {
+        scroll = target_start;
+    } else if target_start.saturating_add(target_len) > scroll.saturating_add(visible) {
+        scroll = target_start.saturating_add(target_len).saturating_sub(visible).min(target_start);
+    }
+    scroll.min(max_scroll)
+}
+
+/// The sidebar: a title band, then two stacked sections — spaces (with each
+/// space's active working agents and terminals nested directly underneath) and
+/// the agents panel (Done, Recently, Idle) under a hairline divider.
 fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
     if area.width < 8 || area.height < 4 {
         return;
@@ -124,9 +155,15 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     let agents = agents_list.order.len();
     let (_, needs) = app.model.agent_counts(&app.ws);
     let plural = if agents == 1 { "agent" } else { "agents" };
-    let count = if needs > 0 { format!("{agents} {plural} · {needs} need you") } else { format!("{agents} {plural}") };
+    let full = if needs > 0 { format!("{agents} {plural} · {needs} need you") } else { format!("{agents} {plural}") };
+    let compact = if needs > 0 { format!("{agents} · {needs}!") } else { format!("{agents}") };
+    let count = if area.right().saturating_sub(full.width() as u16 + 1) > area.x + 10 {
+        full
+    } else {
+        compact
+    };
     let at = area.right().saturating_sub(count.width() as u16 + 1);
-    if at > area.x + 12 {
+    if at > area.x + 9 {
         f.buffer_mut().set_string(
             at,
             y,
@@ -144,12 +181,13 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
     if visible == 0 {
         return;
     }
-    // The sidebar is two stacked sections: the machines/spaces on top and the
-    // agents panel under them. Spaces take only the rows they need (up to half
-    // the sidebar so agents always keep at least half), letting the agents
-    // panel sit right beneath the last machine/space row and shift down as new
-    // machines or spaces are added.
-    let (spaces_h, agents_h) = sidebar_split(visible, spaces_rows(app), app.agents_open);
+    // The sidebar is two stacked sections: the machines/spaces (with active
+    // working agents/terminals nested beneath each space) on top, and the
+    // agents panel (Done / Recently / Idle) below. Each section shrinks to fit
+    // its content so neither wastes blank rows when the other needs room.
+    let spaces_needed = spaces_rows(app, &agents_list);
+    let agents_needed = 2u16.saturating_add(agents_list.lines.len().max(1) as u16);
+    let (spaces_h, agents_h) = sidebar_split(visible, spaces_needed, agents_needed, app.agents_open);
     let spaces_area = Rect { x: area.x, y, width: area.width, height: spaces_h };
     let divider_y = y + spaces_h;
     let agents_area = Rect {
@@ -158,31 +196,37 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut 
         width: area.width,
         height: agents_h.saturating_sub(1),
     };
-    draw_spaces(f, app, t, spaces_area, hits);
+    app.spaces_rect = (spaces_area.height > 0).then_some(spaces_area);
+    app.agents_rect = (app.agents_open && agents_area.height > 0).then_some(agents_area);
+    draw_spaces(f, app, &agents_list, t, spaces_area, hits);
     if agents_h > 0 && divider_y < area.bottom() {
         draw_hline(f, area.x, divider_y, area.width, t.border, t.chrome);
     }
     if app.agents_open && agents_area.height > 0 {
         draw_agents_panel(f, app, &agents_list, t, agents_area, hits);
+    } else if !app.agents_open {
+        app.agents_rows.clear();
     }
 }
 
 /// Splits the sidebar body between the machines/spaces section and the agents
-/// section (including its top hairline divider). Spaces grow with their content
-/// up to half the sidebar height; when the agents panel is hidden, spaces use
-/// the whole height.
-fn sidebar_split(visible: u16, spaces_needed: u16, agents_open: bool) -> (u16, u16) {
+/// section (including its top hairline divider). Either section can grow past
+/// half when the other needs less; when both overflow, spaces keep ~60% and
+/// agents keep ~40%. When the agents panel is hidden, spaces use the whole height.
+fn sidebar_split(visible: u16, spaces_needed: u16, agents_needed: u16, agents_open: bool) -> (u16, u16) {
     if visible == 0 {
         return (0, 0);
     }
     if !agents_open {
         return (visible, 0);
     }
-    let max_spaces = if visible < 6 {
-        visible.div_ceil(2)
-    } else {
-        (((visible as f32) * 0.5).round() as u16).clamp(3, visible.saturating_sub(3))
-    };
+    if visible < 6 {
+        let spaces = spaces_needed.clamp(1, visible.div_ceil(2));
+        return (spaces, visible.saturating_sub(spaces));
+    }
+    let agents_floor = (((visible as f32) * 0.4).round() as u16).clamp(3, visible.saturating_sub(3));
+    let min_agents = agents_needed.min(agents_floor).max(3).min(visible.saturating_sub(3));
+    let max_spaces = visible.saturating_sub(min_agents);
     let spaces = spaces_needed.clamp(1, max_spaces);
     (spaces, visible.saturating_sub(spaces))
 }
@@ -217,17 +261,25 @@ fn draw_sidebar_divider(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &
     hits.push((Hit::SidebarDivider, area));
 }
 
-/// The spaces section: one block per machine, its spaces as rows. Its agents
-/// live in the panel below, as the app draws them.
-fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut Vec<(Hit, Rect)>) {
+/// The spaces section: one block per machine, its spaces as rows, with each
+/// space's active working/blocked agents and running terminals nested directly
+/// underneath.
+fn draw_spaces(
+    f: &mut Frame,
+    app: &mut App,
+    list: &crate::agents::List,
+    t: &Theme,
+    area: Rect,
+    hits: &mut Vec<(Hit, Rect)>,
+) {
     let visible = area.height;
     if visible == 0 {
         return;
     }
-    // The list is scrolled so the open space is in view.
-    let scroll = follow_open_space(app, visible);
+    let total = spaces_rows(app, list);
+    let scroll = follow_spaces_scroll(app, list, visible, total);
     app.sidebar_scroll = scroll;
-    let height = visible.saturating_add(scroll);
+    let height = total.max(visible);
     // The list is drawn into its own buffer and the visible rows are copied
     // into the window. The buffer starts on the sidebar's floor, so a row the
     // list never fills (short content, a scroll gap) is copied as the floor,
@@ -237,6 +289,12 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
     buffer.set_style(buffer.area, Style::default().bg(t.chrome));
     let band = buffer.area;
     let mut local: Vec<(Hit, Rect)> = Vec::new();
+    let mut nav_rows: Vec<Hit> = Vec::new();
+    let now = crate::app::now_ms();
+    let hover_local = app.hover.and_then(|(hx, hy)| {
+        (hx >= area.x && hx < area.right() && hy >= area.y && hy < area.bottom())
+            .then(|| (hx, scroll + (hy - area.y)))
+    });
     let mut y = 0u16;
     // One block per machine, this computer first, then each machine by name.
     // The app always names the computer a space is on, even when there is one.
@@ -246,6 +304,7 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
         }
         let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
         y = draw_machine(&mut buffer, app, t, band, y, machine.as_deref(), folded, &mut local);
+        nav_rows.push(Hit::MachineHeader(machine.clone()));
         if folded {
             continue;
         }
@@ -261,7 +320,19 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
             if y >= band.bottom() {
                 break;
             }
-            y = draw_space(&mut buffer, app, t, band, y, i, &mut local);
+            y = draw_space(
+                &mut buffer,
+                app,
+                list,
+                t,
+                band,
+                y,
+                i,
+                now,
+                hover_local,
+                &mut local,
+                &mut nav_rows,
+            );
         }
     }
     if app.ws.spaces.is_empty() && y < band.bottom() {
@@ -270,8 +341,22 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
     }
     // Under the last space: a space here.
     if y < band.bottom() {
-        local.push((Hit::NewSpace, Rect { x: band.x, y, width: band.width, height: 1 }));
-        buffer.set_string(band.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(t.chrome));
+        let row = Rect { x: band.x, y, width: band.width, height: 1 };
+        let picked = app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&Hit::NewSpace);
+        let hovered = hover_local.is_some_and(|(_, hy)| hy == y);
+        let bg = if picked {
+            t.selected
+        } else if hovered {
+            t.hover
+        } else {
+            t.chrome
+        };
+        if bg != t.chrome {
+            buffer.set_style(row, Style::default().bg(bg));
+        }
+        local.push((Hit::NewSpace, row));
+        nav_rows.push(Hit::NewSpace);
+        buffer.set_string(band.x + 1, y, "+ New space", Style::default().fg(t.dim).bg(bg));
     }
     // Copy the visible rows, and the hits on them, into the window.
     for dy in 0..visible {
@@ -283,23 +368,22 @@ fn draw_spaces(f: &mut Frame, app: &mut App, t: &Theme, area: Rect, hits: &mut V
             f.buffer_mut()[(x, y_row(area, visible, dy))] = buffer[(x, from)].clone();
         }
     }
+    draw_sidebar_scrollbar(f.buffer_mut(), area, total, scroll, t);
     let top = area.bottom() - visible;
-    let mut rows: Vec<Hit> = Vec::new();
     for (hit, rect) in local {
         if rect.height > 0 && rect.y >= scroll && rect.y - scroll < visible {
             hits.push((
-                hit.clone(),
+                hit,
                 Rect { x: rect.x, y: top + (rect.y - scroll), width: rect.width, height: rect.height },
             ));
         }
-        rows.push(hit);
     }
-    app.sidebar_rows = rows;
+    app.sidebar_rows = nav_rows;
 }
 
-/// The agents panel: every live agent, grouped by what it needs or by space,
-/// each parent with its sub-agents under it. Drawn in place, no scroll buffer:
-/// the panel is as tall as the space section left it.
+/// The agents panel: Done, Recently, and Idle agents (plus Pinned and any loose
+/// active agents that belong to no space), grouped by priority or by space,
+/// with smooth scrolling when the list overflows its section.
 fn draw_agents_panel(
     f: &mut Frame,
     app: &mut App,
@@ -316,41 +400,95 @@ fn draw_agents_panel(
     // earlier content through the window).
     f.buffer_mut().set_style(area, Style::default().bg(t.chrome));
     // The header: the word "Agents" and a sort button saying how it is sorted.
-    let mut y = area.y;
+    let header_y = area.y;
     let sort = app.agents_sort.name();
-    let header = Rect { x: area.x, y, width: area.width, height: 1 };
+    let header = Rect { x: area.x, y: header_y, width: area.width, height: 1 };
     f.buffer_mut().set_style(header, Style::default().bg(t.chrome));
     f.buffer_mut().set_string(
         area.x + 1,
-        y,
+        header_y,
         "Agents",
         Style::default().fg(t.dim).bg(t.chrome).add_modifier(Modifier::BOLD),
     );
-    let label = format!("⇅ {sort} ");
+    let full_label = format!("⇅ {sort} ");
+    let compact_label = match app.agents_sort {
+        crate::agents::Sort::Priority => "⇅ Prio ".to_string(),
+        crate::agents::Sort::Grouped => "⇅ Space ".to_string(),
+    };
+    let label = if area.right().saturating_sub(full_label.width() as u16 + 1) > area.x + 8 {
+        full_label
+    } else {
+        compact_label
+    };
     let at = area.right().saturating_sub(label.width() as u16 + 1);
     if at > area.x + 8 {
-        f.buffer_mut().set_string(at, y, &label, Style::default().fg(t.dim).bg(t.chrome));
-        hits.push((Hit::AgentsSort, Rect { x: at, y, width: label.width() as u16, height: 1 }));
+        f.buffer_mut().set_string(at, header_y, &label, Style::default().fg(t.dim).bg(t.chrome));
+        hits.push((Hit::AgentsSort, Rect { x: at, y: header_y, width: label.width() as u16, height: 1 }));
     }
-    y += 1;
+    let body = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
     app.recent_expiry_ms = list.next_recent_expiry_ms;
-    if list.order.is_empty() && y < area.bottom() {
-        f.buffer_mut().set_string(
-            area.x + 1,
-            y,
-            truncate("no agent status yet", area.width.saturating_sub(2) as usize),
-            Style::default().fg(t.dim).bg(t.chrome),
-        );
+    if list.order.is_empty() {
+        if body.height > 0 {
+            f.buffer_mut().set_string(
+                body.x + 1,
+                body.y,
+                truncate("no agent status yet", body.width.saturating_sub(2) as usize),
+                Style::default().fg(t.dim).bg(t.chrome),
+            );
+        }
         app.agents_rows.clear();
+        app.agents_scroll = 0;
         return;
     }
+    if list.lines.is_empty() {
+        if body.height > 0 {
+            f.buffer_mut().set_string(
+                body.x + 1,
+                body.y,
+                truncate("all agents working above", body.width.saturating_sub(2) as usize),
+                Style::default().fg(t.dim).bg(t.chrome),
+            );
+        }
+        app.agents_rows.clear();
+        app.agents_scroll = 0;
+        return;
+    }
+
+    let all_rows: Vec<Hit> = list
+        .lines
+        .iter()
+        .map(|line| match line {
+            crate::agents::Line::Header { key, .. } => Hit::FoldGroup(key.clone()),
+            crate::agents::Line::Agent { address, depth, .. } => {
+                if *depth > 0 { Hit::SubRow(address.clone()) } else { Hit::AgentRow(address.clone()) }
+            }
+        })
+        .collect();
+    let total = list.lines.len() as u16;
+    let visible = body.height;
+    let max_scroll = total.saturating_sub(visible);
+    let scroll = if app.agents_scroll_follow && app.focus == Focus::Agents {
+        if let Some(idx) = app.sidebar_cursor.as_ref().and_then(|c| all_rows.iter().position(|r| r == c)) {
+            follow_range(app.agents_scroll, idx as u16, 1, visible, max_scroll)
+        } else {
+            app.agents_scroll.min(max_scroll)
+        }
+    } else {
+        app.agents_scroll.min(max_scroll)
+    };
+    app.agents_scroll = scroll;
+    app.agents_rows = all_rows;
+
     let now = crate::app::now_ms();
     let focused_addr = app.focused_address();
-    let mut rows: Vec<Hit> = Vec::new();
-    for line in &list.lines {
-        if y >= area.bottom() {
-            break;
-        }
+    let right_edge = area.right().saturating_sub(1);
+    for (offset, line) in list.lines.iter().skip(scroll as usize).take(visible as usize).enumerate() {
+        let y = body.y + offset as u16;
         match line {
             crate::agents::Line::Header { key, label, count, status, folded } => {
                 let row = Rect { x: area.x, y, width: area.width, height: 1 };
@@ -374,7 +512,7 @@ fn draw_agents_panel(
                 };
                 let chevron = if *folded { "▸" } else { "▾" };
                 let count = count.to_string();
-                let at = area.right().saturating_sub(count.width() as u16 + 2);
+                let at = right_edge.saturating_sub(count.width() as u16);
                 let label_room = at.saturating_sub(area.x + 4) as usize;
                 f.buffer_mut().set_string(area.x + 1, y, chevron, Style::default().fg(color).bg(bg));
                 f.buffer_mut().set_string(
@@ -383,11 +521,11 @@ fn draw_agents_panel(
                     truncate(label, label_room),
                     Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
                 );
-                f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(bg));
+                if at > area.x + 3 {
+                    f.buffer_mut().set_string(at, y, &count, Style::default().fg(t.dim).bg(bg));
+                }
                 // Clicking anywhere on the group header folds or unfolds it.
                 hits.push((Hit::FoldGroup(key.clone()), row));
-                rows.push(Hit::FoldGroup(key.clone()));
-                y += 1;
             }
             crate::agents::Line::Agent {
                 address,
@@ -419,7 +557,7 @@ fn draw_agents_panel(
                 // under their section header (and sub-agents further under their parent).
                 f.buffer_mut().set_string(area.x + 1, y, "│", Style::default().fg(t.border).bg(bg));
                 let indent = area.x + 3 + (*depth * 2) as u16;
-                if *depth > 0 {
+                if *depth > 0 && indent.saturating_sub(2) < right_edge {
                     f.buffer_mut().set_string(
                         indent.saturating_sub(2),
                         y,
@@ -429,55 +567,22 @@ fn draw_agents_panel(
                 }
                 let show_dismiss = *recent && *depth == 0 && area.width > 12;
                 let right_extra: u16 = if show_dismiss { 2 } else { 0 };
-                let glyph_at = indent;
-                f.buffer_mut().set_string(
-                    glyph_at,
-                    y,
-                    agent_glyph(agent),
-                    Style::default().fg(program_color(agent)).bg(bg),
-                );
-                let name = truncate(
-                    label,
-                    (area.width as usize).saturating_sub(depth * 2 + 16 + right_extra as usize),
-                );
-                let name_at = glyph_at + 2;
-                f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
-                // The age, then the status mark, at the right (leaving room for × on Recently rows).
                 let age = agent.since(now);
                 let age_w = age.width() as u16;
-                f.buffer_mut().set_string(
-                    area.right().saturating_sub(age_w + 3 + right_extra),
-                    y,
-                    status_glyph(agent),
-                    Style::default().fg(word_color(agent, t)).bg(bg),
-                );
-                f.buffer_mut().set_string(
-                    area.right().saturating_sub(age_w + 1 + right_extra),
-                    y,
-                    &age,
-                    Style::default().fg(t.dim).bg(bg),
-                );
-                // The space it lives in, and a remote agent's machine, after
-                // the name where there is room, as the app's rows show them.
-                let mut tail = space_label.clone().unwrap_or_default();
-                if let Some(machine) = crate::model::machine_of(address) {
-                    tail = if tail.is_empty() { machine.to_string() } else { format!("{tail} · {machine}") };
-                }
-                if !tail.is_empty() {
-                    let at = name_at + name.width() as u16 + 1;
-                    let room = area.right().saturating_sub(age_w + 6 + right_extra).saturating_sub(at);
-                    if room > tail.width() as u16 + 1 {
-                        f.buffer_mut().set_string(at, y, &tail, Style::default().fg(t.dim).bg(bg));
-                    }
-                }
-                hits.push((hit.clone(), row));
-                rows.push(hit);
-                // The pin button, drawn while the pointer is over this row.
-                let show_pin = app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 12;
-                // A fold chevron when it has sub-agents: ▾ open, ▸ folded with
-                // the count, colored by the most urgent one so a folded tree
-                // still says what is in it.
-                if *descendants > 0 && *depth == 0 {
+                let age_x = right_edge.saturating_sub(age_w + right_extra);
+                let status_x = age_x.saturating_sub(2);
+                let mut left_of_right = status_x;
+
+                let show_pin = app.agents_hover.as_deref() == Some(address.as_str()) && area.width > 14;
+                let pin_x = if show_pin {
+                    let px = left_of_right.saturating_sub(2);
+                    left_of_right = px;
+                    Some(px)
+                } else {
+                    None
+                };
+
+                let fold_info = if *descendants > 0 && *depth == 0 {
                     let folded = app.folded_agents.contains(address);
                     let mark = if folded { format!("▸{descendants}") } else { "▾".to_string() };
                     let color = if folded {
@@ -489,32 +594,87 @@ fn draw_agents_panel(
                     } else {
                         t.dim
                     };
-                    let offset = if show_pin { 7 } else { 5 } + mark.width() as u16 - 1;
-                    let at = area.right().saturating_sub(age_w + offset + right_extra);
-                    f.buffer_mut().set_string(at, y, &mark, Style::default().fg(color).bg(bg));
-                    hits.push((
-                        Hit::FoldAgent(address.clone()),
-                        Rect { x: at, y, width: mark.width() as u16, height: 1 },
-                    ));
+                    let mw = mark.width() as u16;
+                    let fx = left_of_right.saturating_sub(mw + 1);
+                    if fx > indent + 2 {
+                        left_of_right = fx;
+                        Some((fx, mark, color))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let glyph_at = indent;
+                if glyph_at < left_of_right {
+                    f.buffer_mut().set_string(
+                        glyph_at,
+                        y,
+                        agent_glyph(agent),
+                        Style::default().fg(program_color(agent)).bg(bg),
+                    );
                 }
-                if show_pin {
+                let name_at = glyph_at + 2;
+                let mut tail = space_label.clone().unwrap_or_default();
+                if let Some(machine) = crate::model::machine_of(address) {
+                    tail = if tail.is_empty() { machine.to_string() } else { format!("{tail} · {machine}") };
+                }
+                let total_room = left_of_right.saturating_sub(name_at + 1) as usize;
+                let name_cap = if !tail.is_empty() && total_room > 10 {
+                    let tail_need = (tail.width() + 1).min(total_room / 3 + 2);
+                    total_room.saturating_sub(tail_need).max(6)
+                } else {
+                    total_room
+                };
+                let name = truncate(label, name_cap);
+                if !name.is_empty() && name_at < left_of_right {
+                    f.buffer_mut().set_string(name_at, y, &name, Style::default().fg(t.foreground).bg(bg));
+                }
+                // The space it lives in, and a remote agent's machine, after
+                // the name where there is room, as the app's rows show them.
+                if !tail.is_empty() {
+                    let at = name_at + name.width() as u16 + 1;
+                    let room = left_of_right.saturating_sub(at + 1) as usize;
+                    if room > 2 {
+                        f.buffer_mut().set_string(at, y, truncate(&tail, room), Style::default().fg(t.dim).bg(bg));
+                    }
+                }
+                if status_x > area.x + 2 {
+                    f.buffer_mut().set_string(
+                        status_x,
+                        y,
+                        status_glyph(agent),
+                        Style::default().fg(word_color(agent, t)).bg(bg),
+                    );
+                }
+                if age_x > area.x + 3 {
+                    f.buffer_mut().set_string(age_x, y, &age, Style::default().fg(t.dim).bg(bg));
+                }
+                hits.push((hit, row));
+                if let Some((fx, mark, color)) = fold_info {
+                    let mw = mark.width() as u16;
+                    f.buffer_mut().set_string(fx, y, &mark, Style::default().fg(color).bg(bg));
+                    hits.push((Hit::FoldAgent(address.clone()), Rect { x: fx, y, width: mw, height: 1 }));
+                }
+                if let Some(px) = pin_x
+                    && px > indent + 1
+                {
                     let pin = if agent.pinned() { "⊝" } else { "⊕" };
-                    let at = area.right().saturating_sub(age_w + 5 + right_extra);
-                    f.buffer_mut().set_string(at, y, pin, Style::default().fg(t.accent).bg(bg));
-                    hits.push((Hit::PinAgent(address.clone()), Rect { x: at, y, width: 1, height: 1 }));
+                    f.buffer_mut().set_string(px, y, pin, Style::default().fg(t.accent).bg(bg));
+                    hits.push((Hit::PinAgent(address.clone()), Rect { x: px, y, width: 1, height: 1 }));
                 }
                 if show_dismiss {
-                    let close_rect = Rect { x: area.right().saturating_sub(2), y, width: 1, height: 1 };
+                    let close_rect = Rect { x: right_edge.saturating_sub(1), y, width: 1, height: 1 };
                     let close_hovered = app.hover.is_some_and(|(hx, hy)| close_rect.contains((hx, hy).into()));
                     let close_fg = if close_hovered { t.foreground } else { t.dim };
                     f.buffer_mut().set_string(close_rect.x, y, "×", Style::default().fg(close_fg).bg(bg));
                     hits.push((Hit::DismissRecent(address.clone()), close_rect));
                 }
-                y += 1;
             }
         }
     }
-    app.agents_rows = rows;
+    draw_sidebar_scrollbar(f.buffer_mut(), body, total, scroll, t);
 }
 
 /// The window row a visible list row lands on.
@@ -522,15 +682,17 @@ fn y_row(area: Rect, visible: u16, dy: u16) -> u16 {
     area.bottom() - visible + dy
 }
 
-/// How many rows a space takes: its own. Its agents live in the panel below,
-/// as the app draws them, not under the row.
-fn space_lines(_app: &App, _space: &crate::workspace::Space) -> u16 {
-    1
+/// How many rows a space takes: its own row plus any visible nested working
+/// tabs under it.
+fn space_lines(list: &crate::agents::List, space: &crate::workspace::Space) -> u16 {
+    let nested = list.space_active.get(&space.id).map_or(0, |a| a.tabs.len() as u16);
+    1u16.saturating_add(nested)
 }
 
 /// How many rows the machines/spaces section takes when every row fits without
-/// scrolling (machine headers, login hints, spaces, empty notice, and `+ New space`).
-fn spaces_rows(app: &App) -> u16 {
+/// scrolling (machine headers, login hints, spaces + their nested working tabs,
+/// empty notice, and `+ New space`).
+fn spaces_rows(app: &App, list: &crate::agents::List) -> u16 {
     let mut rows = 0u16;
     for machine in machine_order(app) {
         let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
@@ -544,7 +706,7 @@ fn spaces_rows(app: &App) -> u16 {
             rows = rows.saturating_add(1);
         }
         for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
-            rows = rows.saturating_add(space_lines(app, space));
+            rows = rows.saturating_add(space_lines(list, space));
         }
     }
     if app.ws.spaces.is_empty() {
@@ -553,31 +715,91 @@ fn spaces_rows(app: &App) -> u16 {
     rows.saturating_add(1)
 }
 
-/// The scroll (in rows) that keeps the open space's row inside a list of
-/// `visible` rows, or 0 when it already is.
-fn follow_open_space(app: &App, visible: u16) -> u16 {
+/// The scroll (in rows) for the spaces section: follows the keyboard cursor
+/// while focused in the sidebar, otherwise keeps the active space (and its
+/// active working tab when nested underneath) in view, unless the user
+/// manually scrolled with the mouse wheel.
+fn follow_spaces_scroll(app: &App, list: &crate::agents::List, visible: u16, total: u16) -> u16 {
+    let max_scroll = total.saturating_sub(visible);
+    if !app.sidebar_scroll_follow {
+        return app.sidebar_scroll.min(max_scroll);
+    }
     let mut row = 0u16;
+    let mut cursor_row: Option<u16> = None;
+    let mut active_space: Option<(u16, u16)> = None;
+    let mut active_tab_row: Option<u16> = None;
+
     for machine in machine_order(app) {
         let folded = app.folded.contains(machine.as_deref().unwrap_or(""));
-        row += 1;
+        if app.focus == Focus::Sidebar
+            && app.sidebar_cursor.as_ref() == Some(&Hit::MachineHeader(machine.clone()))
+        {
+            cursor_row = Some(row);
+        }
+        row = row.saturating_add(1);
         if folded {
             continue;
         }
         if let Some(name) = machine.as_deref()
             && app.model.machines.get(name).is_some_and(|m| m.state == "needs_login")
         {
-            row += 1;
+            row = row.saturating_add(1);
         }
         for space in app.ws.spaces.iter().filter(|s| s.machine == machine) {
-            let lines = space_lines(app, space);
-            if app.ws.active.as_deref() == Some(space.id.as_str()) {
-                let below = (row + lines).saturating_sub(visible);
-                return below.min(row);
+            let is_active = app.ws.active.as_deref() == Some(space.id.as_str());
+            let lines = space_lines(list, space);
+            if app.focus == Focus::Sidebar
+                && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::Space(space.id.clone()))
+            {
+                cursor_row = Some(row);
             }
-            row += lines;
+            if is_active {
+                active_space = Some((row, lines));
+            }
+            let mut item_y = row.saturating_add(1);
+            if let Some(act) = list.space_active.get(&space.id) {
+                for tab in &act.tabs {
+                    let hit = Hit::SpaceTab(tab.tab_id.clone());
+                    if app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&hit) {
+                        cursor_row = Some(item_y);
+                    }
+                    if is_active && space.active.as_deref() == Some(tab.tab_id.as_str()) {
+                        active_tab_row = Some(item_y);
+                    }
+                    item_y = item_y.saturating_add(1);
+                }
+            }
+            row = row.saturating_add(lines);
         }
     }
-    0
+    if app.ws.spaces.is_empty() {
+        row = row.saturating_add(1);
+    }
+    if app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&Hit::NewSpace) {
+        cursor_row = Some(row);
+    }
+
+    let target = if app.focus == Focus::Sidebar {
+        cursor_row.map(|r| (r, 1))
+    } else if let Some((sp_start, sp_len)) = active_space {
+        if let Some(tab_y) = active_tab_row {
+            let span = tab_y.saturating_sub(sp_start).saturating_add(1);
+            if span <= visible {
+                Some((sp_start, span))
+            } else {
+                Some((tab_y, 1))
+            }
+        } else {
+            Some((sp_start, sp_len))
+        }
+    } else {
+        None
+    };
+
+    match target {
+        Some((start, len)) => follow_range(app.sidebar_scroll, start, len, visible, max_scroll),
+        None => app.sidebar_scroll.min(max_scroll),
+    }
 }
 
 /// A space's own chip index, from its id: stable across reordering, so a
@@ -693,16 +915,22 @@ fn draw_login_hint(
     y + 1
 }
 
-/// One space: a chip with its first letter and its name, then its tabs' agents
-/// as a flat list of rows under it.
+/// One space: a chip with its first letter and its name, its branch, an active
+/// count/fold toggle when it has working tabs, and its currently working tabs
+/// nested directly underneath.
+#[allow(clippy::too_many_arguments)]
 fn draw_space(
     f: &mut Buffer,
     app: &App,
+    list: &crate::agents::List,
     t: &Theme,
     area: Rect,
     mut y: u16,
     i: usize,
+    now: u64,
+    hover_local: Option<(u16, u16)>,
     hits: &mut Vec<(Hit, Rect)>,
+    nav_rows: &mut Vec<Hit>,
 ) -> u16 {
     let Some(space) = app.ws.spaces.get(i) else { return y };
     if y >= area.bottom() {
@@ -711,9 +939,17 @@ fn draw_space(
     let selected = app.ws.active.as_deref() == Some(space.id.as_str());
     let picked = app.focus == Focus::Sidebar
         && app.sidebar_cursor.as_ref().is_some_and(|h| *h == Hit::Space(space.id.clone()));
-    let bg = if selected || picked { t.selected } else { t.chrome };
-    if selected || picked {
-        f.set_style(Rect { x: area.x, y, width: area.width, height: 1 }, Style::default().bg(t.selected));
+    let row = Rect { x: area.x, y, width: area.width, height: 1 };
+    let hovered = hover_local.is_some_and(|(_, hy)| hy == y);
+    let bg = if selected || picked {
+        t.selected
+    } else if hovered {
+        t.hover
+    } else {
+        t.chrome
+    };
+    if bg != t.chrome {
+        f.set_style(row, Style::default().bg(bg));
     }
     // The avatar's chip is the space's own, from its id, so it stays the same
     // when spaces are reordered or another one closes. A name's leading emoji
@@ -726,34 +962,174 @@ fn draw_space(
         .filter(|c| !c.is_ascii())
         .map(|c| c.to_string())
         .unwrap_or_else(|| label.chars().next().unwrap_or('?').to_uppercase().to_string());
+    let chip_w = (letter.width() as u16).max(1);
     f.set_string(
         area.x + 1,
         y,
         &letter,
         Style::default().fg(Color::Rgb(0x10, 0x12, 0x16)).bg(chip).add_modifier(Modifier::BOLD),
     );
-    let name_cap = ((area.width as usize) / 2).max(15).min((area.width as usize).saturating_sub(6));
-    let name = truncate(&space.label(), name_cap);
-    f.set_string(area.x + 3, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
+
+    // Reserve space on the right, keeping `area.right() - 1` clean for the scrollbar.
+    let active = list.space_active.get(&space.id);
+    let space_folded = app.folded_spaces.contains(&space.id);
+    let space_status = app.model.space_status(space);
+    let mut right_edge = area.right().saturating_sub(1);
+    let mut fold_hit: Option<Rect> = None;
+
+    // A space that needs you (blocked or unseen done) always carries `●` at
+    // the right edge so attention dots align in one vertical column.
+    if let Some(status) = space_status {
+        let color = if status == "blocked" { t.blocked } else { t.done };
+        let dot_x = right_edge.saturating_sub(1);
+        if dot_x > area.x + 2 + chip_w {
+            f.set_string(dot_x, y, "●", Style::default().fg(color).bg(bg));
+            right_edge = dot_x.saturating_sub(1);
+        }
+    }
+    if let Some(act) = active {
+        let mark = if space_folded { format!("▸{}", act.count) } else { format!("▾{}", act.count) };
+        let mark_w = mark.width() as u16;
+        let mark_x = right_edge.saturating_sub(mark_w);
+        if mark_x > area.x + 2 + chip_w {
+            let fold_rect = Rect { x: mark_x, y, width: mark_w, height: 1 };
+            let fold_hovered = hover_local.is_some_and(|(hx, hy)| fold_rect.contains((hx, hy).into()));
+            let style = if fold_hovered {
+                Style::default().fg(t.foreground).bg(bg)
+            } else if space_folded {
+                Style::default().fg(t.working).bg(bg)
+            } else {
+                Style::default().fg(t.dim).bg(bg)
+            };
+            f.set_string(mark_x, y, &mark, style);
+            fold_hit = Some(fold_rect);
+            right_edge = mark_x;
+        }
+    }
+
+    let name_x = area.x + 2 + chip_w;
+    let content_right = right_edge.saturating_sub(1);
+    let avail = content_right.saturating_sub(name_x) as usize;
     // In a repo, the branch says more than the folder (the name already is
     // the folder's); otherwise the folder does.
     let mut tail = space.folder.replace(' ', "");
     if let Some(branch) = app.space_branches.get(&space.id) {
         tail = format!("⎇ {branch}");
     }
-    let at = area.x + 4 + name.width() as u16;
-    let room = (area.right() as usize).saturating_sub(at as usize + 1);
+    let name_cap = if !tail.is_empty() && avail > 14 {
+        (avail * 3 / 5).max(12).min(avail)
+    } else {
+        avail
+    };
+    let name = truncate(&label, name_cap);
+    if !name.is_empty() && name_x < content_right {
+        f.set_string(name_x, y, &name, Style::default().fg(t.foreground).bg(bg).add_modifier(Modifier::BOLD));
+    }
+    let at = name_x + name.width() as u16 + 1;
+    let room = content_right.saturating_sub(at) as usize;
     if !tail.is_empty() && room > 3 {
         f.set_string(at, y, truncate(&tail, room), Style::default().fg(t.dim).bg(bg));
     }
-    // A space that needs you says so at the row's right: ● blocked, done.
-    if let Some(status) = app.model.space_status(space) {
-        let color = if status == "blocked" { t.blocked } else { t.done };
-        f.set_string(area.right().saturating_sub(2), y, "●", Style::default().fg(color).bg(bg));
+
+    hits.push((Hit::Space(space.id.clone()), row));
+    if let Some(fold_rect) = fold_hit {
+        hits.push((Hit::FoldSpace(space.id.clone()), fold_rect));
     }
-    hits.push((Hit::Space(space.id.clone()), Rect { x: area.x, y, width: area.width, height: 1 }));
+    nav_rows.push(Hit::Space(space.id.clone()));
     y += 1;
+
+    if let Some(act) = active {
+        let rail_color = if selected { t.input } else { t.border };
+        let active_tab = if selected { space.active.as_deref() } else { None };
+        for tab in &act.tabs {
+            if y >= area.bottom() {
+                break;
+            }
+            y = draw_space_tab(
+                f,
+                app,
+                t,
+                area,
+                y,
+                rail_color,
+                tab,
+                active_tab == Some(tab.tab_id.as_str()),
+                now,
+                hover_local,
+                hits,
+                nav_rows,
+            );
+        }
+    }
     y
+}
+
+/// One currently working tab row nested directly under its space.
+#[allow(clippy::too_many_arguments)]
+fn draw_space_tab(
+    f: &mut Buffer,
+    app: &App,
+    t: &Theme,
+    area: Rect,
+    y: u16,
+    rail_color: Color,
+    tab: &crate::agents::SpaceTab,
+    shown: bool,
+    now: u64,
+    hover_local: Option<(u16, u16)>,
+    hits: &mut Vec<(Hit, Rect)>,
+    nav_rows: &mut Vec<Hit>,
+) -> u16 {
+    let row = Rect { x: area.x, y, width: area.width, height: 1 };
+    let right_edge = area.right().saturating_sub(1);
+    let hit = Hit::SpaceTab(tab.tab_id.clone());
+    let picked = app.focus == Focus::Sidebar && app.sidebar_cursor.as_ref() == Some(&hit);
+    let hovered = hover_local.is_some_and(|(_, hy)| hy == y);
+    let bg = if shown || picked {
+        t.selected
+    } else if hovered {
+        t.hover
+    } else {
+        t.chrome
+    };
+    f.set_style(row, Style::default().bg(bg));
+    // Vertical rail aligned under the space's chip, matching the Agents panel.
+    f.set_string(area.x + 1, y, "│", Style::default().fg(rail_color).bg(bg));
+    let indent = area.x + 3;
+
+    let age = app.model.terminals.get(&tab.terminal).map_or_else(
+        || "now".to_string(),
+        |term| if tab.is_agent { term.since(now) } else { term.since_working(now) },
+    );
+    let age_w = age.width() as u16;
+    let age_x = right_edge.saturating_sub(age_w);
+    let status_x = age_x.saturating_sub(2);
+
+    let (glyph, glyph_fg) = if let Some(agent) = tab.agent.as_deref().and_then(|a| app.model.terminals.get(a)) {
+        (agent_glyph(agent), program_color(agent))
+    } else {
+        ("$", t.dim)
+    };
+    if indent < status_x {
+        f.set_string(indent, y, glyph, Style::default().fg(glyph_fg).bg(bg));
+    }
+    let name_at = indent + 2;
+    let name_room = status_x.saturating_sub(name_at + 1) as usize;
+    if name_room > 0 && name_at < status_x {
+        let name = truncate(&tab.label, name_room);
+        let name_fg = if tab.is_agent || shown || picked || hovered { t.foreground } else { t.muted };
+        f.set_string(name_at, y, &name, Style::default().fg(name_fg).bg(bg));
+    }
+    if status_x > area.x + 2 {
+        f.set_string(status_x, y, "◐", Style::default().fg(t.working).bg(bg));
+    }
+    if age_x > area.x + 3 {
+        f.set_string(age_x, y, &age, Style::default().fg(t.dim).bg(bg));
+    }
+
+    hits.push((hit.clone(), row));
+    nav_rows.push(hit);
+    y + 1
 }
 
 /// The glyph in front of an agent: a spark for a coding agent, a triangle
@@ -1349,7 +1725,7 @@ fn draw_status(f: &mut Frame, app: &App, t: &Theme, area: Rect, hits: &mut Vec<(
         match app.focus {
             Focus::Pane => "^B sidebar · ^P commands · ^K go to · ^N split · ? help · ^Q quit",
             Focus::Agents => "↑↓ pick an agent · Enter open · ← spaces · → tabs · Esc back · ^Q quit",
-            Focus::Sidebar => "↑↓ pick a space · Enter open · → agents/tabs · Esc back · ^Q quit",
+            Focus::Sidebar => "↑↓ pick · Space fold · Enter open · → agents/tabs · Esc back · ^Q quit",
             Focus::Tabs => "←→ pick a tab · Enter open · ← sidebar · Esc back · ^Q quit",
         }
     };
@@ -2940,16 +3316,16 @@ mod tests {
         assert_eq!(ns4, Some(7));
         assert_eq!(ag4, Some(9), "folding a machine reclaims its rows for Agents");
 
-        // Many spaces cap the top section at half the sidebar height so Agents
-        // keeps at least half the sidebar.
+        // Many spaces cap the top section at ~60% of the sidebar when both sections
+        // overflow so Agents retains its ~40% floor.
         app.folded.clear();
         for i in 0..20 {
             app.ws.add_space(make_space(&format!("extra{i}"), &format!("extra{i}"), None));
         }
         let (_, ag5, count5) = render_positions(&mut terminal, &mut app);
-        // Window height 34 -> 33 above status -> 31 visible rows -> max spaces = 16 -> divider at 18 -> Agents at 19.
-        assert_eq!(ag5, Some(19), "spaces section caps at half the sidebar when overflowing");
-        assert!(count5 >= 10, "agents panel retains half the sidebar when spaces overflow: {count5}");
+        // Window height 34 -> 33 above status -> 31 visible rows -> agents floor = 12 -> max spaces = 19 -> divider at 21 -> Agents at 22.
+        assert_eq!(ag5, Some(22), "spaces section caps at ~60% of the sidebar when both overflow");
+        assert!(count5 >= 9, "agents panel retains its ~40% floor when spaces overflow: {count5}");
 
         // Hiding the agents panel lets spaces use the full sidebar with no section divider.
         app.agents_open = false;
@@ -2966,8 +3342,193 @@ mod tests {
             .count();
         assert_eq!(section_rules, 0, "no stray section divider when agents panel is hidden");
         assert!(
-            app.hits.iter().filter(|(h, _)| matches!(h, Hit::Space(_))).count() > 16,
+            app.hits.iter().filter(|(h, _)| matches!(h, Hit::Space(_))).count() > 19,
             "spaces can use the full sidebar height when agents panel is hidden"
         );
+    }
+
+    #[test]
+    fn space_nests_working_agents_and_terminals_folds_jumps_and_scrolls() {
+        let mut app = App::new();
+        let now = crate::app::now_ms();
+        let make_tab = |id: &str, name: &str, term: &str| {
+            crate::workspace::Tab::new(
+                id,
+                name,
+                crate::layout::Pane {
+                    id: format!("p-{id}"),
+                    terminal: term.into(),
+                    size: Default::default(),
+                    name: String::new(),
+                },
+            )
+        };
+        // sp1: blocked agent, working agent (+ sub-agent), working terminal, idle shell, done agent.
+        let mut sp1 = crate::workspace::Space::new("sp1", "hctui", "/code/hctui", None, make_tab("tb1", "Approve", "t-blk"));
+        sp1.tabs.push(make_tab("tb2", "Refactor", "t-work"));
+        sp1.tabs.push(make_tab("tb3", "", "t-cmd"));
+        sp1.tabs.push(make_tab("tb4", "", "t-sh"));
+        sp1.tabs.push(make_tab("tb5", "Docs", "t-done"));
+        // sp2: one working agent + one recent idle agent + one old idle agent.
+        let mut sp2 = crate::workspace::Space::new("sp2", "api-gw", "/code/api-gw", None, make_tab("tb6", "Fix route", "t-gw"));
+        sp2.tabs.push(make_tab("tb7", "Lint", "t-rec"));
+        sp2.tabs.push(make_tab("tb8", "Setup", "t-idle"));
+        app.ws.add_space(sp1);
+        app.ws.add_space(sp2);
+        app.ws.active = Some("sp1".into());
+        app.space_branches.insert("sp1".into(), "feat/sidebar".into());
+        app.space_branches.insert("sp2".into(), "main".into());
+
+        let mk_agent = |addr: &str, prog: &str, state: &str, age_ms: u64| Terminal {
+            address: addr.into(),
+            agent: prog.into(),
+            state: state.into(),
+            live: true,
+            status_ms: now.saturating_sub(age_ms),
+            created_ms: now.saturating_sub(age_ms),
+            turn: 1,
+            ..Default::default()
+        };
+        app.model.terminals.insert("t-blk".into(), mk_agent("t-blk", "claude", "blocked", 60_000));
+        app.model.terminals.insert("t-work".into(), mk_agent("t-work", "codex", "working", 120_000));
+        let mut sub = mk_agent("t-sub", "claude", "working", 30_000);
+        sub.parent = Some("t-work".into());
+        sub.title = "explore".into();
+        app.model.terminals.insert("t-sub".into(), sub);
+        app.model.terminals.insert("t-done".into(), mk_agent("t-done", "claude", "done", 180_000));
+        app.model.terminals.insert("t-gw".into(), mk_agent("t-gw", "gemini", "working", 90_000));
+        app.model.terminals.insert("t-rec".into(), mk_agent("t-rec", "claude", "idle", 20 * 60 * 1000));
+        app.model.terminals.insert("t-idle".into(), mk_agent("t-idle", "codex", "idle", 5 * 60 * 60 * 1000));
+        app.model.terminals.insert(
+            "t-cmd".into(),
+            Terminal {
+                address: "t-cmd".into(),
+                live: true,
+                pid: Some(100),
+                argv: vec!["fish".into()],
+                foreground: Some(crate::model::Foreground {
+                    pid: 222,
+                    name: "cargo".into(),
+                    argv: vec!["cargo".into(), "test".into()],
+                    cwd: "/code/hctui".into(),
+                }),
+                foreground_ms: now.saturating_sub(60_000),
+                created_ms: now.saturating_sub(300_000),
+                ..Default::default()
+            },
+        );
+        app.model.terminals.insert(
+            "t-sh".into(),
+            Terminal {
+                address: "t-sh".into(),
+                live: true,
+                pid: Some(101),
+                argv: vec!["fish".into()],
+                foreground: Some(crate::model::Foreground {
+                    pid: 101,
+                    name: "fish".into(),
+                    argv: vec!["fish".into()],
+                    cwd: "/code/hctui".into(),
+                }),
+                ..Default::default()
+            },
+        );
+
+        let backend = ratatui::backend::TestBackend::new(120, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // 1. Spaces section nests ONLY working tabs (tb2 with working agent, tb3 with working command)
+        //    under sp1, and tb6 under sp2; blocked, done, and idle shell tabs stay out of Spaces.
+        assert_eq!(
+            app.sidebar_rows,
+            vec![
+                Hit::MachineHeader(None),
+                Hit::Space("sp1".into()),
+                Hit::SpaceTab("tb2".into()),
+                Hit::SpaceTab("tb3".into()),
+                Hit::Space("sp2".into()),
+                Hit::SpaceTab("tb6".into()),
+                Hit::NewSpace,
+            ]
+        );
+        // 2. Agents panel keeps Needs you, Done, Recently, Idle (no in-space Working).
+        assert_eq!(
+            app.agents_rows,
+            vec![
+                Hit::FoldGroup("sec-4".into()),
+                Hit::AgentRow("t-blk".into()),
+                Hit::FoldGroup("sec-3".into()),
+                Hit::AgentRow("t-done".into()),
+                Hit::FoldGroup("sec-recent".into()),
+                Hit::AgentRow("t-rec".into()),
+                Hit::FoldGroup("sec-1".into()),
+                Hit::AgentRow("t-idle".into()),
+            ]
+        );
+
+        // 3. Clicking sp1's fold chevron folds its 2 working tab rows and reclaims vertical rows.
+        let agents_y_before = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).unwrap().1.y;
+        let fold_sp1 = app.hits.iter().find(|(h, _)| *h == Hit::FoldSpace("sp1".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: fold_sp1.x,
+            row: fold_sp1.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.folded_spaces.contains("sp1"));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let agents_y_after = app.hits.iter().find(|(h, _)| *h == Hit::AgentsSort).unwrap().1.y;
+        assert_eq!(agents_y_before - agents_y_after, 2, "folding 2 working tab rows moves Agents up by 2 rows");
+        assert!(!app.hits.iter().any(|(h, _)| *h == Hit::SpaceTab("tb3".into())));
+
+        // 4. Spacebar in Focus::Sidebar unfolds sp1 back.
+        app.focus = Focus::Sidebar;
+        app.sidebar_cursor = Some(Hit::Space("sp1".into()));
+        app.key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(' '), crossterm::event::KeyModifiers::NONE), None);
+        assert!(!app.folded_spaces.contains("sp1"));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.hits.iter().any(|(h, _)| *h == Hit::SpaceTab("tb3".into())));
+
+        // Clicking a working terminal tab row focuses it and switches to that tab.
+        let cmd_rect = app.hits.iter().find(|(h, _)| *h == Hit::SpaceTab("tb3".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: cmd_rect.x + 4,
+            row: cmd_rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.focused_address().as_deref(), Some("t-cmd"));
+        assert_eq!(app.focus, Focus::Pane);
+
+        // Clicking a working tab in another space (tb6 in sp2) switches space and tab.
+        let gw_rect = app.hits.iter().find(|(h, _)| *h == Hit::SpaceTab("tb6".into())).unwrap().1;
+        app.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: gw_rect.x + 4,
+            row: gw_rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.ws.active.as_deref(), Some("sp2"));
+        assert_eq!(app.focused_address().as_deref(), Some("t-gw"));
+
+        // 5. Scrolling on a short window draws a scrollbar and leaves zero unpainted cells.
+        let short_backend = ratatui::backend::TestBackend::new(100, 12);
+        let mut short_term = ratatui::Terminal::new(short_backend).unwrap();
+        app.focus = Focus::Sidebar;
+        app.sidebar_cursor = Some(Hit::NewSpace);
+        app.sidebar_scroll_follow = true;
+        short_term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.sidebar_scroll > 0, "keyboard cursor at bottom scrolls spaces viewport");
+        let buf = short_term.backend().buffer();
+        let sb_col = app.sidebar_width - 1;
+        let spaces_rect = app.spaces_rect.unwrap();
+        let has_thumb = (spaces_rect.y..spaces_rect.bottom()).any(|y| buf[(sb_col, y)].symbol() == "▐");
+        assert!(has_thumb, "overflowing spaces section draws a scrollbar thumb");
+        for y in 0..12 {
+            for x in 0..100 {
+                assert_ne!(buf[(x, y)].bg, Color::Reset, "unpainted cell at ({x}, {y})");
+            }
+        }
     }
 }

@@ -39,6 +39,10 @@ pub enum Focus {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Hit {
     Space(String),
+    /// A space's fold chevron: folds its working tab rows away or back.
+    FoldSpace(String),
+    /// A currently working tab row nested directly under its space (by tab id).
+    SpaceTab(String),
     /// An agent row in the sidebar: the terminal it opens.
     AgentRow(String),
     /// A sub-agent's row under its parent.
@@ -587,6 +591,8 @@ pub struct App {
     pub sidebar_width: u16,
     /// The machines whose sidebar group is folded.
     pub folded: std::collections::BTreeSet<String>,
+    /// Spaces whose nested active working items are folded away, by space id.
+    pub folded_spaces: std::collections::BTreeSet<String>,
     /// How the agents panel groups its rows: priority sections, or by space.
     pub agents_sort: crate::agents::Sort,
     /// The groups and agents folded in the agents panel, by `agents::Line` key.
@@ -604,6 +610,17 @@ pub struct App {
     /// How far the spaces list is scrolled down, in rows, so the open space
     /// stays in view on a short window (the app scrolls it into view).
     pub sidebar_scroll: u16,
+    /// How far the agents list is scrolled down, in rows.
+    pub agents_scroll: u16,
+    /// Whether the spaces scroll auto-follows the active space / cursor
+    /// (cleared while the user manually scrolls with the mouse wheel).
+    pub sidebar_scroll_follow: bool,
+    /// Whether the agents scroll auto-follows the keyboard cursor.
+    pub agents_scroll_follow: bool,
+    /// Last drawn rect of the spaces section, for mouse-wheel scrolling.
+    pub spaces_rect: Option<Rect>,
+    /// Last drawn rect of the agents section, for mouse-wheel scrolling.
+    pub agents_rect: Option<Rect>,
     /// The ssh config the machine-add menu reads; None: `~/.ssh/config`.
     pub ssh_config: Option<std::path::PathBuf>,
     /// Override for the `mosh` executable (tests); None uses `$HCTUI_MOSH` or `"mosh"`.
@@ -700,6 +717,7 @@ impl App {
             agents_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             folded: std::collections::BTreeSet::new(),
+            folded_spaces: std::collections::BTreeSet::new(),
             agents_sort: crate::agents::Sort::Priority,
             folded_agents_list: std::collections::BTreeSet::new(),
             agents_hover: None,
@@ -707,6 +725,11 @@ impl App {
             recent_expiry_ms: None,
             recent_dismissed: BTreeMap::new(),
             sidebar_scroll: 0,
+            agents_scroll: 0,
+            sidebar_scroll_follow: true,
+            agents_scroll_follow: true,
+            spaces_rect: None,
+            agents_rect: None,
             ssh_config: None,
             mosh_bin: None,
             recent_spaces: Vec::new(),
@@ -941,8 +964,16 @@ impl App {
     fn absorb_list(&mut self, list: &Value) {
         let Some(records) = list["terminals"].as_array() else { return };
         let mut seen = std::collections::HashSet::with_capacity(records.len());
+        let now_ts = now_ms();
         for record in records {
-            let t = Terminal::from_record(record);
+            let mut t = Terminal::from_record(record);
+            if let Some(prev) = self.model.terminals.get(&t.address) {
+                if prev.foreground == t.foreground {
+                    t.foreground_ms = prev.foreground_ms;
+                } else {
+                    t.foreground_ms = now_ts;
+                }
+            }
             seen.insert(t.address.clone());
             self.born.remove(&t.address);
             self.model.terminals.insert(t.address.clone(), t);
@@ -1076,7 +1107,8 @@ impl App {
         self.agents_list().order
     }
 
-    /// The agents panel as it is drawn: the sort, the folded groups, the trees.
+    /// The agents panel and per-space active items as drawn: the sort, the
+    /// folded groups and spaces, and the sub-agent trees.
     pub fn agents_list(&self) -> crate::agents::List {
         crate::agents::build(
             &self.model,
@@ -1084,6 +1116,7 @@ impl App {
             self.agents_sort,
             &self.folded_agents_list,
             &self.folded_agents,
+            &self.folded_spaces,
             &self.recent_dismissed,
             now_ms(),
         )
@@ -1157,6 +1190,24 @@ impl App {
                             t.title = data["title"].as_str().unwrap_or_default().into();
                         }
                         false
+                    }
+                    "foreground" => {
+                        let fg = crate::model::Foreground::from_value(data);
+                        if let Some(t) = self.model.terminals.get_mut(&address) {
+                            let changed = t.foreground != fg;
+                            if let Some(ref f) = fg
+                                && !f.cwd.is_empty()
+                            {
+                                t.cwd = f.cwd.clone();
+                            }
+                            t.foreground = fg;
+                            if changed {
+                                t.foreground_ms = now_ms();
+                            }
+                            changed
+                        } else {
+                            false
+                        }
                     }
                     "labels" => {
                         if let Some(t) = self.model.terminals.get_mut(&address) {

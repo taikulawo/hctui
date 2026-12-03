@@ -331,7 +331,8 @@ fn a_terminal_that_ends_is_shown_as_ended() {
 #[test]
 fn the_agents_panel_lists_every_agent_by_priority() {
     let session = Session::new();
-    // Two agents that report a status, in two folders: two spaces.
+    // Three agents in two folders: working nests as a working tab under its space,
+    // while blocked (Needs you) and done stay in the bottom Agents panel.
     let one = session.root.join("home").join("one");
     let two = session.root.join("home").join("two");
     std::fs::create_dir_all(&one).unwrap();
@@ -344,35 +345,50 @@ fn the_agents_panel_lists_every_agent_by_priority() {
         "-c",
         "printf '\\033]7501;state=blocked:app=codex\\033\\\\'; cat",
     ]);
-    common::wait_until("both agents to report", || {
+    let done = session.run(&[
+        "--cwd",
+        one.to_str().unwrap(),
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=done:app=claude\\033\\\\'; cat",
+    ]);
+    common::wait_until("all agents to report", || {
         session.json(&["get", &working])["status"]["state"] == "working"
             && session.json(&["get", &blocked])["status"]["state"] == "blocked"
+            && session.json(&["get", &done])["status"]["state"] == "done"
     });
     let mut window = Window::open(&session);
-    window.until("both agents", |w| w.app.agent_order().len() == 2);
+    window.until("all three agents", |w| w.app.agent_order().len() == 3);
     window.resize(110, 40);
     let screen = window.screen();
-    // The agents live in their own panel under the spaces, as the app draws
-    // them, with sections by what they need.
+    // Title band counts all agents; Agents panel keeps Needs you + Done (omitting in-space Working,
+    // which is shown as a working tab directly under its space above).
     assert!(screen.contains("agents"), "the band counts them: {screen}");
     assert!(screen.contains("Agents"), "the panel's header: {screen}");
-    assert!(screen.contains("Needs you"), "the blocked agent's section: {screen}");
+    assert!(screen.contains("Needs you"), "the blocked agent's section in Agents: {screen}");
+    assert!(screen.contains("Done"), "the done agent's section in Agents: {screen}");
+    assert!(!screen.contains("Working"), "in-space working agent lives as a tab under its space: {screen}");
     let order = window.app.agent_order();
     assert_eq!(order.first().map(String::as_str), Some(blocked.as_str()), "blocked first");
-    // Both agent rows are drawn in the panel.
-    let rows = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::AgentRow(_))).count();
-    assert_eq!(rows, 2, "both agents are listed: {screen}");
+    // 2 agent rows in Agents panel (blocked + done) + 1 working tab row under space `one`.
+    let agent_rows = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::AgentRow(_))).count();
+    let space_tabs = window.app.hits.iter().filter(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_))).count();
+    assert_eq!(agent_rows, 2, "blocked and done live in Agents panel: {screen}");
+    assert_eq!(space_tabs, 1, "working agent lives as a working tab under its space: {screen}");
 }
 
 #[test]
 fn an_agent_with_no_space_still_shows_in_the_panel() {
     // The app's panel lists every agent the core reports, not only those whose
-    // pane a space holds: an agent left without one still shows.
+    // pane a space holds: a working agent left with no space falls back into Agents.
     let session = Session::new();
     let loose = session.run(&["sh", "-c", &agent_line("claude")]);
     common::wait_until("it to report", || session.json(&["get", &loose])["status"]["state"] == "working");
     let mut window = Window::open(&session);
     window.until("its row", |w| w.app.agents_list().order.iter().any(|a| a == &loose));
+    // Remove its space so it is genuinely an agent with no space.
+    window.app.ws.spaces.clear();
+    window.app.ws.active = None;
     window.resize(110, 40);
     window.draw();
     let screen = window.screen();
@@ -386,8 +402,12 @@ fn an_agent_with_no_space_still_shows_in_the_panel() {
 #[test]
 fn an_agents_sub_agents_fold_under_it_in_the_sidebar() {
     let session = Session::new();
-    let parent = session.run(&["sh", "-c", &agent_line("claude")]);
-    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "working");
+    let parent = session.run(&[
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=blocked:app=claude\\033\\\\'; cat",
+    ]);
+    common::wait_until("the parent to report", || session.json(&["get", &parent])["status"]["state"] == "blocked");
     let child = session.run(&["--parent", &parent, "sh", "-c", &agent_line("codex")]);
     common::wait_until("the child to report", || session.json(&["get", &child])["status"]["state"] == "working");
     let mut window = Window::open(&session);
@@ -995,18 +1015,19 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         session.json(&["get", &blocked])["status"]["state"] == "blocked"
             && session.json(&["get", &working])["status"]["state"] == "working"
     });
-    let sub = session.run(&["--parent", &working, "sh", "-c", &agent_line("codex")]);
+    let sub = session.run(&["--parent", &blocked, "sh", "-c", &agent_line("codex")]);
     common::wait_until("sub-agent to report", || session.json(&["get", &sub])["status"]["state"] == "working");
 
     let mut window = Window::open(&session);
     window.until("all agents drawn", |w| {
         w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone()))
             && w.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::SubRow(sub.clone()))
+            && w.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_)))
     });
     window.resize(110, 40);
     window.draw();
 
-    // Read the rendered sidebar lines for the Needs you header, its agent, and the sub-agent.
+    // Read the rendered sidebar lines for the Needs you header, its blocked agent, and its sub-agent.
     let header_rect = window
         .app
         .hits
@@ -1021,13 +1042,6 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         .find(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone()))
         .map(|(_, r)| *r)
         .expect("blocked agent row");
-    let working_rect = window
-        .app
-        .hits
-        .iter()
-        .find(|(h, _)| *h == hctui::app::Hit::AgentRow(working.clone()))
-        .map(|(_, r)| *r)
-        .expect("working agent row");
     let sub_rect = window
         .app
         .hits
@@ -1035,6 +1049,13 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         .find(|(h, _)| *h == hctui::app::Hit::SubRow(sub.clone()))
         .map(|(_, r)| *r)
         .expect("sub-agent row");
+    let space_tab_rect = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_)))
+        .map(|(_, r)| *r)
+        .expect("working tab row under space");
 
     let row_text = |w: &Window, r: ratatui::layout::Rect| -> String {
         let buf = w.terminal.backend().buffer();
@@ -1046,14 +1067,13 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
     };
     let header_line = row_text(&window, header_rect);
     let blocked_line = row_text(&window, blocked_rect);
-    let working_line = row_text(&window, working_rect);
     let sub_line = row_text(&window, sub_rect);
+    let tab_line = row_text(&window, space_tab_rect);
 
     let header_chev = col_of(&header_line, "▾");
     let header_label = col_of(&header_line, "Needs you");
     let blocked_rail = col_of(&blocked_line, "│");
     let blocked_name = col_of(&blocked_line, &blocked);
-    let working_name = col_of(&working_line, &working);
     let sub_branch = sub_line.chars().position(|c| c == '└' || c == '├').expect("sub-agent connector");
     let sub_name = col_of(&sub_line, &sub);
 
@@ -1063,9 +1083,10 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
         "agent text is indented past header label:\n{header_line}\n{blocked_line}"
     );
     assert!(
-        sub_name > working_name && sub_branch > blocked_rail,
-        "sub-agent is indented further than its parent:\n{working_line}\n{sub_line}"
+        sub_name > blocked_name && sub_branch > blocked_rail,
+        "sub-agent is indented further than its parent:\n{blocked_line}\n{sub_line}"
     );
+    assert!(tab_line.contains('│') && tab_line.contains(&working), "working tab sits under space rail: {tab_line:?}");
 
     // Clicking anywhere on the section header (on the label text, not just chevron) folds it.
     assert!(header_rect.width >= 10, "the full header row is clickable: {header_rect:?}");
@@ -1081,6 +1102,27 @@ fn agents_panel_indents_agents_under_section_headers_and_sub_agents_further() {
     assert!(
         window.app.hits.iter().any(|(h, _)| *h == hctui::app::Hit::AgentRow(blocked.clone())),
         "clicking header again unfolds the group"
+    );
+
+    // Clicking the space's fold toggle folds and unfolds its nested working tab.
+    let fold_space = window
+        .app
+        .hits
+        .iter()
+        .find(|(h, _)| matches!(h, hctui::app::Hit::FoldSpace(_)))
+        .map(|(_, r)| *r)
+        .expect("space fold toggle");
+    window.mouse(MouseEventKind::Down(MouseButton::Left), fold_space.x, fold_space.y);
+    window.draw();
+    assert!(
+        !window.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_))),
+        "clicking space fold hides its working tab"
+    );
+    window.mouse(MouseEventKind::Down(MouseButton::Left), fold_space.x, fold_space.y);
+    window.draw();
+    assert!(
+        window.app.hits.iter().any(|(h, _)| matches!(h, hctui::app::Hit::SpaceTab(_))),
+        "clicking space fold again unfolds its working tab"
     );
 
     // Right-clicking an agent row opens its context menu.
