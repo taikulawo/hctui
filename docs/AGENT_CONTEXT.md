@@ -117,12 +117,33 @@ Add the following `hooks` block to `~/.claude/settings.json` (replacing
 }
 ```
 
-### Optional Async Local Small-Model Polishing (Off by Default)
+### Optional Async LLM Polishing (Off by Default)
 
-By default the hook performs instant, zero-cost local extraction. If you run a
-local OpenAI-compatible (Ollama / vLLM / LiteLLM) or Anthropic-compatible small
-model and want asynchronous polishing into a ~10-character title + ~30-character
-summary, export:
+By default the hook performs instant, zero-cost local extraction. If you want
+asynchronous polishing into a ~10-character title + ~30-character summary, you
+have **two** options — no local Ollama / Qwen required:
+
+#### Option A: Reuse Claude Code's Own Dialog Model (Recommended, Zero Extra Server)
+
+Claude Code automatically passes `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`
+(or `ANTHROPIC_API_KEY`), and your configured fast/dialog models into hook
+subprocesses. Enable reuse with a single env var (either in your shell or inline
+in the hook command):
+
+```sh
+# Fast/Haiku tier already configured in Claude Code (ANTHROPIC_SMALL_FAST_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL):
+HCTUI_CONTEXT_LLM=claude python3 <HCTUI_REPO>/scripts/hctui-agent-context-hook.py
+
+# Or reuse the exact model running in the current dialog (transcript / ANTHROPIC_MODEL / ~/.claude/settings.json):
+HCTUI_CONTEXT_LLM=session python3 <HCTUI_REPO>/scripts/hctui-agent-context-hook.py
+
+# Or pin any fast model from your dialog's model list while reusing ANTHROPIC_BASE_URL + auth:
+HCTUI_CONTEXT_LLM_MODEL="cjadk/gemini-3.7-flash" python3 <HCTUI_REPO>/scripts/hctui-agent-context-hook.py
+```
+
+#### Option B: Custom Local OpenAI / Anthropic-Compatible Server
+
+If you run Ollama / vLLM / LiteLLM locally:
 
 ```sh
 export HCTUI_CONTEXT_LLM_URL="http://127.0.0.1:11434/v1/chat/completions"
@@ -133,6 +154,7 @@ export HCTUI_CONTEXT_LLM_MODEL="qwen2.5:3b"
 # export HCTUI_CONTEXT_LLM_TIMEOUT="6"
 ```
 
-The hook always writes the instant local label first, spawns a detached worker
-for LLM polishing, silently degrades on any failure, and verifies before writing
-that it never clobbers a note you manually edited in `hctui`.
+In both modes, the hook always writes the instant local label first, spawns a
+detached background worker for LLM polishing, silently degrades on any failure,
+and verifies before writing that it never clobbers a note you manually edited
+in `hctui`.

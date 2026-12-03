@@ -285,6 +285,64 @@ class HookOptionalLlmTests(unittest.TestCase):
             )
             self.assertEqual(out_fail, {})
 
+    def test_reuses_claude_dialog_endpoint_and_models_without_qwen(self) -> None:
+        base_env = {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+            "ANTHROPIC_AUTH_TOKEN": "tok_test_12345",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "traex/Seed-Code[1m]",
+            "ANTHROPIC_MODEL": "cjadk/gemini-4-argon",
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            # Default (unset): still disabled!
+            self.assertIsNone(hook._llm_config())
+
+            # `HCTUI_CONTEXT_LLM=claude`: reuses ANTHROPIC_BASE_URL/v1/messages + Bearer auth + fast haiku model.
+            os.environ["HCTUI_CONTEXT_LLM"] = "claude"
+            cfg = hook._llm_config(session_model="cjadk/gemini-4-argon")
+            assert cfg is not None
+            self.assertEqual(cfg["url"], "http://127.0.0.1:8080/v1/messages")
+            self.assertEqual(cfg["style"], "anthropic")
+            self.assertEqual(cfg["auth_mode"], "bearer")
+            self.assertEqual(cfg["model"], "traex/Seed-Code[1m]")
+            headers, _ = hook.build_llm_request(cfg, "fix bug", "done")
+            self.assertEqual(headers.get("Authorization"), "Bearer tok_test_12345")
+            self.assertNotIn("x-api-key", headers)
+
+            # `HCTUI_CONTEXT_LLM=session`: reuses the exact active dialog model (from payload/transcript/settings).
+            os.environ["HCTUI_CONTEXT_LLM"] = "session"
+            cfg_session = hook._llm_config(session_model="cjadk/gemini-4-neon")
+            assert cfg_session is not None
+            self.assertEqual(cfg_session["model"], "cjadk/gemini-4-neon")
+
+            # Explicit `HCTUI_CONTEXT_LLM_MODEL` pins any model from the dialog picker without needing URL.
+            os.environ.pop("HCTUI_CONTEXT_LLM", None)
+            os.environ["HCTUI_CONTEXT_LLM_MODEL"] = "cjadk/gemini-3.7-flash"
+            cfg_pin = hook._llm_config()
+            assert cfg_pin is not None
+            self.assertEqual(cfg_pin["url"], "http://127.0.0.1:8080/v1/messages")
+            self.assertEqual(cfg_pin["model"], "cjadk/gemini-3.7-flash")
+
+            # `HCTUI_CONTEXT_LLM=off` explicitly disables even if model is set.
+            os.environ["HCTUI_CONTEXT_LLM"] = "off"
+            self.assertIsNone(hook._llm_config())
+
+        # `ANTHROPIC_API_KEY` uses `x-api-key` header and defaults to Anthropic API URL.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HCTUI_CONTEXT_LLM": "1",
+                "ANTHROPIC_API_KEY": "sk-ant-test-key",
+                "ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-4-5",
+            },
+            clear=True,
+        ):
+            cfg_key = hook._llm_config()
+            assert cfg_key is not None
+            self.assertEqual(cfg_key["url"], "https://api.anthropic.com/v1/messages")
+            headers, _ = hook.build_llm_request(cfg_key, "task", "reply")
+            self.assertEqual(headers.get("x-api-key"), "sk-ant-test-key")
+            self.assertNotIn("Authorization", headers)
+
     def test_cli_subprocess_runs_with_fake_hc_and_handles_invalid_json_silently(self) -> None:
         import stat
         import subprocess

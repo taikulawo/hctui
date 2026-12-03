@@ -12,10 +12,17 @@ Events supported (stdin JSON from Claude Code hooks):
   - Notification:     extracts the waiting question / permission reason into
                       `hctui.summary`.
 
-Optional async local LLM refinement (disabled by default):
-  Set `HCTUI_CONTEXT_LLM_URL` (and `HCTUI_CONTEXT_LLM_MODEL`) to asynchronously
-  polish labels into a ~10-char title + ~30-char summary via a local OpenAI- or
-  Anthropic-compatible endpoint without ever blocking Claude Code.
+Optional async LLM refinement (disabled by default):
+  - Reuse Claude Code's active dialog endpoint & model (zero local Ollama/Qwen needed):
+    Set `HCTUI_CONTEXT_LLM=claude` (uses the session's fast/haiku model via
+    `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY`) or
+    `HCTUI_CONTEXT_LLM=session` (reuses the exact current dialog model, e.g.
+    from the transcript / `ANTHROPIC_MODEL` / `~/.claude/settings.json`).
+    Optionally pin any model with `HCTUI_CONTEXT_LLM_MODEL`.
+  - Or point to a custom local OpenAI/Anthropic-compatible server:
+    Set `HCTUI_CONTEXT_LLM_URL` (and `HCTUI_CONTEXT_LLM_MODEL`).
+  All LLM calls run in a detached background worker after instant local labels
+  are written, degrade silently on error, and never block Claude Code.
 """
 
 from __future__ import annotations
@@ -388,31 +395,40 @@ def _content_to_text(content: Any) -> str:
     return ""
 
 
-def _record_role_and_text(record: dict[str, Any]) -> tuple[str | None, str]:
+def _record_role_and_text(record: dict[str, Any]) -> tuple[str | None, str, str | None]:
     rec_type = record.get("type")
     msg = record.get("message")
     if isinstance(msg, dict):
         role = msg.get("role") or rec_type
         text = _content_to_text(msg.get("content"))
+        model = msg.get("model") if isinstance(msg.get("model"), str) else None
         if isinstance(role, str) and text.strip():
-            return role.lower(), text
+            return role.lower(), text, model
     role = record.get("role") or rec_type
     text = _content_to_text(record.get("content"))
+    model = record.get("model") if isinstance(record.get("model"), str) else None
     if isinstance(role, str) and text.strip():
-        return role.lower(), text
-    return None, ""
+        return role.lower(), text, model
+    return None, "", None
 
 
 def extract_from_transcript(transcript_path: str | None) -> tuple[str | None, str | None]:
     """Reads first user prompt and latest assistant text from a Claude JSONL transcript."""
+    first_user, last_assistant, _ = _inspect_transcript(transcript_path)
+    return first_user, last_assistant
+
+
+def _inspect_transcript(transcript_path: str | None) -> tuple[str | None, str | None, str | None]:
+    """Reads `(first_user_prompt, last_assistant_text, last_assistant_model)` from a JSONL transcript."""
     if not transcript_path:
-        return None, None
+        return None, None, None
     path = Path(transcript_path)
     if not path.is_file():
-        return None, None
+        return None, None, None
 
     first_user: str | None = None
     last_assistant: str | None = None
+    last_model: str | None = None
 
     try:
         size = path.stat().st_size
@@ -429,13 +445,13 @@ def extract_from_transcript(transcript_path: str | None) -> tuple[str | None, st
                 continue
             if not isinstance(rec, dict) or rec.get("isMeta"):
                 continue
-            role, text = _record_role_and_text(rec)
+            role, text, _ = _record_role_and_text(rec)
             if role == "user" and text.strip():
                 if extract_goal(text):
                     first_user = text
                     break
 
-        # Read tail (up to 256 KiB) for the latest assistant message.
+        # Read tail (up to 256 KiB) for the latest assistant message and active model.
         with path.open("rb") as fh:
             if size > 262_144:
                 fh.seek(size - 262_144)
@@ -451,14 +467,18 @@ def extract_from_transcript(transcript_path: str | None) -> tuple[str | None, st
                 continue
             if not isinstance(rec, dict):
                 continue
-            role, text = _record_role_and_text(rec)
-            if role == "assistant" and text.strip():
-                last_assistant = text
-                break
+            role, text, model = _record_role_and_text(rec)
+            if role == "assistant":
+                if not last_model and model and model.strip():
+                    last_model = model.strip()
+                if not last_assistant and text.strip():
+                    last_assistant = text
+                if last_assistant and last_model:
+                    break
     except OSError:
-        return first_user, last_assistant
+        return first_user, last_assistant, last_model
 
-    return first_user, last_assistant
+    return first_user, last_assistant, last_model
 
 
 def extract_notification_summary(payload: dict[str, Any], max_width: int = SUMMARY_MAX_WIDTH) -> str | None:
@@ -542,20 +562,117 @@ def hc_set_labels(terminal_id: str, labels: dict[str, str], hc_bin: str | None =
         return False
 
 
-def _llm_config() -> dict[str, Any] | None:
-    url = os.environ.get("HCTUI_CONTEXT_LLM_URL", "").strip()
-    if not url:
-        return None
-    model = os.environ.get("HCTUI_CONTEXT_LLM_MODEL", "").strip() or "qwen2.5:3b"
-    api_key = os.environ.get("HCTUI_CONTEXT_LLM_API_KEY", "").strip()
-    style = os.environ.get("HCTUI_CONTEXT_LLM_API_STYLE", "").strip().lower()
-    if style not in ("openai", "anthropic"):
-        style = "anthropic" if (url.rstrip("/").endswith("/messages") or "anthropic" in url.lower()) else "openai"
+def _anthropic_messages_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/messages"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/messages"
+    return f"{base}/v1/messages"
+
+
+def _read_claude_settings_model() -> str | None:
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    candidates = [Path(cfg_dir) / "settings.json"] if cfg_dir else [Path.home() / ".claude/settings.json"]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            model = data.get("model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+    return None
+
+
+def _llm_config(session_model: str | None = None) -> dict[str, Any] | None:
     try:
         timeout = max(1.0, min(30.0, float(os.environ.get("HCTUI_CONTEXT_LLM_TIMEOUT", "6"))))
     except ValueError:
         timeout = 6.0
-    return {"url": url, "model": model, "api_key": api_key, "style": style, "timeout": timeout}
+
+    # 1. Explicit custom endpoint (`HCTUI_CONTEXT_LLM_URL`).
+    explicit_url = os.environ.get("HCTUI_CONTEXT_LLM_URL", "").strip()
+    if explicit_url:
+        model = os.environ.get("HCTUI_CONTEXT_LLM_MODEL", "").strip() or (session_model or "").strip() or "qwen2.5:3b"
+        api_key = os.environ.get("HCTUI_CONTEXT_LLM_API_KEY", "").strip()
+        style = os.environ.get("HCTUI_CONTEXT_LLM_API_STYLE", "").strip().lower()
+        if style not in ("openai", "anthropic"):
+            style = "anthropic" if (explicit_url.rstrip("/").endswith("/messages") or "anthropic" in explicit_url.lower()) else "openai"
+        auth_mode = "bearer" if style == "openai" else "x-api-key"
+        return {
+            "url": explicit_url,
+            "model": model,
+            "api_key": api_key,
+            "auth_mode": auth_mode,
+            "style": style,
+            "timeout": timeout,
+        }
+
+    # 2. Reuse the active Claude Code session's own Anthropic endpoint & model
+    #    (`HCTUI_CONTEXT_LLM=claude|session|haiku|1`, or explicit `HCTUI_CONTEXT_LLM_MODEL`).
+    mode = os.environ.get("HCTUI_CONTEXT_LLM", "").strip().lower()
+    explicit_model = os.environ.get("HCTUI_CONTEXT_LLM_MODEL", "").strip()
+    if mode in ("0", "false", "off", "no", "none"):
+        return None
+    if not mode and not explicit_model:
+        return None
+
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+    explicit_key = os.environ.get("HCTUI_CONTEXT_LLM_API_KEY", "").strip()
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    anthropic_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+    if not base_url and not (explicit_key or anthropic_key or anthropic_token):
+        return None
+
+    url = _anthropic_messages_url(base_url or "https://api.anthropic.com")
+    if explicit_key:
+        if explicit_key.lower().startswith("bearer "):
+            api_key, auth_mode = explicit_key[7:].strip(), "bearer"
+        else:
+            api_key, auth_mode = explicit_key, "x-api-key"
+    elif anthropic_key:
+        api_key, auth_mode = anthropic_key, "x-api-key"
+    elif anthropic_token:
+        api_key, auth_mode = anthropic_token, "bearer"
+    else:
+        api_key, auth_mode = "", "none"
+
+    settings_model = _read_claude_settings_model()
+    dialog_candidates = [
+        explicit_model,
+        (session_model or "").strip(),
+        os.environ.get("ANTHROPIC_MODEL", "").strip(),
+        (settings_model or "").strip(),
+        os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
+        os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
+        os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
+    ]
+    fast_candidates = [
+        explicit_model,
+        os.environ.get("ANTHROPIC_SMALL_FAST_MODEL", "").strip(),
+        os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip(),
+        (session_model or "").strip(),
+        os.environ.get("ANTHROPIC_MODEL", "").strip(),
+        (settings_model or "").strip(),
+        os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "").strip(),
+    ]
+    candidates = dialog_candidates if mode in ("session", "dialog", "current") else fast_candidates
+    model = next((m for m in candidates if m), "")
+    if not model:
+        return None
+
+    return {
+        "url": url,
+        "model": model,
+        "api_key": api_key,
+        "auth_mode": auth_mode,
+        "style": "anthropic",
+        "timeout": timeout,
+    }
 
 
 def build_llm_request(config: dict[str, Any], prompt_text: str, reply_text: str) -> tuple[dict[str, str], bytes]:
@@ -573,9 +690,13 @@ def build_llm_request(config: dict[str, Any], prompt_text: str, reply_text: str)
     user_msg = "\n\n".join(user_parts)
 
     headers = {"Content-Type": "application/json", "User-Agent": "hctui-context-hook/1"}
+    auth_mode = config.get("auth_mode") or ("x-api-key" if config["style"] == "anthropic" else "bearer")
     if config["style"] == "anthropic":
         if config["api_key"]:
-            headers["x-api-key"] = config["api_key"]
+            if auth_mode == "bearer":
+                headers["Authorization"] = f"Bearer {config['api_key']}"
+            else:
+                headers["x-api-key"] = config["api_key"]
         headers["anthropic-version"] = "2023-06-01"
         body = {
             "model": config["model"],
@@ -643,11 +764,23 @@ def parse_llm_response(raw_body: bytes, style: str) -> dict[str, str]:
 
 
 def call_local_llm(config: dict[str, Any], prompt_text: str, reply_text: str) -> dict[str, str]:
-    headers, payload = build_llm_request(config, prompt_text, reply_text)
-    req = urllib.request.Request(config["url"], data=payload, headers=headers, method="POST")
+    def _post(cfg: dict[str, Any]) -> dict[str, str]:
+        headers, payload = build_llm_request(cfg, prompt_text, reply_text)
+        req = urllib.request.Request(cfg["url"], data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=cfg["timeout"]) as resp:
+            return parse_llm_response(resp.read(65_536), cfg["style"])
+
     try:
-        with urllib.request.urlopen(req, timeout=config["timeout"]) as resp:
-            return parse_llm_response(resp.read(65_536), config["style"])
+        return _post(config)
+    except urllib.error.HTTPError as err:
+        # Some proxies strip Claude Code's trailing context modifier (`[1m]`, `[200k]`).
+        stripped = re.sub(r"\[[^\]]+\]$", "", str(config.get("model") or "")).strip()
+        if err.code == 400 and stripped and stripped != config.get("model"):
+            try:
+                return _post({**config, "model": stripped})
+            except (OSError, urllib.error.URLError, ValueError):
+                return {}
+        return {}
     except (OSError, urllib.error.URLError, ValueError):
         return {}
 
@@ -671,7 +804,8 @@ def spawn_async_refiner(job: dict[str, Any]) -> None:
 
 
 def run_refine_worker(job: dict[str, Any], llm_fn=call_local_llm, get_labels_fn=hc_get_labels, set_labels_fn=hc_set_labels) -> dict[str, str]:
-    config = _llm_config()
+    session_model = str(job.get("session_model") or "").strip() or None
+    config = _llm_config(session_model=session_model)
     if not config:
         return {}
     terminal_id = str(job.get("terminal_id") or "").strip()
@@ -713,6 +847,7 @@ def handle_hook(
         return {}
 
     event = (event_override or str(payload.get("hook_event_name") or "")).strip()
+    payload_model = str(payload.get("model") or "").strip() or None
     to_write: dict[str, str] = {}
     llm_job: dict[str, Any] | None = None
 
@@ -723,11 +858,12 @@ def handle_hook(
             goal = extract_goal(prompt)
             if goal:
                 to_write[LABEL_GOAL] = goal
-                if _llm_config():
+                if _llm_config(session_model=payload_model):
                     llm_job = {
                         "terminal_id": tid,
                         "prompt": clean_text_noise(prompt),
                         "reply": "",
+                        "session_model": payload_model or "",
                         "allow_goal": True,
                         "allow_summary": False,
                         "expected_goal": goal,
@@ -736,8 +872,9 @@ def handle_hook(
     elif event == "Stop":
         last_reply = str(payload.get("last_assistant_message") or "").strip()
         first_user: str | None = None
+        transcript_model: str | None = None
         if not last_reply:
-            first_user, transcript_reply = extract_from_transcript(payload.get("transcript_path"))
+            first_user, transcript_reply, transcript_model = _inspect_transcript(payload.get("transcript_path"))
             last_reply = transcript_reply or ""
         summary = extract_summary(last_reply)
         if summary:
@@ -748,7 +885,8 @@ def handle_hook(
         expected_goal = ""
         if not existing.get(LABEL_GOAL, "").strip():
             if first_user is None:
-                first_user, _ = extract_from_transcript(payload.get("transcript_path"))
+                first_user, _, t_model = _inspect_transcript(payload.get("transcript_path"))
+                transcript_model = transcript_model or t_model
             if first_user:
                 goal = extract_goal(first_user)
                 if goal:
@@ -756,11 +894,13 @@ def handle_hook(
                     allow_goal = True
                     expected_goal = goal
 
-        if to_write and _llm_config():
+        session_model = payload_model or transcript_model
+        if to_write and _llm_config(session_model=session_model):
             llm_job = {
                 "terminal_id": tid,
                 "prompt": clean_text_noise(first_user or ""),
                 "reply": clean_text_noise(last_reply),
+                "session_model": session_model or "",
                 "allow_goal": allow_goal,
                 "allow_summary": LABEL_SUMMARY in to_write,
                 "expected_goal": expected_goal,
